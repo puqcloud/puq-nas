@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.0",
+  "id": "hello-puq-app",
+  "name": "Hello PUQ App",
+  "version": "1.0.0",
+  "min_puqnas_version": "1.0.0",
+  "developer": "PUQcloud",
+  "license": {
+    "spdx": "GPL-3.0-or-later",
+    "proprietary": false
+  },
+  "category": "Utilities",
+  "description": "Minimal reference PUQ-NAS application demonstrating UDS IPC, multi-window routing, storage slots, tray, widget, i18n, and Task Scheduler integration.",
+  "icon": "assets/icon.svg",
+  "primary_service": "app",
+  "execution_mode": "shared-personal",
+  "storage_slots": [
+    {
+      "id": "data",
+      "label": "Application Data",
+      "description": "Persistent state and SQLite/JSON files.",
+      "container_path": "/puq/slots/data",
+      "tier_hint": "flash",
+      "required": true
+    }
+  ],
+  "folder_access": {
+    "mount_user_home": false,
+    "mount_user_permitted_shares": false,
+    "shared_folders": []
+  },
+  "windows": [
+    {
+      "id": "main",
+      "title": "Hello PUQ App",
+      "path": "/",
+      "role": "user",
+      "icon": "assets/app-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 860,
+      "default_height": 600
+    },
+    {
+      "id": "admin",
+      "title": "Hello PUQ Admin",
+      "path": "/admin/",
+      "role": "admin",
+      "icon": "assets/admin-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 820,
+      "default_height": 560
+    }
+  ],
+  "permissions": [
+    "desktop.tray",
+    "desktop.widget",
+    "notifications.send",
+    "scheduler.manage",
+    "users.read"
+  ],
+  "docker_access": "none",
+  "integrations": {
+    "tray": true,
+    "widget": true,
+    "notifications": true,
+    "scheduled_tasks": [
+      {
+        "id": "heartbeat",
+        "name": "Hello App Heartbeat",
+        "description": "Verifies background task execution from PUQ-NAS Task Scheduler.",
+        "schedule": "0 * * * *",
+        "enabled_by_default": false
+      }
+    ]
+  },
+  "config_schema": [
+    {
+      "key": "GREETING_PREFIX",
+      "label": "Greeting Prefix",
+      "description": "Prefix displayed in the main application window.",
+      "type": "string",
+      "required": false,
+      "default": "Welcome to PUQ-NAS"
+    }
+  ],
+  "locales": ["en"]
+}

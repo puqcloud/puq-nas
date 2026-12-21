@@ -1,0 +1,2600 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  Activity,
+  AlertTriangle,
+  Archive,
+  Bell,
+  Box,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  HardDrive,
+  Info,
+  LayoutGrid,
+  Loader2,
+  LogOut,
+  MinusCircle,
+  Package,
+  PanelRight,
+  Plus,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  ScrollText,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  User,
+  Users,
+  CheckCircle2,
+  WifiOff,
+} from 'lucide-vue-next'
+import DesktopWindow from '../desktop/DesktopWindow.vue'
+import { DESKTOP_APPS, getAppDef, useWindowManager } from '../desktop/useWindowManager'
+import { useTheme, type ThemeMode } from '../desktop/useTheme'
+import { onServerEvent } from '../desktop/useEventStream'
+import { useConnectionWatchdog } from '../desktop/useConnectionWatchdog'
+import { useFileTaskStore } from '../desktop/useFileTaskStore'
+import type {
+  AppId,
+  DesktopShortcut,
+  NotificationItem,
+  OnlineUpdateStatus,
+  PowerBlockerTask,
+  PowerPreflight,
+  RuntimeState,
+  SessionSummary,
+  StorageOverview,
+  SystemInfo,
+  TelemetrySnapshot,
+  UserPreferences,
+  VolumeView,
+} from '../desktop/types'
+import ControlPanelApp from '../apps/ControlPanelApp.vue'
+import StorageManagerApp from '../apps/StorageManagerApp.vue'
+import ResourceMonitorApp from '../apps/ResourceMonitorApp.vue'
+import FileManagerApp from '../apps/FileManagerApp.vue'
+import LogCenterApp from '../apps/LogCenterApp.vue'
+import AppCenterApp from '../apps/AppCenterApp.vue'
+import PlaceholderApp from '../apps/PlaceholderApp.vue'
+import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import InlineErrorAlert from '../components/InlineErrorAlert.vue'
+import PowerStateOverlay from '../components/PowerStateOverlay.vue'
+import PersonalModal, { type PersonalTabId } from '../components/PersonalModal.vue'
+import NotificationDrawer from '../components/NotificationDrawer.vue'
+import NotificationsHistoryModal from '../components/NotificationsHistoryModal.vue'
+import FileTaskMonitor from '../components/FileTaskMonitor.vue'
+
+const props = defineProps<{ state: RuntimeState }>()
+const emit = defineEmits<{ (e: 'refresh'): void }>()
+
+const { theme, setTheme } = useTheme()
+
+const {
+  windows,
+  allocateTopZ,
+  openApp: rawOpenApp,
+  focusWindow,
+  minimizeWindow,
+  toggleMaximize,
+  closeWindow,
+  moveWindow,
+  resizeWindow,
+  setWindowSection,
+} = useWindowManager()
+
+const APP_PERM_KEY: Record<AppId, string> = {
+  'control-panel': 'control_panel',
+  'storage-manager': 'storage_manager',
+  'resource-monitor': 'resource_monitor',
+  'file-manager': 'file_manager',
+  'app-center': 'app_center',
+  'container-manager': 'container_manager',
+  'log-center': 'log_center',
+  personal: 'web_ui',
+  notifications: 'web_ui',
+  'file-tasks': 'file_manager',
+  about: 'web_ui',
+}
+
+const isAdmin = computed(() =>
+  Boolean(props.state.is_admin || props.state.groups?.includes('administrators')),
+)
+
+function canUsePerm(permId: string): boolean {
+  if (isAdmin.value) return true
+  return props.state.effective_app_perms?.[permId] === 'allow'
+}
+
+function canUseApp(appId: AppId): boolean {
+  if (appId === 'personal' || appId === 'about') return true
+  if (appId === 'notifications') return canSeeNotifications.value
+  return canUsePerm(APP_PERM_KEY[appId])
+}
+
+function openApp(appId: AppId, section?: string) {
+  if (!canUseApp(appId)) return
+  rawOpenApp(appId, section)
+}
+
+function closeDesktopWindow(w: { id: string; appId: AppId }) {
+  closeWindow(w.id)
+  if (w.appId === 'file-tasks') {
+    fileTaskStore.closeMonitor()
+  }
+}
+
+function toggleFileTaskMonitorWindow() {
+  const existing = windows.value.find((w) => w.appId === 'file-tasks')
+  if (existing) {
+    handleTaskbarClick(existing.id)
+    return
+  }
+  fileTaskStore.openMonitor()
+  openApp('file-tasks', fileTaskStore.monitorTab.value)
+}
+
+const canUseWidgets = computed(() => canUsePerm('widgets'))
+const canSeeNotifications = computed(
+  () => isAdmin.value || canUsePerm('control_panel') || canUsePerm('storage_manager') || canUsePerm('widgets'),
+)
+const canFetchTelemetry = computed(
+  () =>
+    isAdmin.value ||
+    canUsePerm('resource_monitor') ||
+    canUsePerm('widgets') ||
+    canUsePerm('control_panel') ||
+    canUsePerm('storage_manager'),
+)
+const canFetchStorage = computed(
+  () =>
+    isAdmin.value ||
+    canUsePerm('storage_manager') ||
+    canUsePerm('widgets') ||
+    canUsePerm('control_panel') ||
+    canUsePerm('resource_monitor'),
+)
+
+const telemetry = ref<TelemetrySnapshot | null>(null)
+const history = ref<TelemetrySnapshot[]>([])
+const sessions = ref<SessionSummary[]>([])
+const sysInfo = ref<SystemInfo | null>(null)
+const storageOverview = ref<StorageOverview | null>(null)
+const onlineUpdate = ref<OnlineUpdateStatus | null>(null)
+const storageLoadAttempted = ref(false)
+const serverNotifications = ref<NotificationItem[]>([])
+const nowTick = ref(Date.now())
+
+const showMainMenu = ref(false)
+const showWidgets = ref(true)
+const widgetsZIndex = ref(10)
+const showWidgetPicker = ref(false)
+const enabledWidgets = ref<Record<'users' | 'storage' | 'health' | 'resources', boolean>>({
+  users: true,
+  storage: true,
+  health: true,
+  resources: true,
+})
+const desktopShortcuts = ref<DesktopShortcut[]>([{ app_id: 'control-panel', col: 0, row: 0 }])
+
+const selectedLanNIC = ref('')
+const selectedNetMetricNIC = ref('total')
+const revokingSessionID = ref<string | null>(null)
+
+const showNotifications = ref(false)
+const showUserMenu = ref(false)
+const menuFilter = ref('')
+
+// Personal window initial tab + UserPreferences
+const personalInitialTab = ref<PersonalTabId>('account')
+const userPrefs = ref<UserPreferences | null>(null)
+
+const desktopWallpaperStyle = computed(() => {
+  const p = userPrefs.value
+  if (!p?.custom_background) return undefined
+  if (p.background_preset === 'custom' && p.background_image_data) {
+    let size = 'cover'
+    let repeat = 'no-repeat'
+    if (p.background_fit === 'fit') size = 'contain'
+    else if (p.background_fit === 'stretch') size = '100% 100%'
+    else if (p.background_fit === 'center') size = 'auto'
+    else if (p.background_fit === 'tile') {
+      size = 'auto'
+      repeat = 'repeat'
+    }
+    return {
+      backgroundImage: `url("${p.background_image_data}")`,
+      backgroundSize: size,
+      backgroundPosition: 'center',
+      backgroundRepeat: repeat,
+    }
+  }
+  const presets: Record<string, string> = {
+    ocean: 'linear-gradient(135deg, #082f49 0%, #0369a1 52%, #0f172a 100%)',
+    aurora: 'linear-gradient(135deg, #064e3b 0%, #0e7490 50%, #1e1b4b 100%)',
+    slate: 'linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #334155 100%)',
+    sunset: 'linear-gradient(135deg, #3b0764 0%, #9a3412 52%, #1e293b 100%)',
+  }
+  const bg = presets[p.background_preset || '']
+  return bg ? { background: bg } : undefined
+})
+
+const iconBoxSizeClass = computed(() => (userPrefs.value?.desktop_icon_size === 'small' ? 'h-9 w-9' : 'h-12 w-12'))
+const iconGlyphSizeClass = computed(() => (userPrefs.value?.desktop_icon_size === 'small' ? 'h-5 w-5' : 'h-6 w-6'))
+const iconLabelStyle = computed(() => ({
+  color: userPrefs.value?.icon_text_color || '#ffffff',
+}))
+
+// Desktop & Main Menu Context Menu
+const contextMenu = ref<{
+  x: number
+  y: number
+  source: 'desktop' | 'menu'
+  appId: string
+} | null>(null)
+const desktopCtxMenu = ref<{ x: number; y: number } | null>(null)
+const fileTaskStore = useFileTaskStore()
+
+watch(
+  () => [fileTaskStore.monitorOpen.value, fileTaskStore.monitorTab.value] as const,
+  ([isOpen, tab]) => {
+    if (isOpen) {
+      openApp('file-tasks', tab)
+    }
+  },
+)
+
+function onDesktopRootContextMenu(evt: MouseEvent) {
+  const el = evt.target as HTMLElement | null
+  if (el?.closest('input, textarea, [contenteditable="true"]')) {
+    return
+  }
+  evt.preventDefault()
+  contextMenu.value = null
+  desktopCtxMenu.value = null
+  if (!el?.closest('header, aside, .puq-themed-surface, [role="dialog"]')) {
+    desktopCtxMenu.value = {
+      x: Math.min(evt.clientX, window.innerWidth - 220),
+      y: Math.min(evt.clientY, window.innerHeight - 250),
+    }
+  }
+}
+
+// Drag-and-drop for desktop shortcuts
+const desktopCanvasRef = ref<HTMLElement | null>(null)
+const draggingShortcut = ref<{
+  appId: string
+  startX: number
+  startY: number
+  origLeft: number
+  origTop: number
+  curLeft: number
+  curTop: number
+  moved: boolean
+} | null>(null)
+
+// Power confirmation & active reboot/shutdown overlays
+const confirmPowerAction = ref<'restart' | 'shutdown' | null>(null)
+const powerSending = ref(false)
+const powerErr = ref<string | null>(null)
+const powerPreflight = ref<PowerPreflight | null>(null)
+const powerPreflightLoading = ref(false)
+const powerForceAck = ref(false)
+const activePowerMode = ref<'restarting' | 'reconnecting' | 'shutting_down' | 'powered_off' | null>(null)
+const rebootCountdown = ref(180)
+const powerStatusNote = ref('')
+
+const {
+  connectionLost,
+  checkingNow: watchdogChecking,
+  reconnectNote,
+  authRequired,
+  authReason,
+  authNote,
+  retryNow: retryConnectionNow,
+} = useConnectionWatchdog({
+  isPowerOverlayActive: () => activePowerMode.value !== null,
+  onReconnected: () => {
+    fetchTelemetry()
+    fetchSystemAndStorage()
+    void fetchNotifications()
+  },
+})
+
+function goToSignIn() {
+  emit('refresh')
+  window.setTimeout(() => {
+    if (authRequired.value && props.state.authenticated && !props.state.locked) {
+      window.location.reload()
+    }
+  }, 800)
+}
+
+let lastJobFetchAt = 0
+
+let fastTimer: number | null = null
+let powerTimer: number | null = null
+let powerCountdownTimer: number | null = null
+const sseUnsubs: Array<() => void> = []
+
+const GRID_PAD_X = 18
+const GRID_PAD_Y = 18
+const GRID_CELL_W = 100
+const GRID_CELL_H = 104
+
+const APP_ICONS: Record<AppId, typeof Settings> = {
+  'control-panel': Settings,
+  'storage-manager': HardDrive,
+  'resource-monitor': Activity,
+  'file-manager': FolderOpen,
+  'app-center': Package,
+  'container-manager': Box,
+  'log-center': ScrollText,
+  personal: User,
+  notifications: Bell,
+  'file-tasks': Archive,
+  about: Info,
+}
+
+const topWindowID = computed(() => {
+  const visible = [
+    ...windows.value.filter((w) => !w.minimized).map((w) => ({ id: w.id, zIndex: w.zIndex })),
+    ...iframeAppWindows.value.filter((w) => !w.minimized).map((w) => ({ id: w.id, zIndex: w.zIndex })),
+  ]
+  if (visible.length === 0) return ''
+  return visible.reduce((a, b) => (a.zIndex > b.zIndex ? a : b)).id
+})
+
+const maxWindowZIndex = computed(() => {
+  const visible = [
+    ...windows.value.filter((w) => !w.minimized).map((w) => w.zIndex),
+    ...iframeAppWindows.value.filter((w) => !w.minimized).map((w) => w.zIndex),
+  ]
+  if (visible.length === 0) return 0
+  return Math.max(...visible)
+})
+
+const widgetsAreOnTop = computed(() => canUseWidgets.value && showWidgets.value && widgetsZIndex.value > maxWindowZIndex.value)
+
+interface InstalledAppWindowSpec {
+  id: string
+  title: string
+  path: string
+  role: 'user' | 'admin'
+  icon?: string
+  main_menu?: boolean
+  open_mode?: 'window' | 'new_tab' | 'both'
+  default_open_mode?: 'window' | 'new_tab'
+  default_width?: number
+  default_height?: number
+}
+
+interface InstalledAppSummary {
+  id: string
+  name: string
+  category: string
+  status: string
+  has_icon?: boolean
+  icon_url?: string
+  windows: InstalledAppWindowSpec[]
+  window_open_modes?: Record<string, string>
+}
+
+interface MenuLauncherEntry {
+  id: string
+  kind: 'builtin' | 'puqapp'
+  title: string
+  subtitle: string
+  accent?: string
+  builtinId?: AppId
+  appId?: string
+  winId?: string
+  path?: string
+  iconUrl?: string
+  width?: number
+  height?: number
+  openMode: 'window' | 'new_tab' | 'both'
+  effectiveMode: 'window' | 'new_tab'
+  running: boolean
+}
+
+const installedApps = ref<InstalledAppSummary[]>([])
+
+async function fetchInstalledApps() {
+  if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  try {
+    const res = await fetch('/api/v1/apps', { cache: 'no-store' })
+    if (res.ok) {
+      const data = (await res.json()) as { apps?: InstalledAppSummary[] }
+      installedApps.value = data.apps || []
+    }
+  } catch {
+    // Ignore transient failure.
+  }
+}
+
+const allowedDesktopApps = computed(() =>
+  DESKTOP_APPS.filter((a) => a.inMainMenu !== false && canUseApp(a.id)),
+)
+
+function canUseAppWindow(appId: string, w: { id: string; role?: string }): boolean {
+  if (isAdmin.value) return true
+  const perms = props.state.effective_app_perms || {}
+  const epKey = `app:${appId}:${w.id}`
+  if (perms[epKey] === 'allow') return true
+  if (perms[epKey] === 'deny') return false
+  const prefix = `app:${appId}:`
+  const hasPerWindow = Object.keys(perms).some((k) => k.startsWith(prefix))
+  if (!hasPerWindow && w.role !== 'admin') {
+    return perms[`app:${appId}`] === 'allow'
+  }
+  return false
+}
+
+const installedMenuEntries = computed<MenuLauncherEntry[]>(() => {
+  const out: MenuLauncherEntry[] = []
+  for (const app of installedApps.value) {
+    for (const w of app.windows || []) {
+      if (w.main_menu === false) continue
+      const permitted = canUseAppWindow(app.id, w)
+      if (!permitted) continue
+      const entryId = `puqapp:${app.id}:${w.id}`
+      const openMode: 'window' | 'new_tab' | 'both' =
+        w.open_mode === 'window' || w.open_mode === 'new_tab' || w.open_mode === 'both' ? w.open_mode : 'both'
+      let effectiveMode: 'window' | 'new_tab' = 'window'
+      if (openMode === 'window') {
+        effectiveMode = 'window'
+      } else if (openMode === 'new_tab') {
+        effectiveMode = 'new_tab'
+      } else {
+        const userPref = userPrefs.value?.app_open_modes?.[entryId]
+        const adminPref = app.window_open_modes?.[w.id]
+        if (userPref === 'window' || userPref === 'new_tab') {
+          effectiveMode = userPref
+        } else if (adminPref === 'window' || adminPref === 'new_tab') {
+          effectiveMode = adminPref
+        } else if (w.default_open_mode === 'new_tab') {
+          effectiveMode = 'new_tab'
+        }
+      }
+      out.push({
+        id: entryId,
+        kind: 'puqapp',
+        title: w.title || app.name,
+        subtitle: w.role === 'admin' ? `${app.category} · Admin` : app.category,
+        appId: app.id,
+        winId: w.id,
+        path: `/app/${app.id}${w.path}`,
+        iconUrl: w.icon || app.has_icon ? `/api/v1/apps/${app.id}/icon?window=${encodeURIComponent(w.id)}` : '',
+        width: w.default_width,
+        height: w.default_height,
+        openMode,
+        effectiveMode,
+        running: app.status === 'running',
+      })
+    }
+  }
+  return out
+})
+
+const allMenuEntries = computed<MenuLauncherEntry[]>(() => [
+  ...allowedDesktopApps.value.map((a) => ({
+    id: a.id,
+    kind: 'builtin' as const,
+    title: a.title,
+    subtitle: a.subtitle,
+    accent: a.accent,
+    builtinId: a.id,
+    openMode: 'window' as const,
+    effectiveMode: 'window' as const,
+    running: true,
+  })),
+  ...installedMenuEntries.value,
+])
+
+const filteredMenuApps = computed(() => {
+  const q = menuFilter.value.trim().toLowerCase()
+  const base = allMenuEntries.value
+  if (!q) return base
+  return base.filter((a) => a.title.toLowerCase().includes(q) || a.subtitle.toLowerCase().includes(q))
+})
+
+function findMenuEntry(id: string): MenuLauncherEntry | undefined {
+  return allMenuEntries.value.find((e) => e.id === id)
+}
+
+const visibleDesktopShortcuts = computed(() =>
+  desktopShortcuts.value.filter((s) => {
+    if (s.app_id.startsWith('puqapp:')) {
+      return Boolean(findMenuEntry(s.app_id))
+    }
+    return canUseApp(s.app_id as AppId)
+  }),
+)
+
+const shortcutSet = computed(() => new Set(visibleDesktopShortcuts.value.map((s) => s.app_id)))
+
+function formatDeviceRefs(text?: string): string {
+  if (!text) return ''
+  const disks = storageOverview.value?.disks || []
+  return text.replace(/\/dev\/(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+)(?![0-9p])/g, (match) => {
+    const disk = disks.find((d) => d.dev_path === match || d.name === match.slice(5))
+    if (!disk) return match
+    return disk.bay_number ? `Drive ${disk.bay_number} (${disk.name})` : disk.name
+  })
+}
+
+const displayNotifications = computed(() =>
+  serverNotifications.value.map((item) => ({
+    ...item,
+    title: formatDeviceRefs(item.title),
+    message: formatDeviceRefs(item.message),
+    details: formatDeviceRefs(item.details),
+  })),
+)
+
+const unreadNotificationCount = computed(() => serverNotifications.value.filter((n) => !n.read).length)
+const hasErrorOrWarnNotification = computed(() =>
+  serverNotifications.value.some((n) => !n.read && (n.severity === 'error' || n.severity === 'warning')),
+)
+
+const activeLanNIC = computed(() => {
+  const nics = sysInfo.value?.interfaces || []
+  if (nics.length === 0) return null
+  return nics.find((n) => n.name === selectedLanNIC.value) || nics[0]
+})
+
+const lanPrimaryIP = computed(() => {
+  const ip = activeLanNIC.value?.ipv4?.[0] || ''
+  return ip ? ip.split('/')[0] : 'No IP'
+})
+
+const widgetNetSeries = computed(() => {
+  const txVals = history.value.map((h) => {
+    if (selectedNetMetricNIC.value === 'total') return h.net_tx_bytes_sec
+    return h.net_rates.find((n) => n.name === selectedNetMetricNIC.value)?.tx_bytes_sec ?? 0
+  })
+  const rxVals = history.value.map((h) => {
+    if (selectedNetMetricNIC.value === 'total') return h.net_rx_bytes_sec
+    return h.net_rates.find((n) => n.name === selectedNetMetricNIC.value)?.rx_bytes_sec ?? 0
+  })
+  const pad = Math.max(0, 24 - txVals.length)
+  const txPad = new Array<number>(pad).fill(0).concat(txVals.slice(-24))
+  const rxPad = new Array<number>(pad).fill(0).concat(rxVals.slice(-24))
+  const rawMaxKB = Math.max(4, ...txPad.map((v) => v / 1024), ...rxPad.map((v) => v / 1024))
+  const niceMaxKB = rawMaxKB <= 12 ? 12 : Math.ceil((rawMaxKB * 1.15) / 4) * 4
+
+  const toPoints = (arr: number[]) =>
+    arr
+      .map((bytes, i) => {
+        const x = ((i / (arr.length - 1)) * 100).toFixed(2)
+        const y = (94 - Math.min(1, bytes / 1024 / niceMaxKB) * 84).toFixed(2)
+        return `${x},${y}`
+      })
+      .join(' ')
+
+  return {
+    txLine: toPoints(txPad),
+    rxLine: toPoints(rxPad),
+    ticks: [niceMaxKB, Math.round((niceMaxKB * 2) / 3), Math.round(niceMaxKB / 3), 0],
+    curTx: txVals[txVals.length - 1] ?? 0,
+    curRx: rxVals[rxVals.length - 1] ?? 0,
+  }
+})
+
+const storageDisplayState = computed(() => storageOverview.value?.state || storageOverview.value?.health_status || '')
+
+const healthOverallTone = computed<'healthy' | 'syncing' | 'warn' | 'degraded'>(() => {
+  const st = storageDisplayState.value
+  if (st === 'critical' || st === 'crashed' || st === 'degraded') return 'degraded'
+  if (
+    ['syncing', 'synchronizing', 'scrubbing', 'defragmenting', 'resyncing', 'repairing', 'replacing', 'expanding', 'reshaping', 'creating', 'removing'].includes(st)
+  ) {
+    return 'syncing'
+  }
+  if (st === 'warning' || st === 'locked' || !props.state.md0_ro) return 'warn'
+  return 'healthy'
+})
+
+const healthOverallLabel = computed(() => {
+  switch (storageDisplayState.value) {
+    case 'degraded':
+      return 'Degraded'
+    case 'critical':
+    case 'crashed':
+      return 'Critical'
+    case 'synchronizing':
+    case 'syncing':
+      return 'Synchronizing'
+    case 'scrubbing':
+      return 'Scrubbing'
+    case 'defragmenting':
+      return 'Defragmenting'
+    case 'resyncing':
+      return 'Resyncing'
+    case 'repairing':
+      return 'Repairing'
+    case 'replacing':
+      return 'Replacing'
+    case 'expanding':
+      return 'Expanding'
+    case 'reshaping':
+      return 'Reshaping'
+    case 'creating':
+      return 'Creating'
+    case 'removing':
+      return 'Removing'
+    case 'warning':
+      return 'Attention'
+    case 'locked':
+      return 'Locked'
+    default:
+      return !props.state.md0_ro ? 'Attention' : 'Healthy'
+  }
+})
+
+const healthOverallSummary = computed(() => {
+  if (healthOverallTone.value === 'healthy') {
+    const h = (props.state.hostname || '').trim()
+    return h ? `${h} is working well.` : 'Your PUQ-NAS is working well.'
+  }
+  if (!props.state.md0_ro && (!storageOverview.value?.health_summary || storageOverview.value.health_status === 'healthy')) {
+    return 'System partition (md0) is mounted read-write.'
+  }
+  return storageOverview.value?.health_summary || 'Check system alerts.'
+})
+
+function volWidgetStatus(vol: VolumeView): { label: string; textClass: string; badgeClass: string; spinning: boolean; degraded: boolean } {
+  const st = vol.state || ''
+  if (st === 'critical' || st === 'degraded' || vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed') {
+    return { label: 'Degraded', textClass: 'text-rose-600', badgeClass: 'bg-rose-500', spinning: false, degraded: true }
+  }
+  if (st === 'expanding') {
+    return { label: 'Expanding', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
+  }
+  if (st === 'scrubbing') {
+    return { label: 'Scrubbing', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
+  }
+  if (st === 'defragmenting') {
+    return { label: 'Defragmenting', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
+  }
+  if (st === 'repairing' || st === 'replacing' || st === 'resyncing' || st === 'synchronizing' || st === 'reshaping' || vol.active_job?.busy) {
+    return { label: st === 'replacing' ? 'Replacing' : st === 'repairing' ? 'Repairing' : st === 'resyncing' ? 'Resyncing' : st === 'reshaping' ? 'Reshaping' : 'Syncing', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
+  }
+  if (st === 'locked' || !vol.mounted) {
+    return { label: 'Locked', textClass: 'text-amber-600', badgeClass: 'bg-amber-500', spinning: false, degraded: false }
+  }
+  return { label: 'Healthy', textClass: 'text-emerald-600', badgeClass: 'bg-emerald-500', spinning: false, degraded: false }
+}
+
+function formatClockUptime(secs: number): string {
+  const s = Math.max(0, Math.floor(secs))
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const rem = s % 60
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+  if (d > 0) return `${d}d ${pad2(h)}:${pad2(m)}:${pad2(rem)}`
+  return `${pad2(h)}:${pad2(m)}:${pad2(rem)}`
+}
+
+function formatSessionDuration(iso: string): string {
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return '00:00:00'
+  return formatClockUptime(Math.max(0, (nowTick.value - ts) / 1000))
+}
+
+function formatRateCompact(bytesSec: number): string {
+  const kb = bytesSec / 1024
+  if (kb >= 1024) return `${(kb / 1024).toFixed(1)} MB/s`
+  return `${kb.toFixed(1)} KB/s`
+}
+
+function formatBytesGiB(bytes: number): string {
+  const gib = 1024 * 1024 * 1024
+  if (bytes < gib) return `${Math.round(bytes / (1024 * 1024))} MiB`
+  return `${(bytes / gib).toFixed(1)} GiB`
+}
+
+async function loadUserPreferences() {
+  try {
+    const res = await fetch('/api/v1/user/preferences')
+    if (!res.ok) return
+    const prefs = (await res.json()) as UserPreferences
+    userPrefs.value = prefs
+    setTheme(prefs.theme === 'dark' ? 'dark' : 'light')
+    if (Array.isArray(prefs.desktop_shortcuts)) {
+      desktopShortcuts.value = prefs.desktop_shortcuts
+    }
+    if (prefs.enabled_widgets) {
+      enabledWidgets.value = {
+        users: prefs.enabled_widgets.users ?? true,
+        storage: prefs.enabled_widgets.storage ?? true,
+        health: prefs.enabled_widgets.health ?? true,
+        resources: prefs.enabled_widgets.resources ?? true,
+      }
+    }
+    showWidgets.value = prefs.show_widgets ?? true
+  } catch {
+    // Keep defaults if offline.
+  }
+}
+
+async function savePreferences(overrides?: Partial<UserPreferences>): Promise<void> {
+  const base = userPrefs.value || {
+    theme: theme.value,
+    desktop_shortcuts: desktopShortcuts.value,
+    enabled_widgets: enabledWidgets.value,
+    show_widgets: showWidgets.value,
+  }
+  const payload: UserPreferences = {
+    ...base,
+    ...overrides,
+    theme: overrides?.theme ?? base.theme ?? theme.value,
+    desktop_shortcuts: overrides?.desktop_shortcuts ?? desktopShortcuts.value,
+    enabled_widgets: overrides?.enabled_widgets ?? enabledWidgets.value,
+    show_widgets: overrides?.show_widgets ?? showWidgets.value,
+  }
+  const res = await fetch('/api/v1/user/preferences', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(errBody.error || `Failed to save preferences (HTTP ${res.status})`)
+  }
+  const saved = (await res.json()) as UserPreferences
+  userPrefs.value = saved
+  setTheme(saved.theme === 'dark' ? 'dark' : 'light')
+  desktopShortcuts.value = saved.desktop_shortcuts
+  enabledWidgets.value = saved.enabled_widgets
+  showWidgets.value = saved.show_widgets
+}
+
+async function handleThemeChange(next: ThemeMode) {
+  setTheme(next)
+  await savePreferences({ theme: next })
+}
+
+async function handleResetShortcuts() {
+  const def: DesktopShortcut[] = canUseApp('control-panel')
+    ? [{ app_id: 'control-panel', col: 0, row: 0 }]
+    : canUseApp('file-manager')
+      ? [{ app_id: 'file-manager', col: 0, row: 0 }]
+      : []
+  await savePreferences({ desktop_shortcuts: def })
+}
+
+async function fetchTelemetry() {
+  nowTick.value = Date.now()
+  if (!canFetchTelemetry.value || authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  try {
+    const res = await fetch('/api/v1/system/telemetry')
+    if (!res.ok) return
+    const payload = (await res.json()) as {
+      telemetry: TelemetrySnapshot
+      sessions: SessionSummary[]
+    }
+    telemetry.value = payload.telemetry
+    sessions.value = payload.sessions || []
+    history.value = [...history.value.slice(-29), payload.telemetry]
+  } catch {
+    // Transient polling failure.
+  }
+}
+
+async function fetchSystemAndStorage() {
+  if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  if (!canFetchStorage.value) {
+    storageLoadAttempted.value = true
+    return
+  }
+  try {
+    const [infoRes, stRes] = await Promise.all([
+      fetch('/api/v1/system/info'),
+      fetch('/api/v1/storage/overview'),
+    ])
+    if (infoRes.ok) {
+      sysInfo.value = (await infoRes.json()) as SystemInfo
+      if (!selectedLanNIC.value && sysInfo.value.interfaces.length > 0) {
+        selectedLanNIC.value = sysInfo.value.interfaces[0].name
+      }
+    }
+    if (stRes.ok) {
+      storageOverview.value = (await stRes.json()) as StorageOverview
+    }
+  } catch {
+    // Ignore transient failure.
+  } finally {
+    storageLoadAttempted.value = true
+  }
+}
+
+async function fetchNotifications() {
+  if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  if (!canSeeNotifications.value) {
+    serverNotifications.value = []
+    return
+  }
+  try {
+    const res = await fetch('/api/v1/notifications')
+    if (!res.ok) return
+    const payload = (await res.json()) as { items?: NotificationItem[] }
+    serverNotifications.value = payload.items || []
+  } catch {
+    // Ignore transient failure.
+  }
+}
+
+async function fetchOnlineUpdate() {
+  if (!props.state.is_admin || authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  try {
+    const res = await fetch('/api/v1/system/update/online')
+    if (!res.ok) return
+    onlineUpdate.value = (await res.json()) as OnlineUpdateStatus
+  } catch {
+    // Ignore transient failure.
+  }
+}
+
+async function openNotificationsDrawer() {
+  showNotifications.value = !showNotifications.value
+  showUserMenu.value = false
+  showMainMenu.value = false
+  contextMenu.value = null
+  if (showNotifications.value && unreadNotificationCount.value > 0) {
+    await fetch('/api/v1/notifications/read', { method: 'POST' }).catch(() => {})
+    await fetchNotifications()
+  }
+}
+
+async function clearAllNotifications() {
+  const res = await fetch('/api/v1/notifications', { method: 'DELETE' })
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(body.error || `Failed to clear notifications (HTTP ${res.status})`)
+  }
+  await fetchNotifications()
+}
+
+function refreshAll() {
+  fetchSystemAndStorage()
+  fetchTelemetry()
+  fetchNotifications()
+  emit('refresh')
+}
+
+async function revokeSession(sess: SessionSummary) {
+  if (sess.is_current || revokingSessionID.value) return
+  revokingSessionID.value = sess.id
+  try {
+    const res = await fetch(`/api/v1/auth/sessions/${encodeURIComponent(sess.id)}`, { method: 'DELETE' })
+    if (res.ok) {
+      await fetchTelemetry()
+    }
+  } finally {
+    revokingSessionID.value = null
+  }
+}
+
+function launchFromMenu(id: string, forcedMode?: 'window' | 'new_tab', section?: string) {
+  showMainMenu.value = false
+  contextMenu.value = null
+  const entry = findMenuEntry(id)
+  if (!entry) {
+    openApp(id as AppId, section)
+    return
+  }
+  if (entry.kind === 'builtin' && entry.builtinId) {
+    openApp(entry.builtinId, section)
+    return
+  }
+  if (!entry.running) {
+    openApp('app-center')
+    return
+  }
+  const mode = forcedMode || entry.effectiveMode
+  const appPath = entry.path || `/app/${entry.appId}/`
+  if (mode === 'new_tab') {
+    window.open(appPath, '_blank', 'noopener')
+    return
+  }
+  openInstalledAppWindow({
+    appId: entry.appId || entry.id,
+    title: entry.title,
+    path: appPath,
+    iconUrl: entry.iconUrl,
+    openMode: entry.openMode,
+    width: entry.width,
+    height: entry.height,
+  })
+}
+
+async function setUserAppOpenMode(entryId: string, mode: 'window' | 'new_tab') {
+  const next = { ...(userPrefs.value?.app_open_modes || {}), [entryId]: mode }
+  await savePreferences({ app_open_modes: next }).catch(() => {})
+}
+
+interface IframeAppWindow {
+  id: string
+  appId: string
+  title: string
+  path: string
+  iconUrl?: string
+  openMode?: 'window' | 'new_tab' | 'both'
+  x: number
+  y: number
+  w: number
+  h: number
+  zIndex: number
+  minimized: boolean
+  maximized: boolean
+}
+
+const iframeAppWindows = ref<IframeAppWindow[]>([])
+
+function openInstalledAppWindow(payload: {
+  appId: string
+  title: string
+  path: string
+  iconUrl?: string
+  openMode?: 'window' | 'new_tab' | 'both'
+  width?: number
+  height?: number
+}) {
+  const existing = iframeAppWindows.value.find((w) => w.appId === payload.appId && w.path === payload.path)
+  if (existing) {
+    existing.minimized = false
+    existing.zIndex = allocateTopZ()
+    return
+  }
+  const offset = iframeAppWindows.value.length * 24
+  iframeAppWindows.value.push({
+    id: `puqapp-${payload.appId}-${Date.now()}`,
+    appId: payload.appId,
+    title: payload.title,
+    path: payload.path,
+    iconUrl: payload.iconUrl,
+    openMode: payload.openMode || 'both',
+    x: 110 + offset,
+    y: 68 + offset,
+    w: payload.width || 880,
+    h: payload.height || 600,
+    zIndex: allocateTopZ(),
+    minimized: false,
+    maximized: false,
+  })
+}
+
+function focusIframeAppWindow(id: string) {
+  const w = iframeAppWindows.value.find((x) => x.id === id)
+  if (w) {
+    w.minimized = false
+    w.zIndex = allocateTopZ()
+  }
+}
+
+function closeIframeAppWindow(id: string) {
+  iframeAppWindows.value = iframeAppWindows.value.filter((x) => x.id !== id)
+}
+
+function bringWidgetsToFront() {
+  if (!showWidgets.value) {
+    showWidgets.value = true
+  }
+  widgetsZIndex.value = allocateTopZ()
+}
+
+function toggleWidgetsButton() {
+  showMainMenu.value = false
+  showNotifications.value = false
+  showUserMenu.value = false
+  if (!showWidgets.value) {
+    showWidgets.value = true
+    widgetsZIndex.value = allocateTopZ()
+    void savePreferences({ show_widgets: true }).catch(() => {})
+    return
+  }
+  if (!widgetsAreOnTop.value && maxWindowZIndex.value > 0) {
+    widgetsZIndex.value = allocateTopZ()
+    return
+  }
+  showWidgets.value = false
+  void savePreferences({ show_widgets: false }).catch(() => {})
+}
+
+function hideWidgetsPanel() {
+  showWidgets.value = false
+  showWidgetPicker.value = false
+  void savePreferences({ show_widgets: false }).catch(() => {})
+}
+
+function toggleWidgetItem(key: 'users' | 'storage' | 'health' | 'resources') {
+  enabledWidgets.value[key] = !enabledWidgets.value[key]
+  void savePreferences({ enabled_widgets: { ...enabledWidgets.value } }).catch(() => {})
+}
+
+function handleTaskbarClick(winId: string) {
+  const w = windows.value.find((item) => item.id === winId)
+  if (w) {
+    if (!w.minimized && topWindowID.value === w.id && !widgetsAreOnTop.value) {
+      minimizeWindow(w.id)
+    } else {
+      focusWindow(w.id)
+    }
+    return
+  }
+  const aw = iframeAppWindows.value.find((item) => item.id === winId)
+  if (aw) {
+    if (!aw.minimized && topWindowID.value === aw.id && !widgetsAreOnTop.value) {
+      aw.minimized = true
+    } else {
+      focusIframeAppWindow(aw.id)
+    }
+  }
+}
+
+function shortcutStyle(sc: DesktopShortcut) {
+  if (draggingShortcut.value && draggingShortcut.value.appId === sc.app_id) {
+    return {
+      left: `${draggingShortcut.value.curLeft}px`,
+      top: `${draggingShortcut.value.curTop}px`,
+      zIndex: 18,
+    }
+  }
+  return {
+    left: `${GRID_PAD_X + sc.col * GRID_CELL_W}px`,
+    top: `${GRID_PAD_Y + sc.row * GRID_CELL_H}px`,
+    zIndex: 5,
+  }
+}
+
+function onShortcutPointerDown(evt: PointerEvent, sc: DesktopShortcut) {
+  if (evt.button !== 0) return
+  contextMenu.value = null
+  const origLeft = GRID_PAD_X + sc.col * GRID_CELL_W
+  const origTop = GRID_PAD_Y + sc.row * GRID_CELL_H
+  draggingShortcut.value = {
+    appId: sc.app_id,
+    startX: evt.clientX,
+    startY: evt.clientY,
+    origLeft,
+    origTop,
+    curLeft: origLeft,
+    curTop: origTop,
+    moved: false,
+  }
+  window.addEventListener('pointermove', onShortcutPointerMove)
+  window.addEventListener('pointerup', onShortcutPointerUp)
+}
+
+function onShortcutPointerMove(evt: PointerEvent) {
+  const drag = draggingShortcut.value
+  if (!drag) return
+  const dx = evt.clientX - drag.startX
+  const dy = evt.clientY - drag.startY
+  if (!drag.moved && Math.hypot(dx, dy) < 6) return
+  drag.moved = true
+
+  const canvas = desktopCanvasRef.value
+  const maxW = canvas ? Math.max(120, canvas.clientWidth - GRID_CELL_W) : 900
+  const maxH = canvas ? Math.max(120, canvas.clientHeight - GRID_CELL_H) : 600
+  drag.curLeft = Math.max(0, Math.min(maxW, drag.origLeft + dx))
+  drag.curTop = Math.max(0, Math.min(maxH, drag.origTop + dy))
+}
+
+function onShortcutPointerUp() {
+  window.removeEventListener('pointermove', onShortcutPointerMove)
+  window.removeEventListener('pointerup', onShortcutPointerUp)
+  const drag = draggingShortcut.value
+  draggingShortcut.value = null
+  if (!drag) return
+
+  if (!drag.moved) {
+    launchFromMenu(drag.appId)
+    return
+  }
+
+  const canvas = desktopCanvasRef.value
+  const maxCols = canvas ? Math.max(1, Math.floor((canvas.clientWidth - GRID_PAD_X) / GRID_CELL_W)) : 10
+  const maxRows = canvas ? Math.max(1, Math.floor((canvas.clientHeight - GRID_PAD_Y) / GRID_CELL_H)) : 6
+
+  let targetCol = Math.max(0, Math.min(maxCols - 1, Math.round((drag.curLeft - GRID_PAD_X) / GRID_CELL_W)))
+  let targetRow = Math.max(0, Math.min(maxRows - 1, Math.round((drag.curTop - GRID_PAD_Y) / GRID_CELL_H)))
+
+  const isOccupied = (c: number, r: number) =>
+    desktopShortcuts.value.some((item) => item.app_id !== drag.appId && item.col === c && item.row === r)
+
+  if (isOccupied(targetCol, targetRow)) {
+    outer: for (let c = 0; c < maxCols; c++) {
+      for (let r = 0; r < maxRows; r++) {
+        if (!isOccupied(c, r)) {
+          targetCol = c
+          targetRow = r
+          break outer
+        }
+      }
+    }
+  }
+
+  const updated = desktopShortcuts.value.map((item) =>
+    item.app_id === drag.appId ? { ...item, col: targetCol, row: targetRow } : item,
+  )
+  desktopShortcuts.value = updated
+  void savePreferences({ desktop_shortcuts: updated }).catch(() => {})
+}
+
+function openShortcutContextMenu(evt: MouseEvent, source: 'desktop' | 'menu', appId: string) {
+  contextMenu.value = {
+    x: Math.min(evt.clientX, window.innerWidth - 220),
+    y: Math.min(evt.clientY, window.innerHeight - 180),
+    source,
+    appId,
+  }
+}
+
+async function addShortcutToDesktop(appId: string) {
+  contextMenu.value = null
+  if (shortcutSet.value.has(appId)) return
+  const canvas = desktopCanvasRef.value
+  const maxRows = canvas ? Math.max(4, Math.floor((canvas.clientHeight - GRID_PAD_Y) / GRID_CELL_H)) : 6
+  const isOccupied = (c: number, r: number) => desktopShortcuts.value.some((s) => s.col === c && s.row === r)
+  let freeCol = 0
+  let freeRow = 0
+  outer: for (let c = 0; c < 16; c++) {
+    for (let r = 0; r < maxRows; r++) {
+      if (!isOccupied(c, r)) {
+        freeCol = c
+        freeRow = r
+        break outer
+      }
+    }
+  }
+  const updated = [...desktopShortcuts.value, { app_id: appId, col: freeCol, row: freeRow }]
+  desktopShortcuts.value = updated
+  await savePreferences({ desktop_shortcuts: updated }).catch(() => {})
+}
+
+async function removeShortcutFromDesktop(appId: string) {
+  contextMenu.value = null
+  const updated = desktopShortcuts.value.filter((s) => s.app_id !== appId)
+  desktopShortcuts.value = updated
+  await savePreferences({ desktop_shortcuts: updated }).catch(() => {})
+}
+
+async function signOut() {
+  showUserMenu.value = false
+  await fetch('/api/v1/auth/logout', { method: 'POST' })
+  emit('refresh')
+}
+
+function openPersonal(tab: PersonalTabId = 'account') {
+  showUserMenu.value = false
+  personalInitialTab.value = tab
+  openApp('personal', tab)
+}
+
+async function requestPowerConfirm(action: 'restart' | 'shutdown') {
+  if (!isAdmin.value) return
+  showUserMenu.value = false
+  powerErr.value = null
+  powerForceAck.value = false
+  powerPreflight.value = null
+  confirmPowerAction.value = action
+  powerPreflightLoading.value = true
+  try {
+    const res = await fetch('/api/v1/system/power/preflight', { cache: 'no-store' })
+    if (res.ok) {
+      powerPreflight.value = (await res.json()) as PowerPreflight
+    }
+  } catch {
+    // Keep confirmation open even if preflight failed transiently.
+  } finally {
+    powerPreflightLoading.value = false
+  }
+}
+
+async function probeHealth(timeoutMs = 2000): Promise<{ ok: boolean; bootID?: string }> {
+  const ctrl = new AbortController()
+  const tid = window.setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch('/healthz', { cache: 'no-store', signal: ctrl.signal })
+    if (!res.ok) return { ok: false }
+    const data = (await res.json()) as { status?: string; boot_id?: string }
+    return { ok: data.status === 'ok', bootID: data.boot_id }
+  } catch {
+    return { ok: false }
+  } finally {
+    window.clearTimeout(tid)
+  }
+}
+
+function clearPowerTimers() {
+  if (powerTimer !== null) {
+    window.clearInterval(powerTimer)
+    powerTimer = null
+  }
+  if (powerCountdownTimer !== null) {
+    window.clearInterval(powerCountdownTimer)
+    powerCountdownTimer = null
+  }
+}
+
+async function executePowerAction() {
+  const action = confirmPowerAction.value
+  if (!action || powerSending.value) return
+  if ((powerPreflight.value?.critical_tasks.length ?? 0) > 0 && !powerForceAck.value) return
+  powerErr.value = null
+  powerSending.value = true
+
+  try {
+    const reqInit: RequestInit = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: powerForceAck.value }),
+    }
+    if (action === 'restart') {
+      const preHealth = await probeHealth(2000)
+      const initialBootID = preHealth.bootID || ''
+      const res = await fetch('/api/v1/system/reboot', reqInit)
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as {
+          error?: string
+          critical_tasks?: PowerBlockerTask[]
+          warning_tasks?: PowerBlockerTask[]
+        }
+        if (body.critical_tasks || body.warning_tasks) {
+          powerPreflight.value = {
+            can_power_action: (body.critical_tasks?.length ?? 0) === 0,
+            critical_tasks: body.critical_tasks || [],
+            warning_tasks: body.warning_tasks || [],
+          }
+        }
+        throw new Error(body.error || `Restart HTTP ${res.status}`)
+      }
+      confirmPowerAction.value = null
+      activePowerMode.value = 'restarting'
+      rebootCountdown.value = 180
+      powerStatusNote.value = 'Waiting for system reboot...'
+
+      let sawOffline = false
+      let elapsed = 0
+      clearPowerTimers()
+      powerCountdownTimer = window.setInterval(() => {
+        if (rebootCountdown.value > 0) rebootCountdown.value -= 1
+      }, 1000)
+
+      powerTimer = window.setInterval(async () => {
+        elapsed += 1
+        const probe = await probeHealth(2200)
+        if (!probe.ok) {
+          sawOffline = true
+          powerStatusNote.value = `Server offline (${elapsed}s) - polling every 1s...`
+          return
+        }
+        if (sawOffline || (initialBootID && probe.bootID && probe.bootID !== initialBootID)) {
+          clearPowerTimers()
+          activePowerMode.value = 'reconnecting'
+          powerStatusNote.value = 'Services reachable'
+          window.setTimeout(() => {
+            window.location.reload()
+          }, 900)
+        } else {
+          powerStatusNote.value = `Initiating reboot (${elapsed}s)...`
+        }
+      }, 1000)
+    } else {
+      const res = await fetch('/api/v1/system/poweroff', reqInit)
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as {
+          error?: string
+          critical_tasks?: PowerBlockerTask[]
+          warning_tasks?: PowerBlockerTask[]
+        }
+        if (body.critical_tasks || body.warning_tasks) {
+          powerPreflight.value = {
+            can_power_action: (body.critical_tasks?.length ?? 0) === 0,
+            critical_tasks: body.critical_tasks || [],
+            warning_tasks: body.warning_tasks || [],
+          }
+        }
+        throw new Error(body.error || `Shutdown HTTP ${res.status}`)
+      }
+      confirmPowerAction.value = null
+      activePowerMode.value = 'shutting_down'
+      powerStatusNote.value = 'Synchronizing disks and stopping services...'
+
+      let consecutiveFailures = 0
+      let elapsed = 0
+      clearPowerTimers()
+      powerTimer = window.setInterval(async () => {
+        elapsed += 1
+        const intervalSec = activePowerMode.value === 'powered_off' ? 5 : 1
+        if (activePowerMode.value === 'powered_off' && elapsed % intervalSec !== 0) {
+          return
+        }
+        const probe = await probeHealth(1800)
+        if (!probe.ok) {
+          consecutiveFailures += 1
+          if (consecutiveFailures >= 3) {
+            activePowerMode.value = 'powered_off'
+            powerStatusNote.value = 'Web interface unreachable'
+          } else {
+            powerStatusNote.value = `Shutting down (${consecutiveFailures}/3 checks)...`
+          }
+        } else if (activePowerMode.value === 'powered_off') {
+          clearPowerTimers()
+          activePowerMode.value = 'reconnecting'
+          powerStatusNote.value = 'Server powered back on'
+          window.setTimeout(() => {
+            window.location.reload()
+          }, 800)
+        } else {
+          consecutiveFailures = 0
+        }
+      }, 1000)
+    }
+  } catch (err) {
+    powerErr.value = err instanceof Error ? err.message : 'Power command failed'
+  } finally {
+    powerSending.value = false
+  }
+}
+
+async function checkPoweredOffConnectionNow() {
+  const probe = await probeHealth(2000)
+  if (probe.ok) {
+    clearPowerTimers()
+    activePowerMode.value = 'reconnecting'
+    powerStatusNote.value = 'Server is back online'
+    window.setTimeout(() => {
+      window.location.reload()
+    }, 600)
+  }
+}
+
+function onKeyDown(evt: KeyboardEvent) {
+  if (evt.key === 'Escape') {
+    showMainMenu.value = false
+    showNotifications.value = false
+    showUserMenu.value = false
+    showWidgetPicker.value = false
+    contextMenu.value = null
+    desktopCtxMenu.value = null
+  }
+}
+
+watch(
+  () => props.state.startup_initializing,
+  (initializing, wasInitializing) => {
+    if (wasInitializing && !initializing) {
+      fetchSystemAndStorage()
+      void fetchInstalledApps()
+      void fetchNotifications()
+    }
+  },
+)
+
+onMounted(() => {
+  void loadUserPreferences()
+  void fetchInstalledApps()
+  fetchTelemetry()
+  fetchSystemAndStorage()
+  void fetchNotifications()
+  void fetchOnlineUpdate()
+  if (canUseApp('file-manager')) {
+    fileTaskStore.startPolling(props.state.username || 'admin')
+  }
+  fastTimer = window.setInterval(fetchTelemetry, 2000)
+  window.setTimeout(() => {
+    emit('refresh')
+  }, 3000)
+  sseUnsubs.push(
+    onServerEvent('storage.changed', () => {
+      void fetchSystemAndStorage()
+      emit('refresh')
+    }),
+    onServerEvent('job.progress', () => {
+      const now = Date.now()
+      if (now - lastJobFetchAt >= 1200) {
+        lastJobFetchAt = now
+        void fetchSystemAndStorage()
+      }
+    }),
+    onServerEvent('notifications.updated', () => {
+      void fetchNotifications()
+    }),
+    onServerEvent('sessions.changed', () => {
+      void fetchTelemetry()
+    }),
+    onServerEvent('user.preferences', () => {
+      void loadUserPreferences()
+    }),
+    onServerEvent('apps.changed', () => {
+      void fetchInstalledApps()
+      emit('refresh')
+    }),
+    onServerEvent('system.update', (payload) => {
+      if (payload && typeof payload === 'object') {
+        onlineUpdate.value = payload as OnlineUpdateStatus
+      } else {
+        void fetchOnlineUpdate()
+      }
+    }),
+  )
+  window.addEventListener('keydown', onKeyDown)
+})
+
+onBeforeUnmount(() => {
+  fileTaskStore.stopPolling()
+  if (fastTimer !== null) window.clearInterval(fastTimer)
+  while (sseUnsubs.length > 0) {
+    sseUnsubs.pop()?.()
+  }
+  clearPowerTimers()
+  window.removeEventListener('pointermove', onShortcutPointerMove)
+  window.removeEventListener('pointerup', onShortcutPointerUp)
+  window.removeEventListener('keydown', onKeyDown)
+})
+</script>
+
+<template>
+  <div
+    class="h-screen w-screen overflow-hidden flex flex-col puq-wallpaper select-none"
+    :style="desktopWallpaperStyle"
+    @contextmenu="onDesktopRootContextMenu"
+    @click="desktopCtxMenu = null"
+  >
+    <!-- Top Taskbar (isolated above all desktop windows, menus, and widgets) -->
+    <header
+      class="relative z-[60] h-11 shrink-0 flex items-center justify-between border-b border-white/10 px-3 backdrop-blur-md text-slate-100"
+      style="background-color: var(--puq-topbar-bg);"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <button
+          type="button"
+          title="Main Menu"
+          class="flex h-8 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold transition cursor-pointer"
+          :class="showMainMenu ? 'bg-[#0077e6] text-white' : 'bg-white/10 text-slate-100 hover:bg-white/20'"
+          @click="showMainMenu = !showMainMenu; showNotifications = false; showUserMenu = false; contextMenu = null"
+        >
+          <LayoutGrid class="h-4 w-4" />
+          <span class="hidden sm:inline">{{ state.hostname || 'PUQ-NAS' }}</span>
+        </button>
+
+        <div class="h-5 w-px bg-white/15 mx-0.5" />
+
+        <!-- Open / Minimized Window Tabs -->
+        <div class="flex items-center gap-1 overflow-x-auto">
+          <button
+            v-for="w in windows"
+            :key="w.id"
+            type="button"
+            class="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition max-w-44 truncate cursor-pointer"
+            :class="
+              !w.minimized && topWindowID === w.id && !widgetsAreOnTop
+                ? 'bg-[#0077e6]/45 text-white border border-sky-400/50'
+                : w.minimized
+                  ? 'bg-white/5 text-slate-400 border border-white/10 hover:text-slate-200'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            "
+            @click="handleTaskbarClick(w.id)"
+          >
+            <component :is="APP_ICONS[w.appId]" class="h-3.5 w-3.5 shrink-0" />
+            <span class="truncate">{{ w.title }}</span>
+          </button>
+          <button
+            v-for="aw in iframeAppWindows"
+            :key="aw.id"
+            type="button"
+            class="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition max-w-44 truncate cursor-pointer"
+            :class="
+              !aw.minimized && topWindowID === aw.id && !widgetsAreOnTop
+                ? 'bg-[#0077e6]/45 text-white border border-sky-400/50'
+                : aw.minimized
+                  ? 'bg-white/5 text-slate-400 border border-white/10 hover:text-slate-200'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            "
+            @click="handleTaskbarClick(aw.id)"
+          >
+            <img v-if="aw.iconUrl" :src="aw.iconUrl" alt="" class="h-3.5 w-3.5 rounded shrink-0 object-contain" />
+            <Box v-else class="h-3.5 w-3.5 shrink-0" />
+            <span class="truncate">{{ aw.title }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Right System Tray (No Search Icon) -->
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          v-if="props.state.is_admin && onlineUpdate?.update_available && onlineUpdate.latest"
+          type="button"
+          :title="`Update available: v${onlineUpdate.latest.version} — click to open Update & Restore`"
+          class="inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30 transition cursor-pointer"
+          @click="openApp('control-panel', 'update')"
+        >
+          <Download class="h-3.5 w-3.5 text-amber-300" />
+          <span class="hidden md:inline">v{{ onlineUpdate.latest.version }}</span>
+        </button>
+
+        <span class="hidden lg:inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-black/25 px-2.5 py-1 text-[11px] font-mono text-slate-200">
+          <ShieldCheck class="h-3.5 w-3.5 text-emerald-400" />
+          {{ state.hostname }} &middot; {{ state.os_version }} ({{ state.running_slot }})
+        </span>
+
+        <button
+          v-if="canUseApp('file-manager') && (fileTaskStore.hasItems.value || fileTaskStore.monitorOpen.value)"
+          type="button"
+          title="File Task Monitor"
+          class="relative flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition cursor-pointer"
+          :class="windows.some((w) => w.appId === 'file-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click.stop="toggleFileTaskMonitorWindow()"
+        >
+          <Loader2 v-if="fileTaskStore.activeCount.value > 0" class="h-4 w-4 animate-spin text-sky-300" />
+          <Archive v-else class="h-4 w-4" />
+          <span
+            v-if="fileTaskStore.activeCount.value > 0"
+            class="rounded-full bg-sky-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+          >
+            {{ fileTaskStore.activeCount.value }}
+          </span>
+        </button>
+
+        <div v-if="canSeeNotifications" class="relative">
+          <button
+            type="button"
+            title="Notifications"
+            class="relative flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer"
+            :class="showNotifications ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+            @click.stop="openNotificationsDrawer"
+          >
+            <Bell class="h-4 w-4" />
+            <span
+              v-if="unreadNotificationCount > 0"
+              class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full"
+              :class="hasErrorOrWarnNotification ? 'bg-rose-500' : 'bg-sky-400'"
+            />
+          </button>
+        </div>
+
+        <div class="relative">
+          <button
+            type="button"
+            title="User &amp; Power"
+            class="flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition cursor-pointer"
+            :class="showUserMenu ? 'bg-[#0077e6] text-white' : 'text-slate-100 hover:bg-white/15'"
+            @click="showUserMenu = !showUserMenu; showNotifications = false; showMainMenu = false; contextMenu = null"
+          >
+            <User class="h-4 w-4" />
+            <span class="hidden sm:inline font-mono">{{ state.username || 'admin' }}</span>
+          </button>
+
+          <div
+            v-if="showUserMenu"
+            class="absolute right-0 mt-2 w-52 rounded-xl border p-1.5 shadow-2xl text-xs z-[75]"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+          >
+            <div class="px-3 py-2 text-center font-semibold border-b mb-1" style="border-color: var(--puq-border);">
+              {{ state.username || 'admin' }}
+            </div>
+
+            <button
+              type="button"
+              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+              @click="openPersonal('account')"
+            >
+              <Settings class="h-3.5 w-3.5" style="color: var(--puq-text-muted);" />
+              <span>Personal</span>
+            </button>
+
+            <template v-if="isAdmin">
+              <div class="my-1 border-t" style="border-color: var(--puq-border);" />
+
+              <button
+                type="button"
+                class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+                @click="requestPowerConfirm('restart')"
+              >
+                <RotateCcw class="h-3.5 w-3.5 text-amber-600" />
+                <span>Restart</span>
+              </button>
+              <button
+                type="button"
+                class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-rose-500/10 text-rose-600 transition cursor-pointer"
+                @click="requestPowerConfirm('shutdown')"
+              >
+                <Power class="h-3.5 w-3.5" />
+                <span>Shut Down</span>
+              </button>
+            </template>
+
+            <div class="my-1 border-t" style="border-color: var(--puq-border);" />
+
+            <button
+              type="button"
+              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+              @click="showUserMenu = false; openApp('about')"
+            >
+              <Info class="h-3.5 w-3.5" style="color: var(--puq-text-muted);" />
+              <span>About</span>
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+              @click="signOut"
+            >
+              <LogOut class="h-3.5 w-3.5" style="color: var(--puq-text-muted);" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+
+        <button
+          v-if="canUseWidgets"
+          type="button"
+          title="Widgets Panel (click to show, bring above windows, or hide)"
+          class="hidden lg:flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer"
+          :class="showWidgets ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click="toggleWidgetsButton"
+        >
+          <PanelRight class="h-4 w-4" />
+        </button>
+      </div>
+    </header>
+
+    <!-- Post-Unlock Stage 2 Initialization Banner -->
+    <div
+      v-if="state.startup_initializing"
+      class="relative z-[55] shrink-0 flex items-center justify-center gap-2.5 border-b border-sky-400/30 bg-sky-950/90 px-4 py-1.5 text-xs text-sky-100 backdrop-blur-md"
+    >
+      <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-300" />
+      <span class="font-semibold text-white">System startup in progress:</span>
+      <span class="text-sky-200 truncate">
+        {{ state.startup_phase || 'Mounting encrypted storage pools and starting Stage 2 services...' }}
+      </span>
+      <span class="hidden md:inline text-[11px] text-sky-300/80">
+        &mdash; Please wait a moment while background services finish loading.
+      </span>
+    </div>
+
+    <!-- Main Desktop Area (shared stacking context so windows & widgets layer cleanly by z-index) -->
+    <div
+      ref="desktopCanvasRef"
+      class="relative z-10 isolate flex-1 overflow-hidden"
+      @click="showNotifications = false; showUserMenu = false; showWidgetPicker = false; contextMenu = null"
+    >
+      <!-- Draggable Desktop Shortcut Grid (filtered strictly by user's allowed apps) -->
+      <button
+        v-for="sc in visibleDesktopShortcuts"
+        :key="sc.app_id"
+        type="button"
+        :style="shortcutStyle(sc)"
+        class="group absolute flex w-24 flex-col items-center gap-1.5 rounded-xl p-2.5 text-center transition-colors hover:bg-white/15 cursor-pointer"
+        @pointerdown="onShortcutPointerDown($event, sc)"
+        @contextmenu.prevent.stop="openShortcutContextMenu($event, 'desktop', sc.app_id)"
+      >
+        <template v-if="sc.app_id.startsWith('puqapp:')">
+          <div
+            class="flex items-center justify-center rounded-2xl overflow-hidden shadow-lg group-hover:scale-105 transition-transform bg-slate-800/80 text-white"
+            :class="iconBoxSizeClass"
+          >
+            <img
+              v-if="findMenuEntry(sc.app_id)?.iconUrl"
+              :src="findMenuEntry(sc.app_id)?.iconUrl"
+              :alt="findMenuEntry(sc.app_id)?.title || ''"
+              class="h-full w-full object-contain"
+            />
+            <Box v-else :class="iconGlyphSizeClass" />
+          </div>
+          <span class="text-[11px] font-medium leading-tight drop-shadow line-clamp-2" :style="iconLabelStyle">{{ findMenuEntry(sc.app_id)?.title || sc.app_id }}</span>
+        </template>
+        <template v-else>
+          <div
+            class="flex items-center justify-center rounded-2xl bg-gradient-to-br text-white shadow-lg group-hover:scale-105 transition-transform"
+            :class="[getAppDef(sc.app_id as AppId).accent, iconBoxSizeClass]"
+          >
+            <component :is="APP_ICONS[sc.app_id as AppId]" :class="iconGlyphSizeClass" />
+          </div>
+          <span class="text-[11px] font-medium leading-tight drop-shadow" :style="iconLabelStyle">{{ getAppDef(sc.app_id as AppId).title }}</span>
+        </template>
+      </button>
+
+      <!-- Floating Windows -->
+      <DesktopWindow
+        v-for="w in windows"
+        :key="w.id"
+        :win="w"
+        :is-top="w.id === topWindowID && !widgetsAreOnTop"
+        @focus="focusWindow(w.id)"
+        @minimize="minimizeWindow(w.id)"
+        @maximize="toggleMaximize(w.id)"
+        @close="closeDesktopWindow(w)"
+        @move="(x, y) => moveWindow(w.id, x, y)"
+        @resize="(width, height) => resizeWindow(w.id, width, height)"
+      >
+        <ControlPanelApp
+          v-if="w.appId === 'control-panel'"
+          :state="state"
+          :sys-info="sysInfo"
+          :telemetry="telemetry"
+          :initial-section="w.section"
+          @refresh="refreshAll"
+          @select-section="(sec) => setWindowSection(w.id, sec)"
+          @open-app="(appId, section) => openApp(appId, section)"
+        />
+        <StorageManagerApp
+          v-else-if="w.appId === 'storage-manager'"
+          :state="state"
+          :sys-info="sysInfo"
+          :overview-prop="storageOverview"
+          :initial-section="w.section"
+          @refresh="refreshAll"
+          @select-section="(sec) => setWindowSection(w.id, sec)"
+          @open-app="(appId, section) => openApp(appId, section)"
+        />
+        <ResourceMonitorApp
+          v-else-if="w.appId === 'resource-monitor'"
+          :telemetry="telemetry"
+          :history="history"
+          :sessions="sessions"
+        />
+        <FileManagerApp
+          v-else-if="w.appId === 'file-manager'"
+          :state="state"
+        />
+        <AppCenterApp
+          v-else-if="w.appId === 'app-center'"
+          :is-admin="isAdmin"
+          :effective-app-perms="state.effective_app_perms"
+          :user-prefs="userPrefs"
+          :on-save-user-prefs="savePreferences"
+          @open-app-window="openInstalledAppWindow"
+          @open-system-app="(id, sec) => openApp(id as AppId, sec)"
+          @apps-updated="fetchInstalledApps"
+        />
+        <PlaceholderApp
+          v-else-if="w.appId === 'container-manager'"
+          title="Container Manager"
+          subtitle="User Docker containers, Compose stacks, images and isolated networks."
+          milestone="Upcoming Release"
+        />
+        <PersonalModal
+          v-else-if="w.appId === 'personal'"
+          :open="true"
+          :initial-tab="(w.section as PersonalTabId) || personalInitialTab"
+          :username="state.username || 'admin'"
+          :theme="theme"
+          :shortcut-count="visibleDesktopShortcuts.length"
+          :on-save-theme="handleThemeChange"
+          :on-save-preferences="savePreferences"
+          :on-reset-shortcuts="handleResetShortcuts"
+          @close="closeDesktopWindow(w)"
+        />
+        <NotificationsHistoryModal
+          v-else-if="w.appId === 'notifications'"
+          :open="true"
+          :items="displayNotifications"
+          @close="closeDesktopWindow(w)"
+          @refresh="void fetchNotifications()"
+          @clear-all="clearAllNotifications"
+          @navigate="(appId, section) => openApp(appId, section)"
+        />
+        <FileTaskMonitor
+          v-else-if="w.appId === 'file-tasks'"
+          :open="true"
+          :uploads="fileTaskStore.uploads.value"
+          :downloads="fileTaskStore.downloads.value"
+          :tasks="fileTaskStore.tasks.value"
+          :initial-tab="(w.section as 'upload' | 'download' | 'background') || fileTaskStore.monitorTab.value"
+          @close="closeDesktopWindow(w)"
+          @refresh="fileTaskStore.loadTasks()"
+          @cancel-upload="fileTaskStore.cancelUpload"
+          @remove-upload="fileTaskStore.removeUpload"
+          @clear-uploads="fileTaskStore.clearUploads()"
+          @remove-download="fileTaskStore.removeDownload"
+          @clear-downloads="fileTaskStore.clearDownloads()"
+          @cancel-task="fileTaskStore.cancelTask"
+          @remove-task="fileTaskStore.removeTask"
+          @clear-tasks="fileTaskStore.clearTasks()"
+        />
+        <div
+          v-else-if="w.appId === 'about'"
+          class="flex h-full flex-col justify-between text-xs"
+          style="background-color: var(--puq-bg-window); color: var(--puq-text);"
+        >
+          <div
+            class="flex items-center gap-3 px-6 py-4 text-white"
+            style="background: linear-gradient(135deg, #0b162c 0%, #0077e6 100%);"
+          >
+            <ShieldCheck class="h-6 w-6 shrink-0" />
+            <div>
+              <div class="text-base font-bold tracking-tight">PUQ-NAS Operating System<span v-if="state.hostname" class="font-mono font-normal text-white/85"> · {{ state.hostname }}</span></div>
+              <div class="font-mono text-[11px] text-white/85">
+                Version {{ state.os_version }} &middot; Boot {{ state.boot_version }} ({{ state.running_slot }})
+              </div>
+            </div>
+          </div>
+          <div class="flex-1 p-6 space-y-2.5">
+            <div>
+              <span style="color: var(--puq-text-muted);">License: </span>
+              <span class="font-semibold">GNU GPL v3.0 (SPDX: GPL-3.0-or-later)</span>
+            </div>
+            <div>
+              <span style="color: var(--puq-text-muted);">Project: </span>
+              <a
+                href="https://github.com/puqcloud"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-[#0077e6] hover:underline"
+              >
+                https://github.com/puqcloud
+              </a>
+            </div>
+            <div>
+              <span style="color: var(--puq-text-muted);">Node ID: </span>
+              <span class="font-mono">{{ state.node_id }}</span>
+            </div>
+          </div>
+          <div class="border-t px-6 py-3 flex items-center justify-between text-[11px]" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
+            <span>Copyright &copy; 2026 PUQcloud. All rights reserved.</span>
+            <span class="font-bold text-[#0077e6]">PUQcloud</span>
+          </div>
+        </div>
+        <LogCenterApp
+          v-else
+          @open-settings="openApp('control-panel', 'logs')"
+          @open-storage-locations="openApp('control-panel', 'storage-locations')"
+        />
+      </DesktopWindow>
+
+      <DesktopWindow
+        v-for="aw in iframeAppWindows"
+        :key="aw.id"
+        :win="(aw as any)"
+        :is-top="aw.id === topWindowID && !widgetsAreOnTop"
+        @focus="focusIframeAppWindow(aw.id)"
+        @minimize="aw.minimized = true"
+        @maximize="aw.maximized = !aw.maximized"
+        @close="closeIframeAppWindow(aw.id)"
+        @move="(x, y) => { aw.x = x; aw.y = y }"
+        @resize="(w, h) => { aw.w = w; aw.h = h }"
+      >
+        <div class="flex h-full flex-col">
+          <div class="flex items-center justify-between border-b px-3 py-1 text-[11px]" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel); color: var(--puq-text-muted);">
+            <span class="font-mono">{{ aw.path }}</span>
+            <a v-if="aw.openMode !== 'window'" :href="aw.path" target="_blank" rel="noopener" class="inline-flex items-center gap-1 text-[#0077e6] hover:underline">
+              <ExternalLink class="h-3 w-3" />
+              Open in New Tab
+            </a>
+          </div>
+          <iframe
+            :src="aw.path"
+            :title="aw.title"
+            class="h-full w-full flex-1 border-0 bg-white dark:bg-slate-950"
+          />
+        </div>
+      </DesktopWindow>
+
+      <!-- Collapsible Right Widgets Sidebar (gated by widgets app permission) -->
+      <aside
+        v-if="canUseWidgets && showWidgets"
+        :style="{
+          zIndex: widgetsZIndex,
+          backgroundColor: 'var(--puq-widget-panel-bg)',
+          borderColor: 'var(--puq-widget-panel-border)',
+          color: 'var(--puq-text)',
+        }"
+        class="hidden lg:flex absolute top-0 right-0 bottom-0 w-80 flex-col border-l backdrop-blur-md shadow-xl transition-shadow"
+        @pointerdown="bringWidgetsToFront"
+      >
+        <!-- Widget Header Toolbar (+ picker & collapse) -->
+        <div
+          class="relative flex items-center justify-between border-b px-3 py-1.5"
+          style="border-color: var(--puq-border); color: var(--puq-text-muted);"
+        >
+          <button
+            type="button"
+            title="Configure widgets"
+            class="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium hover:bg-black/5 transition cursor-pointer"
+            @click.stop="bringWidgetsToFront(); showWidgetPicker = !showWidgetPicker"
+          >
+            <Plus class="h-3.5 w-3.5" />
+            <span>Widgets</span>
+          </button>
+          <button
+            type="button"
+            title="Hide widgets panel"
+            class="rounded p-1 hover:bg-black/5 transition cursor-pointer"
+            @click.stop="hideWidgetsPanel"
+          >
+            <PanelRight class="h-3.5 w-3.5" />
+          </button>
+
+          <div
+            v-if="showWidgetPicker"
+            class="absolute left-3 top-8 z-30 w-52 rounded-xl border p-2 shadow-xl text-xs space-y-1"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+            @click.stop
+          >
+            <label
+              v-for="(label, key) in { users: 'Connected Users', storage: 'Storage', health: 'System Health', resources: 'Resource Monitor' }"
+              :key="key"
+              class="flex items-center justify-between rounded px-2 py-1 hover:bg-[#e8f3ff] hover:text-[#0077e6] cursor-pointer"
+            >
+              <span>{{ label }}</span>
+              <input
+                :checked="enabledWidgets[key]"
+                type="checkbox"
+                class="accent-[#0077e6]"
+                @change="toggleWidgetItem(key)"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div class="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-3">
+          <!-- 1. Connected Users Widget -->
+          <div
+            v-if="enabledWidgets.users"
+            class="rounded-xl border p-3 text-xs space-y-2.5 min-w-0 shadow-sm"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <Users class="h-4 w-4 text-[#0077e6] shrink-0" />
+                <span class="font-semibold truncate">Connected Users</span>
+              </div>
+              <span class="font-mono text-[11px] shrink-0" style="color: var(--puq-text-muted);">{{ sessions.length }}</span>
+            </div>
+            <div class="max-h-36 overflow-y-auto space-y-1.5 pr-0.5">
+              <div
+                v-for="sess in sessions"
+                :key="sess.id"
+                class="flex items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-black/5 text-[11px]"
+              >
+                <User class="h-3.5 w-3.5 shrink-0" style="color: var(--puq-text-muted);" />
+                <div class="min-w-0 flex-1 grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
+                  <span class="font-medium truncate" :title="`${sess.username} @ ${sess.client_ip}`">
+                    {{ sess.username }} · {{ sess.client_ip }}
+                  </span>
+                  <span style="color: var(--puq-text-muted);">{{ sess.protocol }}</span>
+                  <span class="font-mono tabular-nums" style="color: var(--puq-text-muted);">{{ formatSessionDuration(sess.connected_at) }}</span>
+                </div>
+                <button
+                  v-if="!sess.is_current"
+                  type="button"
+                  title="Disconnect session"
+                  class="text-rose-500 hover:text-rose-600 shrink-0 cursor-pointer"
+                  :disabled="revokingSessionID === sess.id"
+                  @click.stop="revokeSession(sess)"
+                >
+                  <Loader2 v-if="revokingSessionID === sess.id" class="h-3.5 w-3.5 animate-spin" />
+                  <MinusCircle v-else class="h-3.5 w-3.5" />
+                </button>
+                <span v-else class="text-[10px] text-[#0077e6] font-mono shrink-0" title="Current session">you</span>
+              </div>
+              <div v-if="sessions.length === 0" class="text-[11px] py-1" style="color: var(--puq-text-muted);">No active sessions.</div>
+            </div>
+          </div>
+
+          <!-- 2. Storage Widget -->
+          <div
+            v-if="enabledWidgets.storage"
+            class="rounded-xl border p-3 text-xs space-y-3 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            @click="openApp('storage-manager', 'overview')"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <HardDrive class="h-4 w-4 text-amber-500 shrink-0" />
+                <span class="font-semibold truncate">Storage</span>
+              </div>
+              <span class="font-mono text-[11px] text-emerald-600 shrink-0">{{ storageOverview ? `${storageOverview.volumes.length} vol(s)` : storageLoadAttempted ? 'n/a' : '...' }}</span>
+            </div>
+
+            <div class="space-y-3">
+              <div
+                v-for="vol in storageOverview?.volumes || []"
+                :key="vol.id"
+                class="flex items-start gap-2.5 rounded-lg p-1 -mx-1 hover:bg-black/5 transition"
+                @click.stop="openApp('storage-manager', `pool-${vol.pool_id}`)"
+              >
+                <div
+                  class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-[#0077e6]"
+                  style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);"
+                >
+                  <Box class="h-4 w-4" />
+                  <span
+                    class="absolute -bottom-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full text-[9px] text-white font-bold"
+                    :class="volWidgetStatus(vol).badgeClass"
+                  >
+                    <Loader2 v-if="volWidgetStatus(vol).spinning" class="h-2.5 w-2.5 animate-spin" />
+                    <template v-else-if="volWidgetStatus(vol).degraded">!</template>
+                    <template v-else>&#10003;</template>
+                  </span>
+                </div>
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="text-xs font-medium truncate">
+                    {{ vol.name }}
+                    <span :class="volWidgetStatus(vol).textClass">({{ volWidgetStatus(vol).label }})</span>
+                  </div>
+                  <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                    <div
+                      class="h-full bg-[#0077e6] transition-all"
+                      :style="{ width: `${vol.total_bytes ? Math.max(3, (vol.used_bytes * 100) / vol.total_bytes) : 3}%` }"
+                    />
+                  </div>
+                  <div class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
+                    <span class="text-[#0077e6]">{{ formatBytesGiB(vol.used_bytes) }}</span>
+                    <span> | {{ formatBytesGiB(vol.free_bytes) }} free</span>
+                  </div>
+                </div>
+              </div>
+              <div v-if="storageOverview && storageOverview.volumes.length === 0" class="text-[11px]" style="color: var(--puq-text-muted);">
+                No encrypted Btrfs volumes created yet. Click to open Storage Manager.
+              </div>
+              <div v-else-if="!storageOverview && storageLoadAttempted" class="text-[11px] text-amber-600">
+                Storage overview is unavailable. Click to retry.
+              </div>
+              <div v-else-if="!storageOverview" class="text-[11px]" style="color: var(--puq-text-muted);">
+                Loading storage overview...
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. System Health Widget -->
+          <div
+            v-if="enabledWidgets.health"
+            class="rounded-xl border p-3 text-xs space-y-3 min-w-0 shadow-sm"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <ShieldCheck class="h-4 w-4 text-[#0077e6] shrink-0" />
+                <span class="font-semibold truncate">System Health</span>
+              </div>
+              <span class="font-mono text-[10px]" style="color: var(--puq-text-muted);">{{ state.os_version }}</span>
+            </div>
+
+            <div class="flex items-center gap-3 py-1">
+              <div
+                class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
+                :class="
+                  healthOverallTone === 'healthy'
+                    ? 'bg-emerald-500 text-white'
+                    : healthOverallTone === 'syncing'
+                      ? 'bg-[#0077e6] text-white'
+                      : healthOverallTone === 'warn'
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-rose-500 text-white'
+                "
+              >
+                <CheckCircle2 v-if="healthOverallTone === 'healthy'" class="h-6 w-6" />
+                <Loader2 v-else-if="healthOverallTone === 'syncing'" class="h-6 w-6 animate-spin" />
+                <AlertTriangle v-else class="h-6 w-6" />
+              </div>
+              <div class="min-w-0">
+                <div
+                  class="text-base font-semibold leading-tight"
+                  :class="
+                    healthOverallTone === 'healthy'
+                      ? 'text-emerald-600'
+                      : healthOverallTone === 'syncing'
+                        ? 'text-[#0077e6]'
+                        : healthOverallTone === 'warn'
+                          ? 'text-amber-600'
+                          : 'text-rose-600'
+                  "
+                >
+                  {{ healthOverallLabel }}
+                </div>
+                <div class="text-[11px] leading-snug" style="color: var(--puq-text-muted);">
+                  {{ healthOverallSummary }}
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-1.5 text-[11px] border-t pt-2" style="border-color: var(--puq-border);">
+              <div class="flex items-center justify-between gap-2">
+                <span style="color: var(--puq-text-muted);">Server name</span>
+                <span class="font-mono font-medium truncate">{{ state.hostname }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <select
+                  v-model="selectedLanNIC"
+                  class="bg-transparent font-medium focus:outline-none cursor-pointer"
+                  style="color: var(--puq-text-muted);"
+                >
+                  <option
+                    v-for="(nic, idx) in sysInfo?.interfaces || []"
+                    :key="nic.name"
+                    :value="nic.name"
+                    :style="{ backgroundColor: 'var(--puq-bg-window)', color: 'var(--puq-text)' }"
+                  >
+                    LAN {{ idx + 1 }} ({{ nic.name }})
+                  </option>
+                  <option v-if="(sysInfo?.interfaces.length ?? 0) === 0" value="">LAN 1</option>
+                </select>
+                <span class="font-mono text-[#0077e6] truncate">{{ lanPrimaryIP }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span style="color: var(--puq-text-muted);">Uptime</span>
+                <span class="font-mono tabular-nums">{{ telemetry ? formatClockUptime(telemetry.uptime_seconds) : '00:00:00' }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. Resource Monitor Widget -->
+          <div
+            v-if="enabledWidgets.resources"
+            class="rounded-xl border p-3 text-xs space-y-2.5 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            @click="openApp('resource-monitor')"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <Activity class="h-4 w-4 text-[#0077e6] shrink-0" />
+                <span class="font-semibold truncate">Resource Monitor</span>
+              </div>
+              <span class="font-mono text-[10px]" style="color: var(--puq-text-muted);">Live</span>
+            </div>
+
+            <div class="space-y-1.5 text-[11px]">
+              <div class="flex items-center gap-2">
+                <span class="w-8 shrink-0" style="color: var(--puq-text-muted);">CPU</span>
+                <div class="h-2 flex-1 rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                  <div class="h-full bg-[#0077e6] transition-all" :style="{ width: `${Math.min(100, telemetry?.cpu_percent ?? 0)}%` }" />
+                </div>
+                <span class="w-10 text-right font-mono tabular-nums">{{ (telemetry?.cpu_percent ?? 0).toFixed(0) }}%</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="w-8 shrink-0" style="color: var(--puq-text-muted);">RAM</span>
+                <div class="h-2 flex-1 rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                  <div class="h-full bg-[#0077e6] transition-all" :style="{ width: `${Math.min(100, telemetry?.mem_percent ?? 0)}%` }" />
+                </div>
+                <span class="w-10 text-right font-mono tabular-nums">{{ (telemetry?.mem_percent ?? 0).toFixed(0) }}%</span>
+              </div>
+              <div v-for="g in (telemetry?.gpus || [])" :key="g.id" class="flex items-center gap-2">
+                <span class="w-8 shrink-0 truncate" :title="g.name" style="color: var(--puq-text-muted);">GPU{{ g.index }}</span>
+                <div class="h-2 flex-1 rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                  <div class="h-full bg-emerald-500 transition-all" :style="{ width: `${Math.min(100, g.util_percent ?? 0)}%` }" />
+                </div>
+                <span class="w-10 text-right font-mono tabular-nums">{{ (g.util_percent ?? 0).toFixed(0) }}%</span>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 text-[11px] pt-0.5" @click.stop>
+              <select
+                v-model="selectedNetMetricNIC"
+                class="bg-transparent font-medium focus:outline-none cursor-pointer"
+                style="color: var(--puq-text-muted);"
+              >
+                <option value="total" :style="{ backgroundColor: 'var(--puq-bg-window)', color: 'var(--puq-text)' }">Total</option>
+                <option
+                  v-for="nic in sysInfo?.interfaces || []"
+                  :key="nic.name"
+                  :value="nic.name"
+                  :style="{ backgroundColor: 'var(--puq-bg-window)', color: 'var(--puq-text)' }"
+                >
+                  {{ nic.name }}
+                </option>
+              </select>
+              <div class="flex items-center gap-2 font-mono text-[11px]">
+                <span class="text-[#0077e6]">&uarr; {{ formatRateCompact(widgetNetSeries.curTx) }}</span>
+                <span class="text-emerald-600">&darr; {{ formatRateCompact(widgetNetSeries.curRx) }}</span>
+              </div>
+            </div>
+
+            <div class="flex items-stretch gap-1.5 h-20">
+              <div class="flex flex-col justify-between text-[9px] font-mono py-0.5 text-right w-7 shrink-0" style="color: var(--puq-text-subtle);">
+                <span v-for="t in widgetNetSeries.ticks" :key="t">{{ t }}</span>
+              </div>
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                class="flex-1 h-full rounded border block"
+                style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);"
+              >
+                <line v-for="y in [20, 45, 70]" :key="y" x1="0" :y1="y" x2="100" :y2="y" stroke="rgba(148,163,184,0.25)" stroke-width="0.8" vector-effect="non-scaling-stroke" />
+                <polyline :points="widgetNetSeries.txLine" fill="none" stroke="#0077e6" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                <polyline :points="widgetNetSeries.rxLine" fill="none" stroke="#16a34a" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+              </svg>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Main Menu Overlay (Fullscreen or Compact Launcher based on user Display Preferences) -->
+    <div
+      v-if="showMainMenu"
+      data-no-modal-drag="true"
+      :class="userPrefs?.main_menu_style === 'compact'
+        ? 'fixed inset-0 top-11 z-[70] bg-slate-950/35 p-3'
+        : 'fixed inset-0 top-11 z-[70] flex flex-col items-center justify-center bg-slate-950/75 backdrop-blur-lg p-6'"
+      @click.self="showMainMenu = false; contextMenu = null"
+    >
+      <div
+        :class="userPrefs?.main_menu_style === 'compact'
+          ? 'w-full max-w-3xl rounded-2xl border border-white/15 bg-slate-900/95 p-4 shadow-2xl space-y-4 backdrop-blur-xl'
+          : 'w-full max-w-[90rem] px-4 sm:px-10 space-y-7'"
+      >
+        <div class="max-w-lg mx-auto">
+          <input
+            v-model="menuFilter"
+            type="text"
+            autofocus
+            placeholder="Search applications..."
+            class="w-full rounded-xl border border-white/20 bg-slate-900/90 px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-400 focus:border-[#0077e6] focus:outline-none"
+          />
+        </div>
+
+        <div
+          v-if="filteredMenuApps.length === 0"
+          class="rounded-2xl border border-white/10 bg-slate-900/75 p-6 text-center text-xs text-slate-300"
+        >
+          No applications available for this account. Contact an administrator if access is required.
+        </div>
+
+        <div v-else :class="userPrefs?.main_menu_style === 'compact' ? 'grid grid-cols-2 sm:grid-cols-4 gap-3' : 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 sm:gap-5'">
+          <button
+            v-for="app in filteredMenuApps"
+            :key="app.id"
+            type="button"
+            class="relative flex flex-col items-center gap-2 rounded-2xl border border-white/10 bg-slate-900/75 px-5 py-4 text-center hover:border-[#0077e6]/70 hover:bg-slate-800/85 transition cursor-pointer"
+            @click="launchFromMenu(app.id)"
+            @contextmenu.prevent.stop="openShortcutContextMenu($event, 'menu', app.id)"
+          >
+            <span
+              v-if="shortcutSet.has(app.id)"
+              class="absolute right-2.5 top-2.5 rounded-full bg-white/15 px-1.5 py-0.5 text-[9px] font-medium text-sky-200"
+              title="Pinned on Desktop"
+            >
+              Desktop
+            </span>
+            <div v-if="app.kind === 'puqapp'" class="flex h-14 w-14 items-center justify-center rounded-2xl overflow-hidden bg-slate-800/80 text-white shadow-lg">
+              <img v-if="app.iconUrl" :src="app.iconUrl" :alt="app.title" class="h-full w-full object-contain" />
+              <Box v-else class="h-7 w-7" />
+            </div>
+            <div v-else class="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br text-white shadow-lg" :class="app.accent">
+              <component :is="APP_ICONS[app.builtinId!]" class="h-7 w-7" />
+            </div>
+            <span class="text-xs font-semibold text-slate-100 leading-snug line-clamp-2 break-words">{{ app.title }}</span>
+            <span class="text-[10px] text-slate-400 line-clamp-2">{{ app.subtitle }}</span>
+            <span v-if="app.kind === 'puqapp' && app.effectiveMode === 'new_tab'" class="text-[9px] text-sky-300/80 flex items-center gap-0.5">
+              <ExternalLink class="h-2.5 w-2.5" /> New Tab
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shortcut Right-Click Context Menu -->
+    <div
+      v-if="contextMenu"
+      :style="{
+        left: `${contextMenu.x}px`,
+        top: `${contextMenu.y}px`,
+        backgroundColor: 'var(--puq-bg-window)',
+        borderColor: 'var(--puq-border-strong)',
+        color: 'var(--puq-text)',
+      }"
+      class="fixed z-[90] w-56 rounded-xl border p-1.5 shadow-2xl text-xs"
+      @click.stop
+    >
+      <template v-if="findMenuEntry(contextMenu.appId)?.kind === 'puqapp'">
+        <button
+          v-if="findMenuEntry(contextMenu.appId)?.openMode !== 'new_tab'"
+          type="button"
+          class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+          @click="launchFromMenu(contextMenu.appId, 'window')"
+        >
+          <Box class="h-3.5 w-3.5" />
+          <span>Open in Window</span>
+        </button>
+        <button
+          v-if="findMenuEntry(contextMenu.appId)?.openMode !== 'window'"
+          type="button"
+          class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+          @click="launchFromMenu(contextMenu.appId, 'new_tab')"
+        >
+          <ExternalLink class="h-3.5 w-3.5" />
+          <span>Open in New Tab</span>
+        </button>
+        <template v-if="findMenuEntry(contextMenu.appId)?.openMode === 'both'">
+          <div class="my-1 border-t" style="border-color: var(--puq-border);" />
+          <button
+            type="button"
+            class="w-full flex items-center justify-between rounded-lg px-3 py-1.5 text-left text-[11px] hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+            @click="setUserAppOpenMode(contextMenu.appId, 'window'); contextMenu = null"
+          >
+            <span>Default: Desktop Window</span>
+            <span v-if="findMenuEntry(contextMenu.appId)?.effectiveMode === 'window'" class="text-[#0077e6] font-bold">&#10003;</span>
+          </button>
+          <button
+            type="button"
+            class="w-full flex items-center justify-between rounded-lg px-3 py-1.5 text-left text-[11px] hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+            @click="setUserAppOpenMode(contextMenu.appId, 'new_tab'); contextMenu = null"
+          >
+            <span>Default: New Tab</span>
+            <span v-if="findMenuEntry(contextMenu.appId)?.effectiveMode === 'new_tab'" class="text-[#0077e6] font-bold">&#10003;</span>
+          </button>
+        </template>
+      </template>
+      <button
+        v-else
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="launchFromMenu(contextMenu.appId)"
+      >
+        <component :is="APP_ICONS[contextMenu.appId as AppId]" class="h-3.5 w-3.5" />
+        <span>Open {{ getAppDef(contextMenu.appId as AppId).title }}</span>
+      </button>
+
+      <button
+        v-if="contextMenu.source === 'desktop' || shortcutSet.has(contextMenu.appId)"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left text-rose-600 hover:bg-rose-500/10 transition cursor-pointer"
+        @click="removeShortcutFromDesktop(contextMenu.appId)"
+      >
+        <Trash2 class="h-3.5 w-3.5" />
+        <span>Remove Shortcut</span>
+      </button>
+
+      <button
+        v-else
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="addShortcutToDesktop(contextMenu.appId)"
+      >
+        <Plus class="h-3.5 w-3.5" />
+        <span>Add to Desktop</span>
+      </button>
+    </div>
+
+    <!-- Desktop Background Context Menu -->
+    <div
+      v-if="desktopCtxMenu"
+      :style="{ left: `${desktopCtxMenu.x}px`, top: `${desktopCtxMenu.y}px`, backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border-strong)', color: 'var(--puq-text)' }"
+      class="fixed z-[90] w-52 rounded-xl border p-1.5 shadow-2xl text-xs"
+      @click.stop
+    >
+      <button
+        v-if="canUseApp('file-manager')"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="openApp('file-manager'); desktopCtxMenu = null"
+      >
+        <FolderOpen class="h-3.5 w-3.5 text-sky-500" />
+        <span>Open File Manager</span>
+      </button>
+      <button
+        v-if="canUseApp('control-panel')"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="openApp('control-panel'); desktopCtxMenu = null"
+      >
+        <Settings class="h-3.5 w-3.5 text-slate-500" />
+        <span>Open Control Panel</span>
+      </button>
+      <button
+        v-if="canUseApp('storage-manager')"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="openApp('storage-manager'); desktopCtxMenu = null"
+      >
+        <HardDrive class="h-3.5 w-3.5 text-emerald-500" />
+        <span>Open Storage Manager</span>
+      </button>
+      <button
+        v-if="canUseApp('resource-monitor')"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="openApp('resource-monitor'); desktopCtxMenu = null"
+      >
+        <Activity class="h-3.5 w-3.5 text-amber-500" />
+        <span>Open Resource Monitor</span>
+      </button>
+      <div
+        v-if="canUseApp('file-manager') || canUseApp('control-panel') || canUseApp('storage-manager') || canUseApp('resource-monitor')"
+        class="my-1 border-t"
+        style="border-color: var(--puq-border);"
+      />
+      <button
+        v-if="canUseWidgets"
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="toggleWidgetsButton(); desktopCtxMenu = null"
+      >
+        <PanelRight class="h-3.5 w-3.5" />
+        <span>{{ showWidgets ? 'Hide Widgets Panel' : 'Show Widgets Panel' }}</span>
+      </button>
+      <button
+        type="button"
+        class="w-full flex items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-[#e8f3ff] hover:text-[#0077e6] transition cursor-pointer"
+        @click="openPersonal('account'); desktopCtxMenu = null"
+      >
+        <User class="h-3.5 w-3.5" />
+        <span>Personal Settings</span>
+      </button>
+    </div>
+
+    <!-- Centralized Notification Center Slide-over -->
+    <NotificationDrawer
+      :open="showNotifications"
+      :items="displayNotifications"
+      :on-clear-all="clearAllNotifications"
+      @close="showNotifications = false"
+      @refresh="void fetchNotifications()"
+      @show-all="showNotifications = false; openApp('notifications')"
+      @navigate="(appId, section) => openApp(appId, section)"
+    />
+
+    <!-- Restart / Shut Down Confirmation Dialog -->
+    <div
+      v-if="confirmPowerAction"
+      class="fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/35 p-4"
+      @click.self="!powerSending && (confirmPowerAction = null)"
+    >
+      <div
+        class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden"
+        style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+      >
+        <WindowLoaderOverlay :loading="powerSending || powerPreflightLoading" :label="powerPreflightLoading ? 'Checking active storage tasks...' : 'Sending command...'" />
+        <header
+          data-drag-handle="true"
+          class="flex items-center justify-between border-b px-5 py-3 text-sm font-semibold"
+          style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border);"
+        >
+          <span>{{ confirmPowerAction === 'restart' ? 'Restart System' : 'Shut Down System' }}</span>
+          <button
+            type="button"
+            class="rounded p-1 hover:bg-black/5 cursor-pointer"
+            style="color: var(--puq-text-muted);"
+            @click="!powerSending && (confirmPowerAction = null)"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </header>
+        <div class="p-6 space-y-4">
+          <div class="text-sm font-medium leading-relaxed">
+            {{ confirmPowerAction === 'restart' ? 'Are you sure you want to restart?' : 'Are you sure you want to shut down?' }}
+          </div>
+
+        <div
+          v-if="(powerPreflight?.critical_tasks.length ?? 0) > 0"
+          class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs space-y-2"
+        >
+          <div class="flex items-center gap-1.5 font-semibold text-rose-600">
+            <AlertTriangle class="h-4 w-4 shrink-0" />
+            <span>Critical storage tasks running</span>
+          </div>
+          <ul class="space-y-1 text-[11px]">
+            <li v-for="(t, i) in powerPreflight?.critical_tasks || []" :key="i" class="flex items-center justify-between gap-2">
+              <span class="truncate"><strong>{{ t.target }}</strong> &mdash; {{ t.label }}</span>
+              <span v-if="t.percent > 0" class="font-mono shrink-0">{{ t.percent.toFixed(1) }}%</span>
+            </li>
+          </ul>
+          <label class="flex items-start gap-2 pt-1 text-[11px] cursor-pointer select-none">
+            <input v-model="powerForceAck" type="checkbox" class="mt-0.5 accent-rose-600" />
+            <span>I understand interrupting active RAID/volume modifications may cause corruption — proceed anyway.</span>
+          </label>
+        </div>
+
+        <div
+          v-if="(powerPreflight?.warning_tasks.length ?? 0) > 0"
+          class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-1.5"
+        >
+          <div class="font-semibold text-amber-700">Background storage tasks active (will resume on boot):</div>
+          <ul class="space-y-1 text-[11px]">
+            <li v-for="(t, i) in powerPreflight?.warning_tasks || []" :key="i" class="flex items-center justify-between gap-2">
+              <span class="truncate"><strong>{{ t.target }}</strong> &mdash; {{ t.label }}</span>
+              <span v-if="t.percent > 0" class="font-mono shrink-0">{{ t.percent.toFixed(1) }}%</span>
+            </li>
+          </ul>
+        </div>
+
+        <InlineErrorAlert :message="powerErr" />
+
+        <div class="flex justify-end gap-2.5 pt-1">
+          <button
+            type="button"
+            class="rounded-full border px-4 py-1.5 text-xs font-medium hover:bg-black/5 cursor-pointer"
+            style="border-color: var(--puq-border-strong);"
+            @click="confirmPowerAction = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+            :disabled="(powerPreflight?.critical_tasks.length ?? 0) > 0 && !powerForceAck"
+            @click="executePowerAction"
+          >
+            OK
+          </button>
+        </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Reboot / Shutdown / Offline Overlay -->
+    <PowerStateOverlay
+      v-if="activePowerMode"
+      :mode="activePowerMode"
+      :hostname="state.hostname"
+      :remaining-seconds="rebootCountdown"
+      :status-note="powerStatusNote"
+      @check-now="checkPoweredOffConnectionNow"
+    />
+
+    <!-- Unexpected Connection Loss Watchdog Overlay -->
+    <div
+      v-else-if="connectionLost"
+      data-no-modal-drag="true"
+      class="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-6 select-none"
+    >
+      <div
+        class="w-full max-w-md rounded-2xl border p-7 text-center shadow-2xl space-y-4"
+        style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+      >
+        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/15 text-rose-600">
+          <WifiOff class="h-6 w-6" />
+        </div>
+        <h2 class="text-base font-semibold">Connection to {{ state.hostname }} lost</h2>
+        <p class="text-xs leading-relaxed" style="color: var(--puq-text-muted);">
+          {{ reconnectNote }}
+        </p>
+        <div class="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[11px] font-mono" style="border-color: var(--puq-border);">
+          <Loader2 class="h-3.5 w-3.5 animate-spin text-[#0077e6]" />
+          <span>Monitoring link &amp; boot state</span>
+        </div>
+        <div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] disabled:opacity-50 cursor-pointer"
+            :disabled="watchdogChecking"
+            @click="retryConnectionNow"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': watchdogChecking }" />
+            <span>Check Connection Now</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Session Expired / Server Restart Authentication Overlay -->
+    <div
+      v-else-if="authRequired"
+      data-no-modal-drag="true"
+      class="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-6 select-none"
+    >
+      <div
+        class="w-full max-w-md rounded-2xl border p-7 text-center shadow-2xl space-y-4"
+        style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+      >
+        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#0077e6]/15 text-[#0077e6]">
+          <LogOut class="h-6 w-6" />
+        </div>
+        <h2 class="text-base font-semibold">
+          {{ authReason === 'locked' ? `Vault locked on ${state.hostname}` : 'Authentication required' }}
+        </h2>
+        <p class="text-xs leading-relaxed" style="color: var(--puq-text-muted);">
+          {{ authNote }}
+        </p>
+        <div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer"
+            @click="goToSignIn"
+          >
+            <LogOut class="h-3.5 w-3.5" />
+            <span>{{ authReason === 'locked' ? 'Unlock & Sign In' : 'Sign In' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

@@ -1,0 +1,48 @@
+# Binaries and build outputs
+/bin/
+
+/dist/
+*.exe
+*.out
+*.test
+
+# Web frontend
+web/node_modules/
+web/dist/
+web/.vite/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+build/.cache/
+
+# Disk, USB, and rootfs images
+*.img
+*.iso
+*.raw
+*.qcow2
+*.squashfs
+*.cpio
+*.cpio.gz
+*.cpio.zst
+*.luks
+*.tar.zst
+
+# Secrets, keys, and local configs
+*.key
+*.pem
+*.crt
+.env
+.env.*
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+
+# Private design references (not published)
+/docs/ui-reference/
+# Python bytecode
+__pycache__/
+*.pyc

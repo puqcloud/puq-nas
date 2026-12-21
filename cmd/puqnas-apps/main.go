@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/puqcloud/puq-nas/internal/apps"
+	"github.com/puqcloud/puq-nas/internal/runtime"
+	"github.com/puqcloud/puq-nas/internal/svc"
+	"github.com/puqcloud/puq-nas/internal/version"
+)
+
+func main() {
+	sock := flag.String("sock", apps.DefaultAppsSocket, "Unix domain socket path for apps service")
+	systemSock := flag.String("system-sock", runtime.DefaultSystemSocket, "System service Unix socket path")
+	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage service Unix socket path")
+	gatewaySock := flag.String("gateway-sock", "/run/puqnas/sockets/gateway.sock", "Gateway Unix socket path for SSE events")
+	seedDir := flag.String("seed-dir", apps.DefaultSeedAppsDir, "Directory containing built-in seed apps")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
+	flag.Parse()
+
+	if *showVersion {
+		info := version.Current()
+		fmt.Printf("puqnas-apps os=%s boot=%s commit=%s date=%s\n",
+			info.OSVersion, info.BootVersion, info.Commit, info.BuildDate)
+		return
+	}
+
+	mgr := apps.NewManager(*systemSock, *storageSock, *gatewaySock, apps.DefaultAppsRunDir, *seedDir)
+	srv := apps.NewServer(mgr)
+	srv.SetStartupStatus(true, "Starting Docker Engine & PUQ Applications...")
+
+	bootCtx, cancelBoot := context.WithCancel(context.Background())
+	defer cancelBoot()
+
+	go func() {
+		defer srv.SetStartupStatus(false, "")
+		backoff := 2 * time.Second
+		for attempt := 0; ; attempt++ {
+			if bootCtx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(bootCtx, 45*time.Second)
+			err := mgr.Bootstrap(ctx)
+			cancel()
+			if err == nil {
+				return
+			}
+			if bootCtx.Err() != nil {
+				return
+			}
+			log.Printf("puqnas-apps bootstrap attempt %d: %v", attempt+1, err)
+			if attempt >= 2 {
+				// After initial transient retries, do not hold the global startup banner indefinitely,
+				// while continuing background reconciliation until storage is ready.
+				srv.SetStartupStatus(false, "")
+			}
+			select {
+			case <-bootCtx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 15*time.Second {
+				backoff *= 2
+				if backoff > 15*time.Second {
+					backoff = 15 * time.Second
+				}
+			}
+		}
+	}()
+
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ln, err := svc.ListenUnix(*sock, 0o660)
+	if err != nil {
+		log.Fatalf("puqnas-apps failed to listen on %s: %v", *sock, err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("puqnas-apps starting on UDS %s", *sock)
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("puqnas-apps server error: %v", err)
+		}
+	case sig := <-sigCh:
+		log.Printf("puqnas-apps received signal %s, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+		mgr.Shutdown(ctx)
+	}
+}

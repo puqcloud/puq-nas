@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package apps
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/puqcloud/puq-nas/internal/docker"
+	"github.com/puqcloud/puq-nas/internal/runtime"
+)
+
+func TestPrepareRuntimePathsAndComposeRender(t *testing.T) {
+	tmp := t.TempDir()
+	paths, err := PrepareRuntimePaths(
+		tmp,
+		"hello-puq-app",
+		"secret-token-xyz",
+		[]string{"-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----"},
+		"Europe/Kyiv",
+		map[string]map[string]string{"en": {"hello": "world"}},
+	)
+	if err != nil {
+		t.Fatalf("PrepareRuntimePaths: %v", err)
+	}
+
+	tokData, err := os.ReadFile(paths.TokenFile)
+	if err != nil || strings.TrimSpace(string(tokData)) != "secret-token-xyz" {
+		t.Fatalf("unexpected token file: %v %q", err, string(tokData))
+	}
+	caData, err := os.ReadFile(paths.CABundleFile)
+	if err != nil || !strings.Contains(string(caData), "TESTCA") {
+		t.Fatalf("expected custom CA in bundle, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(paths.WorkerPuqDir, "app.token")); !os.IsNotExist(err) {
+		t.Fatalf("worker-puq must NOT contain app.token")
+	}
+
+	app := &InstalledApp{
+		ID:      "hello-puq-app",
+		Version: "1.0.0",
+		Manifest: AppManifest{
+			ID:             "hello-puq-app",
+			PrimaryService: "app",
+			ExecutionMode:  "shared-personal",
+			DockerAccess:   "none",
+			StorageSlots: []StorageSlotSpec{
+				{ID: "data", Label: "Data", ContainerPath: "/puq/slots/data", TierHint: "flash", Required: true},
+			},
+		},
+		Compose: ComposeDefinition{
+			Services: map[string]ComposeService{
+				"app": {Image: "ghcr.io/puqcloud/hello-puq-app:1.0.0"},
+				"db":  {Image: "postgres:16"},
+			},
+		},
+		SlotVolumes: map[string]string{
+			"data": filepath.Join(tmp, "vol1/@puq-apps/hello-puq-app/slots/data"),
+		},
+	}
+
+	ctxPayload := BuildRuntimeContext("puqnas", "1.0.0", runtime.RegionalOptions{Timezone: "Europe/Kyiv", DisplayLanguage: "en"}, app)
+	if err := WriteContextJSON(paths, ctxPayload); err != nil {
+		t.Fatalf("WriteContextJSON: %v", err)
+	}
+
+	raw, err := RenderComposeJSON(app, paths, app.SlotVolumes, "Europe/Kyiv")
+	if err != nil {
+		t.Fatalf("RenderComposeJSON: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal compose.generated.json: %v", err)
+	}
+	svcs := parsed["services"].(map[string]any)
+	appSvc := svcs["app"].(map[string]any)
+	dbSvc := svcs["db"].(map[string]any)
+	if !strings.Contains(strings.Join(toStringSlice(appSvc["volumes"]), ","), "primary-puq:/run/puq") {
+		t.Fatalf("primary service missing primary-puq mount")
+	}
+	if !strings.Contains(strings.Join(toStringSlice(dbSvc["volumes"]), ","), "worker-puq:/run/puq:ro") {
+		t.Fatalf("worker service missing read-only worker-puq mount")
+	}
+}
+
+func TestAllocateAppPortsCollisions(t *testing.T) {
+	specs := []PortSpec{
+		{ID: "web", Protocol: "tcp", ContainerPort: 8080, DefaultHostPort: 3035, Configurable: true},
+	}
+	if _, err := AllocateAppPorts(specs, nil, nil); err == nil {
+		t.Fatalf("expected reserved port 3035 to be rejected")
+	}
+	specs[0].DefaultHostPort = 18080
+	if _, err := AllocateAppPorts(specs, nil, map[int]string{18080: "other-app"}); err == nil {
+		t.Fatalf("expected collision with other-app to be rejected")
+	}
+	got, err := AllocateAppPorts(specs, map[string]int{"web": 18081}, nil)
+	if err != nil || got["web"].HostPort != 18081 {
+		t.Fatalf("expected valid allocation 18081, got %+v err=%v", got, err)
+	}
+}
+
+func TestHostAPITokenAndPermissionEnforcement(t *testing.T) {
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	srv := NewHostAPIServer("hello-puq-app", "tok-123", []string{"users.read"}, filepath.Join(t.TempDir(), "host.sock"), mgr)
+	h := srv.buildMux()
+
+	// Missing token -> 401
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/internal/app-api/v1/users/current", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	// Missing permission -> 403
+	req := httptest.NewRequest(http.MethodPost, "/internal/app-api/v1/notifications", strings.NewReader(`{"message":"hi"}`))
+	req.Header.Set("Authorization", "Bearer tok-123")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing notifications.send permission, got %d", rec2.Code)
+	}
+
+	// Permitted -> 200
+	req3 := httptest.NewRequest(http.MethodGet, "/internal/app-api/v1/users/current?uid=1000", nil)
+	req3.Header.Set("Authorization", "Bearer tok-123")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestAppProxyAdminPathWithoutTrailingSlash(t *testing.T) {
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	mgr.installed["hello-puq-app"] = &InstalledApp{
+		ID:      "hello-puq-app",
+		Version: "1.0.0",
+		Manifest: AppManifest{
+			ID: "hello-puq-app",
+			Windows: []WindowSpec{
+				{ID: "main", Path: "/", Role: "user"},
+				{ID: "admin", Path: "/admin/", Role: "admin"},
+			},
+		},
+	}
+	srv := NewServer(mgr)
+	h := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/app/hello-puq-app/admin", nil)
+	req.Header.Set("X-PUQ-User", "alice")
+	req.Header.Set("X-PUQ-Is-Admin", "false")
+	req.Header.Set("X-PUQ-App-Endpoints", "main")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin accessing /app/hello-puq-app/admin without admin endpoint perm, got %d", rec.Code)
+	}
+
+	// Non-admin with delegated "admin" endpoint only: / is 403, /admin passes RBAC (502 since no app.sock).
+	reqRoot := httptest.NewRequest(http.MethodGet, "/app/hello-puq-app/", nil)
+	reqRoot.Header.Set("X-PUQ-User", "alice")
+	reqRoot.Header.Set("X-PUQ-Is-Admin", "false")
+	reqRoot.Header.Set("X-PUQ-App-Endpoints", "admin")
+	recRoot := httptest.NewRecorder()
+	h.ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for / when only admin endpoint allowed, got %d", recRoot.Code)
+	}
+
+	reqAdm := httptest.NewRequest(http.MethodGet, "/app/hello-puq-app/admin/", nil)
+	reqAdm.Header.Set("X-PUQ-User", "alice")
+	reqAdm.Header.Set("X-PUQ-Is-Admin", "false")
+	reqAdm.Header.Set("X-PUQ-App-Endpoints", "admin")
+	recAdm := httptest.NewRecorder()
+	h.ServeHTTP(recAdm, reqAdm)
+	if recAdm.Code == http.StatusForbidden {
+		t.Fatalf("expected delegated admin endpoint to pass RBAC, got 403")
+	}
+}
+
+func TestAppIconSettingsCatalogAndPreferencesEndpoints(t *testing.T) {
+	seedDir := t.TempDir()
+	appDir := filepath.Join(seedDir, "hello-puq-app")
+	if err := os.MkdirAll(filepath.Join(appDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(appDir, "puq-app.json"), []byte(`{
+  "schema_version":"1.0","id":"hello-puq-app","name":"Hello PUQ App","version":"1.0.0",
+  "min_puqnas_version":"1.0.0","developer":"PUQcloud","category":"Utilities","description":"Test",
+  "primary_service":"app","execution_mode":"shared-personal",
+  "windows":[{"id":"main","title":"Hello","path":"/","role":"user","open_mode":"both","default_open_mode":"window"}]
+}`), 0o644)
+	_ = os.WriteFile(filepath.Join(appDir, "assets", "icon.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`), 0o644)
+
+	mgr := NewManager("", "", "", t.TempDir(), seedDir)
+	mgr.installed["hello-puq-app"] = &InstalledApp{
+		ID:      "hello-puq-app",
+		Name:    "Hello PUQ App",
+		Version: "1.0.0",
+		Manifest: AppManifest{
+			ID: "hello-puq-app",
+			Windows: []WindowSpec{
+				{ID: "main", Title: "Hello", Path: "/", Role: "user", OpenMode: "both", DefaultOpenMode: "window"},
+				{ID: "locked", Title: "Locked", Path: "/l", Role: "user", OpenMode: "new_tab", DefaultOpenMode: "new_tab"},
+			},
+		},
+	}
+	srv := NewServer(mgr)
+	h := srv.Handler()
+
+	// Icon endpoint with CSP
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/apps/hello-puq-app/icon", nil)
+	req.Header.Set("X-PUQ-User", "alice")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("unexpected icon response: %d csp=%q", rec.Code, rec.Header().Get("Content-Security-Policy"))
+	}
+
+	// Catalog endpoint
+	reqCat := httptest.NewRequest(http.MethodGet, "/api/v1/apps/catalog", nil)
+	reqCat.Header.Set("X-PUQ-User", "admin")
+	recCat := httptest.NewRecorder()
+	h.ServeHTTP(recCat, reqCat)
+	if recCat.Code != http.StatusOK || !strings.Contains(recCat.Body.String(), `"hello-puq-app"`) {
+		t.Fatalf("unexpected catalog response: %d %s", recCat.Code, recCat.Body.String())
+	}
+
+	// Settings validation (reject http:// or localhost SSRF)
+	reqBadSet := httptest.NewRequest(http.MethodPut, "/api/v1/apps/settings", strings.NewReader(`{"package_sources":[{"name":"bad","url":"http://127.0.0.1/repo"}]}`))
+	reqBadSet.Header.Set("X-PUQ-User", "admin")
+	reqBadSet.Header.Set("X-PUQ-Is-Admin", "true")
+	recBadSet := httptest.NewRecorder()
+	h.ServeHTTP(recBadSet, reqBadSet)
+	if recBadSet.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-HTTPS/localhost source, got %d", recBadSet.Code)
+	}
+
+	// Preferences update on "both" window succeeds; locked window fails
+	reqPrefOK := httptest.NewRequest(http.MethodPut, "/api/v1/apps/hello-puq-app/preferences", strings.NewReader(`{"window_open_modes":{"main":"new_tab"}}`))
+	reqPrefOK.Header.Set("X-PUQ-User", "admin")
+	reqPrefOK.Header.Set("X-PUQ-Is-Admin", "true")
+	recPrefOK := httptest.NewRecorder()
+	h.ServeHTTP(recPrefOK, reqPrefOK)
+	if recPrefOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for preferences update, got %d: %s", recPrefOK.Code, recPrefOK.Body.String())
+	}
+
+	reqPrefBad := httptest.NewRequest(http.MethodPut, "/api/v1/apps/hello-puq-app/preferences", strings.NewReader(`{"window_open_modes":{"locked":"window"}}`))
+	reqPrefBad.Header.Set("X-PUQ-User", "admin")
+	reqPrefBad.Header.Set("X-PUQ-Is-Admin", "true")
+	recPrefBad := httptest.NewRecorder()
+	h.ServeHTTP(recPrefBad, reqPrefBad)
+	if recPrefBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for locked window override, got %d", recPrefBad.Code)
+	}
+
+	// Per-window distinct icons + fallback
+	mgr.installed["hello-puq-app"].Icons = map[string]AppIconAsset{
+		"package":      {Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`), MediaType: "image/svg+xml"},
+		"window:main":  {Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle cx="1" cy="1" r="1"/></svg>`), MediaType: "image/svg+xml"},
+		"window:admin": {Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><polygon points="0,0 1,1 0,1"/></svg>`), MediaType: "image/svg+xml"},
+	}
+	for winQ, expectSub := range map[string]string{
+		"":       "<rect",
+		"main":   "<circle",
+		"admin":  "<polygon",
+		"other":  "<rect",
+	} {
+		u := "/api/v1/apps/hello-puq-app/icon"
+		if winQ != "" {
+			u += "?window=" + winQ
+		}
+		ri := httptest.NewRequest(http.MethodGet, u, nil)
+		ri.Header.Set("X-PUQ-User", "alice")
+		rci := httptest.NewRecorder()
+		h.ServeHTTP(rci, ri)
+		if rci.Code != http.StatusOK || !strings.Contains(rci.Body.String(), expectSub) {
+			t.Fatalf("window=%q expected %q, got %d %s", winQ, expectSub, rci.Code, rci.Body.String())
+		}
+	}
+
+	// per-user-instance policy endpoint
+	mgr.installed["ws"] = &InstalledApp{
+		ID:   "ws",
+		Name: "WS",
+		Manifest: AppManifest{
+			ID:             "ws",
+			ExecutionMode:  "per-user-instance",
+			InstancePolicy: &InstancePolicy{DefaultIdleSleepMinutes: 15, AllowAdminOverride: true, DeleteUserDataOnUserDelete: true},
+		},
+	}
+	rPol := httptest.NewRequest(http.MethodPut, "/api/v1/apps/ws/instance-policy", strings.NewReader(`{"idle_sleep_minutes":30}`))
+	rPol.Header.Set("X-PUQ-User", "admin")
+	rPol.Header.Set("X-PUQ-Is-Admin", "true")
+	recPol := httptest.NewRecorder()
+	h.ServeHTTP(recPol, rPol)
+	if recPol.Code != http.StatusOK || !strings.Contains(recPol.Body.String(), `"idle_sleep_minutes":30`) {
+		t.Fatalf("expected 200 with idle_sleep_minutes=30, got %d %s", recPol.Code, recPol.Body.String())
+	}
+}
+
+func toStringSlice(v any) []string {
+	raw, _ := v.([]any)
+	out := make([]string, 0, len(raw))
+	for _, x := range raw {
+		out = append(out, x.(string))
+	}
+	return out
+}
+
+func TestAllocateAppPortsWithOwnedAndImageClassification(t *testing.T) {
+	// Self-owned busy port should be accepted when ownedBySelf matches.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	busyPort := ln.Addr().(*net.TCPAddr).Port
+
+	specs := []PortSpec{{ID: "http_probe", Protocol: "tcp", ContainerPort: 8090, DefaultHostPort: busyPort, Configurable: true}}
+	if _, err := AllocateAppPorts(specs, map[string]int{"http_probe": busyPort}, nil); err == nil {
+		t.Fatalf("expected busy port %d to fail without ownedBySelf", busyPort)
+	}
+	assigned, err := AllocateAppPortsWithOwned(specs, map[string]int{"http_probe": busyPort}, nil, map[string]int{"http_probe": busyPort})
+	if err != nil || assigned["http_probe"].HostPort != busyPort {
+		t.Fatalf("expected owned port %d to succeed, got %+v err=%v", busyPort, assigned, err)
+	}
+
+	// Image classification must protect puqnas.scope=user and sleeping app images, while marking unused app images deletable.
+	imgs := []docker.ImageSummary{
+		{ID: "sha256:appactive", RepoTags: []string{"puqcloud/hello:1.0.0"}, Size: 1000, Labels: map[string]string{"puqnas.scope": "app"}},
+		{ID: "sha256:appsleeping", RepoTags: []string{"puqcloud/ws:1.0.0"}, Size: 2000, Labels: map[string]string{"puqnas.scope": "app"}},
+		{ID: "sha256:appunused", RepoTags: []string{"puqcloud/probe:1.0.0"}, Size: 3000, Labels: map[string]string{"puqnas.scope": "app"}},
+		{ID: "sha256:userimg", RepoTags: []string{"nginx:latest"}, Size: 4000, Labels: map[string]string{"puqnas.scope": "user"}},
+	}
+	ctrs := []docker.ContainerSummary{
+		{ID: "c1", Image: "puqcloud/hello:1.0.0", ImageID: "sha256:appactive", Labels: map[string]string{"puqnas.scope": "app", "puqnas.app_id": "hello"}},
+	}
+	installed := []*InstalledApp{
+		{ID: "hello", Name: "Hello", Compose: ComposeDefinition{Services: map[string]ComposeService{"web": {Image: "puqcloud/hello:1.0.0"}}}},
+		{ID: "ws", Name: "WS", Compose: ComposeDefinition{Services: map[string]ComposeService{"ws": {Image: "puqcloud/ws:1.0.0"}}}},
+	}
+	views := classifyAppImages(imgs, ctrs, installed, map[string]bool{"puqcloud/probe:1.0.0": true})
+	byID := map[string]AppImageView{}
+	for _, v := range views {
+		byID[v.ID] = v
+	}
+	if byID["sha256:appactive"].Deletable || !byID["sha256:appactive"].InUse {
+		t.Fatalf("active app image must be in_use and not deletable: %+v", byID["sha256:appactive"])
+	}
+	if byID["sha256:appsleeping"].Deletable || !byID["sha256:appsleeping"].InUse {
+		t.Fatalf("sleeping installed app image must be protected: %+v", byID["sha256:appsleeping"])
+	}
+	if !byID["sha256:appunused"].Deletable || byID["sha256:appunused"].Scope != "app" {
+		t.Fatalf("unused app image must be deletable and scope=app: %+v", byID["sha256:appunused"])
+	}
+	if byID["sha256:userimg"].Deletable || !byID["sha256:userimg"].ProtectedUser {
+		t.Fatalf("user docker image must be protected_user and never deletable: %+v", byID["sha256:userimg"])
+	}
+
+	// Missing slot directory detection in toPublicView.
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	missingSlot := filepath.Join(t.TempDir(), "does-not-exist")
+	view := mgr.toPublicView(context.Background(), &InstalledApp{
+		ID:          "probe",
+		Name:        "Probe",
+		Status:      "stopped",
+		SlotVolumes: map[string]string{"data": missingSlot},
+		Manifest: AppManifest{
+			ID:           "probe",
+			StorageSlots: []StorageSlotSpec{{ID: "data", Label: "Data", ContainerPath: "/puq/slots/data"}},
+		},
+	})
+	if !view.DataMissing || !view.RepairNeeded {
+		t.Fatalf("expected DataMissing=true and RepairNeeded=true, got %+v", view)
+	}
+}
+
+func TestAppOperationProgressEndpointsAndNotFoundStatus(t *testing.T) {
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	mgr.installed["sample-app"] = &InstalledApp{
+		ID:      "sample-app",
+		Name:    "Sample App",
+		Version: "1.0.0",
+		Status:  "stopped",
+		Manifest: AppManifest{
+			ID:   "sample-app",
+			Name: "Sample App",
+		},
+	}
+	srv := NewServer(mgr)
+	h := srv.Handler()
+
+	// Missing app uninstall must return 404 Not Found.
+	reqMissing := httptest.NewRequest(http.MethodDelete, "/api/v1/apps/nonexistent-app?delete_data=false", nil)
+	reqMissing.Header.Set("X-PUQ-User", "admin")
+	reqMissing.Header.Set("X-PUQ-Is-Admin", "true")
+	recMissing := httptest.NewRecorder()
+	h.ServeHTTP(recMissing, reqMissing)
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing app uninstall, got %d (%s)", recMissing.Code, recMissing.Body.String())
+	}
+
+	// Uninstall installed app and verify operation progress is recorded.
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/v1/apps/sample-app?delete_data=false", nil)
+	reqDel.Header.Set("X-PUQ-User", "admin")
+	reqDel.Header.Set("X-PUQ-Is-Admin", "true")
+	recDel := httptest.NewRecorder()
+	h.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on uninstall, got %d (%s)", recDel.Code, recDel.Body.String())
+	}
+
+	reqOp := httptest.NewRequest(http.MethodGet, "/api/v1/apps/sample-app/operation", nil)
+	reqOp.Header.Set("X-PUQ-User", "admin")
+	recOp := httptest.NewRecorder()
+	h.ServeHTTP(recOp, reqOp)
+	if recOp.Code != http.StatusOK {
+		t.Fatalf("expected 200 on operation progress get, got %d (%s)", recOp.Code, recOp.Body.String())
+	}
+	var op AppOperationProgress
+	if err := json.Unmarshal(recOp.Body.Bytes(), &op); err != nil {
+		t.Fatalf("decode operation progress: %v", err)
+	}
+	if op.Operation != "uninstall" || op.State != "completed" || op.Percent != 100 {
+		t.Fatalf("unexpected uninstall operation progress: %+v", op)
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/apps/operations", nil)
+	reqList.Header.Set("X-PUQ-User", "admin")
+	recList := httptest.NewRecorder()
+	h.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), `"sample-app"`) {
+		t.Fatalf("expected sample-app in operations list, got %d (%s)", recList.Code, recList.Body.String())
+	}
+}
+
+func TestSharedMultiContainerGPUAssignmentAndValidation(t *testing.T) {
+	// Reject raw /dev paths; accept valid CDI GPU targets.
+	if _, err := ValidateAndNormalizeCDIDevices([]string{"/dev/sda"}); err == nil {
+		t.Fatal("expected /dev/sda to be rejected by ValidateAndNormalizeCDIDevices")
+	}
+	norm, err := ValidateAndNormalizeCDIDevices([]string{"nvidia.com/gpu=1", "nvidia.com/gpu=0", "nvidia.com/gpu=1"})
+	if err != nil || len(norm) != 2 || norm[0] != "nvidia.com/gpu=0" || norm[1] != "nvidia.com/gpu=1" {
+		t.Fatalf("unexpected normalized CDI devices: %v (err=%v)", norm, err)
+	}
+
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	mgr.mu.Lock()
+	mgr.installed["app-one"] = &InstalledApp{
+		ID:     "app-one",
+		Name:   "App One",
+		Status: "stopped",
+		Manifest: AppManifest{
+			ID:             "app-one",
+			Name:           "App One",
+			Version:        "1.0.0",
+			Category:       "Multimedia",
+			PrimaryService: "web",
+			ExecutionMode:  "shared-service",
+			Windows:        []WindowSpec{{ID: "main", Title: "App One", Path: "/", Role: "user"}},
+		},
+		Compose: ComposeDefinition{
+			Services: map[string]ComposeService{"web": {Image: "example/one:1"}},
+		},
+	}
+	mgr.installed["app-two"] = &InstalledApp{
+		ID:     "app-two",
+		Name:   "App Two",
+		Status: "stopped",
+		Manifest: AppManifest{
+			ID:             "app-two",
+			Name:           "App Two",
+			Version:        "1.0.0",
+			Category:       "Multimedia",
+			PrimaryService: "web",
+			ExecutionMode:  "shared-service",
+			Windows:        []WindowSpec{{ID: "main", Title: "App Two", Path: "/", Role: "user"}},
+		},
+		Compose: ComposeDefinition{
+			Services: map[string]ComposeService{"web": {Image: "example/two:1"}},
+		},
+	}
+	mgr.mu.Unlock()
+
+	// Both apps can simultaneously be assigned the exact same GPU (nvidia.com/gpu=0) without exclusive lock,
+	// while app-two also takes GPU 1.
+	v1, err := mgr.UpdateAppGPUs(context.Background(), "app-one", []string{"nvidia.com/gpu=0"})
+	if err != nil || len(v1.AssignedGPUs) != 1 || v1.AssignedGPUs[0] != "nvidia.com/gpu=0" {
+		t.Fatalf("UpdateAppGPUs app-one: %v %+v", err, v1)
+	}
+	v2, err := mgr.UpdateAppGPUs(context.Background(), "app-two", []string{"nvidia.com/gpu=0", "nvidia.com/gpu=1"})
+	if err != nil || len(v2.AssignedGPUs) != 2 {
+		t.Fatalf("UpdateAppGPUs app-two: %v %+v", err, v2)
+	}
+}

@@ -1,0 +1,21 @@
+{
+  "services": {
+    "db": {
+      "image": "puqnas/puq-notes-stack-db:1.0.0",
+      "command": ["-mode=stack-db"],
+      "restart": "unless-stopped"
+    },
+    "worker": {
+      "image": "puqnas/puq-notes-stack-worker:1.0.0",
+      "command": ["-mode=stack-worker"],
+      "depends_on": ["db"],
+      "restart": "unless-stopped"
+    },
+    "web": {
+      "image": "puqnas/puq-notes-stack-web:1.0.0",
+      "command": ["-mode=stack-web"],
+      "depends_on": ["db"],
+      "restart": "unless-stopped"
+    }
+  }
+}

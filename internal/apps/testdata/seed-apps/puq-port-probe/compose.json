@@ -1,0 +1,15 @@
+{
+  "services": {
+    "probe": {
+      "image": "puqcloud/puq-port-probe:1.0.0",
+      "command": ["-mode", "port-probe"],
+      "restart": "unless-stopped",
+      "healthcheck": {
+        "test": ["CMD", "/puq-app", "-healthcheck"],
+        "interval": "15s",
+        "timeout": "3s",
+        "retries": 3
+      }
+    }
+  }
+}

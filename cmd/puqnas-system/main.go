@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/puqcloud/puq-nas/internal/api"
+	"github.com/puqcloud/puq-nas/internal/runtime"
+	"github.com/puqcloud/puq-nas/internal/storage"
+	"github.com/puqcloud/puq-nas/internal/supervisor"
+	"github.com/puqcloud/puq-nas/internal/svc"
+	"github.com/puqcloud/puq-nas/internal/system"
+	"github.com/puqcloud/puq-nas/internal/version"
+)
+
+func main() {
+	md0Dir := flag.String("md0", "/mnt/md0", "Mounted read-only md0 system directory")
+	slot := flag.String("slot", "", "Active boot slot (auto-detected from /proc/cmdline when empty)")
+	sock := flag.String("sock", runtime.DefaultSystemSocket, "Unix domain socket path for system service")
+	supervisorSock := flag.String("supervisor-sock", supervisor.DefaultSupervisorSocket, "Supervisor Unix socket path")
+	gatewaySock := flag.String("gateway-sock", "/run/puqnas/sockets/gateway.sock", "Gateway Unix socket path for SSE event forwarding")
+	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage Unix socket path for power preflight")
+	coreSock := flag.String("core-sock", "", "Deprecated alias for -storage-sock")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
+	flag.Parse()
+
+	if *showVersion {
+		info := version.Current()
+		fmt.Printf("puqnas-system os=%s boot=%s commit=%s date=%s\n",
+			info.OSVersion, info.BootVersion, info.Commit, info.BuildDate)
+		return
+	}
+
+	if os.Geteuid() == 0 {
+		rep := system.ApplyKernelTuning(system.DefaultTuningOptions())
+		log.Printf("puqnas-system kernel tuning applied (profile=%s applied=%d skipped=%d errors=%d nofile=%d/%d)",
+			rep.Profile, rep.AppliedCount, rep.SkippedCount, rep.ErrorCount, rep.RlimitNofileSoft, rep.RlimitNofileHard)
+	}
+
+	rt := runtime.NewManager(*md0Dir, *slot)
+	srv := api.NewSystemServiceServer(rt)
+	if *supervisorSock != "" {
+		srv.SetSupervisorClient(supervisor.NewClient(*supervisorSock))
+	}
+	if *gatewaySock != "" {
+		srv.SetEventForwarder(*gatewaySock)
+	}
+	resolvedStorageSock := *storageSock
+	if *coreSock != "" {
+		resolvedStorageSock = *coreSock
+	}
+	if resolvedStorageSock != "" {
+		storageClient := svc.NewUnixHTTPClient(resolvedStorageSock, 3*time.Second)
+		startupStorageClient := svc.NewUnixHTTPClient(resolvedStorageSock, 1200*time.Millisecond)
+		startupAppsClient := svc.NewUnixHTTPClient("/run/puqnas/sockets/apps.sock", 1200*time.Millisecond)
+		rt.SetStartupStatusProbe(func() (bool, string) {
+			probeOne := func(client *http.Client, sockPath, endpoint, startingMsg string) (bool, string) {
+				if _, err := os.Stat(sockPath); err != nil {
+					return false, ""
+				}
+				req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+				if err != nil {
+					return false, ""
+				}
+				res, err := client.Do(req)
+				if err != nil {
+					return true, startingMsg
+				}
+				defer func() { _ = res.Body.Close() }()
+				if res.StatusCode != http.StatusOK {
+					return false, ""
+				}
+				var st struct {
+					Initializing bool   `json:"initializing"`
+					Phase        string `json:"phase"`
+				}
+				if json.NewDecoder(io.LimitReader(res.Body, 8*1024)).Decode(&st) != nil {
+					return false, ""
+				}
+				return st.Initializing, st.Phase
+			}
+			if active, phase := probeOne(startupStorageClient, resolvedStorageSock, "http://unix/internal/v1/storage/startup-status", "Starting storage service..."); active {
+				return true, phase
+			}
+			if active, phase := probeOne(startupAppsClient, "/run/puqnas/sockets/apps.sock", "http://unix/internal/v1/engine/startup-status", "Starting Docker Engine & applications..."); active {
+				return true, phase
+			}
+			return false, ""
+		})
+		srv.SetPowerPreflightHook(func() storage.PowerPreflight {
+			fallback := storage.PowerPreflight{
+				CanPowerAction: true,
+				CriticalTasks:  []storage.PowerBlockerTask{},
+				WarningTasks:   []storage.PowerBlockerTask{},
+			}
+			req, err := http.NewRequest(http.MethodGet, "http://unix/internal/v1/power/preflight", nil)
+			if err != nil {
+				return fallback
+			}
+			res, err := storageClient.Do(req)
+			if err != nil {
+				return fallback
+			}
+			defer func() { _ = res.Body.Close() }()
+			if res.StatusCode != http.StatusOK {
+				return fallback
+			}
+			var pf storage.PowerPreflight
+			if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&pf) != nil {
+				return fallback
+			}
+			return pf
+		})
+	}
+
+	ln, err := svc.ListenUnix(*sock, 0o660)
+	if err != nil {
+		log.Fatalf("puqnas-system failed to listen on %s: %v", *sock, err)
+	}
+
+	stopRegional := make(chan struct{})
+	defer close(stopRegional)
+	go rt.StartRegionalSyncLoop(stopRegional)
+
+	errCh := make(chan error, 1)
+	go func() {
+		st := rt.State("")
+		log.Printf("puqnas-system starting on UDS %s (stage=%s slot=%s host=%s)", *sock, st.Stage, st.RunningSlot, st.Hostname)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("puqnas-system server error: %v", err)
+		}
+	case sig := <-sigCh:
+		log.Printf("puqnas-system received signal %s, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Fatalf("puqnas-system graceful shutdown failed: %v", err)
+		}
+	}
+}

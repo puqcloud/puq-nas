@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package storage
+
+import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/puqcloud/puq-nas/internal/runtime"
+)
+
+func waitFileTask(t *testing.T, m *Manager, user, id string) FileTask {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, task := range m.ListFileTasks(user, false) {
+			if task.ID == id && task.Status != TaskStatusRunning && task.Status != TaskStatusQueued {
+				return task
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for file task %s", id)
+	return FileTask{}
+}
+
+func TestFileManagerPermissionsPathTraversalUploadDownloadAndBackgroundTasks(t *testing.T) {
+	volMount := t.TempDir()
+	m, rt, _, _ := newTestSharedFolderManager(t, volMount)
+
+	sfRW, err := m.CreateSharedFolder(CreateSharedFolderRequest{
+		Name:              "Docs",
+		VolumeID:          "vol-1",
+		RecycleBinEnabled: true,
+		ChecksumEnabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfRO, err := m.CreateSharedFolder(CreateSharedFolderRequest{
+		Name:            "ReadOnly",
+		VolumeID:        "vol-1",
+		ChecksumEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = rt.CreateUser(runtime.CreateUserRequest{
+		Username: "bob",
+		Password: "StrongVaultUser99!",
+		FolderPerms: map[string]string{
+			sfRW.ID: runtime.FolderPermReadWrite,
+			sfRO.ID: runtime.FolderPermReadOnly,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin bob sees Docs (RW) and ReadOnly (RO).
+	roots, err := m.ListAccessibleRoots("bob")
+	if err != nil || len(roots) != 2 {
+		t.Fatalf("unexpected bob roots (%v): %+v", err, roots)
+	}
+
+	// ReadOnly folder rejects mkdir and upload.
+	if _, err := m.CreateDirectory("bob", "/ReadOnly", "blocked"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected permission denied on ReadOnly mkdir, got %v", err)
+	}
+
+	// Path traversal blocked.
+	if _, _, err := m.ListDirectory("bob", "/Docs/../../etc", ""); err == nil {
+		t.Fatal("expected traversal rejection")
+	}
+
+	// Create subfolder, upload nested file, and test keep_both collision.
+	if _, err := m.CreateDirectory("bob", "/Docs", "sub"); err != nil {
+		t.Fatalf("CreateDirectory: %v", err)
+	}
+	if _, err := m.SaveUploadedFile("bob", "/Docs", "sub/hello.txt", ConflictOverwrite, strings.NewReader("v1-payload"), 10); err != nil {
+		t.Fatalf("SaveUploadedFile: %v", err)
+	}
+	entryBoth, err := m.SaveUploadedFile("bob", "/Docs", "sub/hello.txt", ConflictKeepBoth, strings.NewReader("v2-payload"), 10)
+	if err != nil || entryBoth.Name != "hello (1).txt" {
+		t.Fatalf("expected keep_both -> hello (1).txt, got (%+v, %v)", entryBoth, err)
+	}
+
+	// Same source and destination guard on CheckConflicts.
+	if _, err := m.CheckConflicts("bob", []string{"/Docs/sub"}, "/Docs"); !errors.Is(err, ErrSameSourceDest) {
+		t.Fatalf("expected ErrSameSourceDest, got %v", err)
+	}
+
+	// Streaming download for folder produces valid zip.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/storage/files/download", nil)
+	if err := m.StreamDownload(rec, req, "bob", []string{"/Docs/sub"}); err != nil {
+		t.Fatalf("StreamDownload zip: %v", err)
+	}
+	if rec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("expected application/zip header, got %q", rec.Header().Get("Content-Type"))
+	}
+	if _, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len())); err != nil {
+		t.Fatalf("invalid streamed zip: %v", err)
+	}
+
+	// Background Copy.
+	if _, err := m.CreateDirectory("bob", "/Docs", "copy-dst"); err != nil {
+		t.Fatal(err)
+	}
+	tCopy, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:        TaskKindCopy,
+		Sources:     []string{"/Docs/sub"},
+		Destination: "/Docs/copy-dst",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneCopy := waitFileTask(t, m, "bob", tCopy.ID)
+	if doneCopy.Status != TaskStatusCompleted || doneCopy.Percent != 100 {
+		t.Fatalf("copy failed: %+v", doneCopy)
+	}
+
+	// Background Compress (.zip and .tar.gz).
+	tZip, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:          TaskKindCompress,
+		Sources:       []string{"/Docs/sub"},
+		Destination:   "/Docs",
+		ArchiveFormat: "zip",
+		ArchiveName:   "bundle.zip",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneZip := waitFileTask(t, m, "bob", tZip.ID)
+	if doneZip.Status != TaskStatusCompleted {
+		t.Fatalf("zip compress failed: %+v", doneZip)
+	}
+
+	tTgz, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:          TaskKindCompress,
+		Sources:       []string{"/Docs/sub"},
+		Destination:   "/Docs",
+		ArchiveFormat: "tar.gz",
+		ArchiveName:   "bundle.tar.gz",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneTgz := waitFileTask(t, m, "bob", tTgz.ID); doneTgz.Status != TaskStatusCompleted {
+		t.Fatalf("tar.gz compress failed: %+v", doneTgz)
+	}
+
+	// Background Extract (.zip).
+	if _, err := m.CreateDirectory("bob", "/Docs", "unzipped"); err != nil {
+		t.Fatal(err)
+	}
+	tExt, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:        TaskKindExtract,
+		Sources:     []string{"/Docs/bundle.zip"},
+		Destination: "/Docs/unzipped",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneExt := waitFileTask(t, m, "bob", tExt.ID); doneExt.Status != TaskStatusCompleted {
+		t.Fatalf("extract failed: %+v", doneExt)
+	}
+	if _, err := os.Stat(filepath.Join(sfRW.SubvolumePath, "unzipped", "sub", "hello.txt")); err != nil {
+		t.Fatalf("expected extracted file: %v", err)
+	}
+
+	// ZipSlip archive rejection.
+	evilZipPath := filepath.Join(sfRW.SubvolumePath, "evil.zip")
+	var evilBuf bytes.Buffer
+	zw := zip.NewWriter(&evilBuf)
+	w, _ := zw.Create("../../escaped.txt")
+	_, _ = w.Write([]byte("pwn"))
+	_ = zw.Close()
+	if err := os.WriteFile(evilZipPath, evilBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tEvil, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:        TaskKindExtract,
+		Sources:     []string{"/Docs/evil.zip"},
+		Destination: "/Docs/unzipped",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneEvil := waitFileTask(t, m, "bob", tEvil.ID); doneEvil.Status != TaskStatusFailed || !strings.Contains(doneEvil.Error, "escapes") {
+		t.Fatalf("expected ZipSlip failure, got %+v", doneEvil)
+	}
+
+	// Background Move + Delete to #recycle.
+	tMove, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:        TaskKindMove,
+		Sources:     []string{"/Docs/bundle.tar.gz"},
+		Destination: "/Docs/unzipped",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneMove := waitFileTask(t, m, "bob", tMove.ID); doneMove.Status != TaskStatusCompleted {
+		t.Fatalf("move failed: %+v", doneMove)
+	}
+
+	tDel, err := m.StartFileTask("bob", StartFileTaskRequest{
+		Kind:    TaskKindDelete,
+		Sources: []string{"/Docs/unzipped/bundle.tar.gz"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doneDel := waitFileTask(t, m, "bob", tDel.ID); doneDel.Status != TaskStatusCompleted {
+		t.Fatalf("delete failed: %+v", doneDel)
+	}
+	if _, err := os.Stat(filepath.Join(sfRW.SubvolumePath, recycleDirName, "bundle.tar.gz")); err != nil {
+		t.Fatalf("expected deleted file moved to #recycle: %v", err)
+	}
+
+	// Verify quota metadata in ListAccessibleRoots & GetFileProperties.
+	sfQuota, err := m.CreateSharedFolder(CreateSharedFolderRequest{
+		Name:        "QuotaShare",
+		VolumeID:    "vol-1",
+		EnableQuota: true,
+		QuotaValue:  10,
+		QuotaUnit:   "MB",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sfQuota.SubvolumePath, "1mb.bin"), make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.invalidateUsageCache(sfQuota.SubvolumePath)
+	roots, err = m.ListAccessibleRoots("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var qRoot *FileRoot
+	for i := range roots {
+		if roots[i].Name == "QuotaShare" {
+			qRoot = &roots[i]
+			break
+		}
+	}
+	if qRoot == nil || qRoot.QuotaBytes != 10<<20 || qRoot.UsedBytes < 1<<20 || qRoot.FreeBytes == 0 || qRoot.QuotaSource != "share_quota" {
+		t.Fatalf("unexpected quota root telemetry: %+v", qRoot)
+	}
+	qProps, err := m.GetFileProperties("admin", "/QuotaShare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qProps.QuotaBytes != 10<<20 || qProps.QuotaUsedBytes < 1<<20 || qProps.QuotaFreeBytes == 0 {
+		t.Fatalf("unexpected quota properties telemetry: %+v", qProps)
+	}
+}

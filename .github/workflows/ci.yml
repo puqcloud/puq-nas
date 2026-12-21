@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  compliance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repository compliance checks
+        run: ./scripts/check-compliance.sh
+
+  go:
+    runs-on: ubuntu-latest
+    needs: compliance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Vet and test Go packages
+        run: make test-go
+      - name: Build Go binaries
+        run: make build-go
+
+  web:
+    runs-on: ubuntu-latest
+    needs: compliance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+      - name: Install web dependencies
+        working-directory: web
+        run: npm install --no-audit --no-fund
+      - name: Typecheck and build Vue SPA
+        run: make build-web

@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "id": "puq-cloud-workspace",
+  "name": "PUQ Cloud Workspace",
+  "version": "1.0.0",
+  "min_puqnas_version": "1.0.0",
+  "developer": "PUQcloud",
+  "license": {
+    "spdx": "GPL-3.0-or-later",
+    "proprietary": false
+  },
+  "category": "Productivity",
+  "description": "Reference multi-user (per-user-instance) PUQ App spawning an isolated Docker container and Btrfs subvolume per user, with idle Auto-Sleep and an Admin Fleet Manager.",
+  "icon": "assets/icon.svg",
+  "primary_service": "workspace",
+  "execution_mode": "per-user-instance",
+  "instance_policy": {
+    "default_idle_sleep_minutes": 15,
+    "allow_admin_override": true,
+    "delete_user_data_on_user_delete": true
+  },
+  "storage_slots": [
+    {
+      "id": "workspace",
+      "label": "Per-User Workspace Storage",
+      "description": "Isolated per-user Btrfs directory mounted at /puq/slots/workspace.",
+      "container_path": "/puq/slots/workspace",
+      "tier_hint": "flash",
+      "required": true
+    }
+  ],
+  "windows": [
+    {
+      "id": "main",
+      "title": "Cloud Workspace",
+      "path": "/",
+      "role": "user",
+      "icon": "assets/app-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 880,
+      "default_height": 620
+    },
+    {
+      "id": "admin",
+      "title": "Workspace Fleet Admin",
+      "path": "/admin/",
+      "role": "admin",
+      "icon": "assets/admin-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 940,
+      "default_height": 640
+    }
+  ],
+  "permissions": [
+    "instances.manage",
+    "users.read"
+  ],
+  "docker_access": "none",
+  "locales": ["en"]
+}

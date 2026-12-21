@@ -1,0 +1,1229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package storage
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/system"
+)
+
+const mdGrowBackupDir = "/run/puqnas"
+
+// AllowedRAIDTransitions lists supported online non-destructive RAID level conversions for a pool.
+func AllowedRAIDTransitions(p PoolRecord) []string {
+	switch strings.ToLower(p.RAIDType) {
+	case "basic":
+		return []string{"raid1"}
+	case "raid1":
+		return []string{"raid5"}
+	case "raid5":
+		return []string{"raid6"}
+	case "puq-hr1":
+		return []string{"puq-hr2"}
+	default:
+		return []string{}
+	}
+}
+
+func extractFailedMDDisks(arrays []system.MDArrayInfo, pools []PoolRecord) map[string]string {
+	poolByMD := make(map[string]PoolRecord)
+	for _, p := range pools {
+		for _, layer := range p.Layers {
+			if layer.MDDev != "" {
+				poolByMD[filepath.Base(layer.MDDev)] = p
+			}
+		}
+	}
+	failed := make(map[string]string)
+	for _, arr := range arrays {
+		p, ok := poolByMD[arr.Name]
+		if !ok {
+			continue
+		}
+		for _, member := range arr.Members {
+			if !strings.Contains(member, "(F)") {
+				continue
+			}
+			partName := member
+			if idx := strings.Index(member, "["); idx > 0 {
+				partName = member[:idx]
+			}
+			diskDev, _ := partitionDiskAndNumber(filepath.Join("/dev", partName))
+			if diskDev != "" {
+				failed[diskDev] = fmt.Sprintf("Failed in %s (%s)", p.Name, arr.Name)
+			}
+		}
+	}
+	return failed
+}
+
+func resolveDiskByNameOrPath(nameOrPath string) (*system.DiskInfo, error) {
+	clean := strings.TrimSpace(nameOrPath)
+	base := filepath.Base(clean)
+	pre := system.CollectPreflight()
+	for i := range pre.Disks {
+		d := &pre.Disks[i]
+		if d.Name == base || d.DevPath == clean {
+			cp := *d
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown disk %q", nameOrPath)
+}
+
+func countDegradedSlots(arrays []system.MDArrayInfo, mdDev string) int {
+	base := filepath.Base(mdDev)
+	for _, a := range arrays {
+		if a.Name == base {
+			return strings.Count(a.SyncStatus, "_")
+		}
+	}
+	return 0
+}
+
+func poolExpectedMediaType(p PoolRecord, pre system.PreflightInfo) string {
+	for _, d := range pre.Disks {
+		for _, pd := range p.Disks {
+			if d.DevPath == pd {
+				return d.MediaType
+			}
+		}
+	}
+	return ""
+}
+
+func removeString(slice []string, target string) []string {
+	out := make([]string, 0, len(slice))
+	for _, item := range slice {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func replaceString(slice []string, oldVal, newVal string) []string {
+	out := make([]string, len(slice))
+	for i, item := range slice {
+		if item == oldVal {
+			out[i] = newVal
+		} else {
+			out[i] = item
+		}
+	}
+	return out
+}
+
+func (m *Manager) singleVolumeIDLocked(cfg PoolsConfig, poolID string) string {
+	var volID string
+	count := 0
+	for _, v := range cfg.Volumes {
+		if v.PoolID == poolID {
+			volID = v.ID
+			count++
+		}
+	}
+	if count == 1 {
+		return volID
+	}
+	return ""
+}
+
+func (m *Manager) finishMDGrowth(poolID string, mdDevs []string, backupFiles []string, autoExpand bool) error {
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	for _, mdDev := range mdDevs {
+		if mdDev == "" {
+			continue
+		}
+		_ = runCmd("", nil, "mdadm", "--grow", mdDev, "--bitmap=internal")
+		_ = runCmd("", noUdevEnv, "lvm", "pvresize", mdDev)
+	}
+	for _, bf := range backupFiles {
+		_ = os.Remove(bf)
+	}
+	if autoExpand {
+		cfg, err := m.loadConfig()
+		if err == nil {
+			if volID := m.singleVolumeIDLocked(cfg, poolID); volID != "" {
+				_ = m.ExpandVolume(volID, 0, true)
+			}
+		}
+	}
+	return nil
+}
+
+// DeactivateDrive safely offline-evicts a drive from its redundant RAID pool (or marks a free drive unavailable).
+func (m *Manager) DeactivateDrive(diskNameOrPath string) error {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return errors.New("system is locked in Stage 1")
+	}
+	target, err := resolveDiskByNameOrPath(diskNameOrPath)
+	if err != nil {
+		return err
+	}
+	if target.IsBootUSB || target.ReadOnly {
+		return fmt.Errorf("drive %s is read-only/protected", target.DevPath)
+	}
+
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return err
+	}
+	if !isUSBInternal(*target, cfg) {
+		return fmt.Errorf("drive %s is in External USB mode; use Eject instead of Deactivate", target.DevPath)
+	}
+	if _, already := isDiskDeactivated(cfg, *target); already {
+		return fmt.Errorf("drive %s is already deactivated", target.DevPath)
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	if md0Members[target.Name] && countActiveMDMembers(sysInfo.Arrays, "md0") < 2 {
+		return fmt.Errorf("cannot deactivate %s: it is the last live member of system RAID md0", target.DevPath)
+	}
+
+	// Remove from Hot Spares if assigned (match by DiskID or DevPath).
+	targetCanonID := canonicalHotSpareDiskID(target.DiskUUID)
+	filteredHS := make([]HotSpareRecord, 0, len(cfg.HotSpares))
+	for _, hs := range cfg.HotSpares {
+		if hs.DiskDev == target.DevPath || (targetCanonID != "" && hs.DiskID != "" && canonicalHotSpareDiskID(hs.DiskID) == targetCanonID) {
+			continue
+		}
+		filteredHS = append(filteredHS, hs)
+	}
+	cfg.HotSpares = filteredHS
+
+	degradedPoolOrCache := false
+	// Check pool membership & fault tolerance before failing MD partitions.
+	for i := range cfg.Pools {
+		p := &cfg.Pools[i]
+		inPool := false
+		for _, pd := range p.Disks {
+			if pd == target.DevPath {
+				inPool = true
+				break
+			}
+		}
+		if !inPool {
+			continue
+		}
+		if busy, lbl := m.isPoolBusy(*p); busy {
+			return fmt.Errorf("cannot deactivate drive while %s has an active background operation (%s)", p.Name, lbl)
+		}
+		rt := strings.ToLower(p.RAIDType)
+		if rt == "basic" || rt == "raid0" || rt == "jbod" {
+			return fmt.Errorf("cannot deactivate %s: %s (%s) has no drive fault tolerance", target.DevPath, p.Name, strings.ToUpper(rt))
+		}
+		maxMissingAllowed := 0
+		if rt == "raid6" || rt == "puq-hr2" {
+			maxMissingAllowed = 1
+		}
+		for _, layer := range p.Layers {
+			degraded := countDegradedSlots(sysInfo.Arrays, layer.MDDev)
+			if degraded > maxMissingAllowed {
+				return fmt.Errorf("cannot deactivate %s: layer %s in %s is already at minimum fault tolerance", target.DevPath, layer.MDDev, p.Name)
+			}
+		}
+		for li := range p.Layers {
+			layer := &p.Layers[li]
+			var dropParts []string
+			for _, part := range layer.Partitions {
+				pDisk, _ := partitionDiskAndNumber(part)
+				if pDisk == target.DevPath {
+					dropParts = append(dropParts, part)
+				}
+			}
+			for _, part := range dropParts {
+				if layer.MDDev != "" {
+					_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", part)
+					_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", part)
+				}
+				layer.Partitions = removeString(layer.Partitions, part)
+			}
+		}
+		p.Disks = removeString(p.Disks, target.DevPath)
+		degradedPoolOrCache = true
+	}
+
+	// Check SSD cache membership & fault tolerance before detaching cache partitions.
+	for ci := range cfg.Caches {
+		c := &cfg.Caches[ci]
+		if !cacheRecordUsesDisk(*c, target.DevPath, target.DiskUUID) {
+			continue
+		}
+		if cur := m.cacheJob(c.ID); cur != nil && cur.Busy {
+			return fmt.Errorf("cannot deactivate %s while SSD cache is busy (%s)", target.DevPath, cur.Label)
+		}
+		if !cacheSupportsHotSpare(*c) {
+			return fmt.Errorf("cannot deactivate %s: SSD cache (%s) has no drive fault tolerance; remove the SSD cache first", target.DevPath, strings.ToUpper(c.RAIDType))
+		}
+		st := m.cacheStatus(*c)
+		maxMissingAllowed := 0
+		if strings.EqualFold(c.RAIDType, "raid6") {
+			maxMissingAllowed = 1
+		}
+		alreadyDegraded := st.MissingSlots
+		if alreadyDegraded == 0 && (st.Status == "Degraded" || m.cacheRAIDNeedsRepair(*st)) {
+			alreadyDegraded = 1
+		}
+		if alreadyDegraded > maxMissingAllowed {
+			return fmt.Errorf("cannot deactivate %s: SSD cache RAID (%s) is already at minimum fault tolerance", target.DevPath, strings.ToUpper(c.RAIDType))
+		}
+		if err := faultAndDetachCacheDisk(*c, target.DevPath); err != nil {
+			return fmt.Errorf("fault cache disk %s: %w", target.DevPath, err)
+		}
+		c.Disks = removeString(c.Disks, target.DevPath)
+		if targetCanonID != "" {
+			c.DiskIDs = removeString(c.DiskIDs, targetCanonID)
+		}
+		keptParts := make([]string, 0, len(c.Partitions))
+		for _, part := range c.Partitions {
+			pDisk, _ := partitionDiskAndNumber(part)
+			if pDisk == target.DevPath {
+				continue
+			}
+			keptParts = append(keptParts, part)
+		}
+		c.Partitions = keptParts
+		degradedPoolOrCache = true
+	}
+
+	p1 := boot.PartitionPath(target.DevPath, 1)
+	p2 := boot.PartitionPath(target.DevPath, 2)
+	if md0Members[target.Name] {
+		shrinkSystemMDAfterUnplug("/dev/md0", p1)
+		shrinkSystemMDAfterUnplug("/dev/md1", p2)
+	}
+
+	cfg.DeactivatedDisks[diskDeactivatedKey(*target)] = "Manually deactivated"
+	if err := m.saveConfig(cfg); err != nil {
+		return err
+	}
+	m.emitChange("disk_deactivated", "warning", fmt.Sprintf("Drive %s deactivated", target.DevPath), "Drive was safely detached from pools and system RAID.")
+	if degradedPoolOrCache && len(cfg.HotSpares) > 0 {
+		go m.tryAutoReplace()
+	}
+	return nil
+}
+
+func escapeDMName(name string) string {
+	return strings.ReplaceAll(name, "-", "--")
+}
+
+func faultAndDetachCacheDisk(rec SSDCacheRecord, diskDev string) error {
+	lvsOut, err := runCmdOutput("lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,devices", rec.VGName)
+	if err == nil {
+		var subLVs []string
+		parentLV := ""
+		for _, line := range strings.Split(lvsOut, "\n") {
+			fields := strings.Split(line, "|")
+			if len(fields) < 2 {
+				continue
+			}
+			name := strings.Trim(strings.TrimSpace(fields[0]), "[]")
+			if !strings.Contains(name, rec.CacheVolName) {
+				continue
+			}
+			if !strings.Contains(name, "_rimage_") && !strings.Contains(name, "_rmeta_") {
+				if name == rec.CacheVolName+"_cvol" || parentLV == "" {
+					parentLV = name
+				}
+				continue
+			}
+			for _, rawDev := range strings.FieldsFunc(fields[1], func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+				dev := normalizeLVMDevice(rawDev)
+				pDisk, _ := partitionDiskAndNumber(dev)
+				if pDisk == diskDev {
+					subLVs = append(subLVs, name)
+					break
+				}
+			}
+		}
+		vgDM := escapeDMName(rec.VGName)
+		for _, lv := range subLVs {
+			dmName := vgDM + "-" + escapeDMName(lv)
+			tblOut, tblErr := runCmdOutput("dmsetup", "table", dmName)
+			if tblErr != nil {
+				continue
+			}
+			tblFields := strings.Fields(strings.TrimSpace(tblOut))
+			if len(tblFields) < 2 {
+				continue
+			}
+			errTable := fmt.Sprintf("0 %s error", tblFields[1])
+			_ = runCmd("", nil, "dmsetup", "load", dmName, "--table", errTable)
+			_ = runCmd("", nil, "dmsetup", "suspend", "--nolockfs", dmName)
+			_ = runCmd("", nil, "dmsetup", "resume", dmName)
+		}
+		if parentLV != "" {
+			dmParent := filepath.Join("/dev/mapper", vgDM+"-"+escapeDMName(parentLV))
+			if f, openErr := os.Open(dmParent); openErr == nil {
+				buf := make([]byte, 2*1024*1024)
+				_, _ = io.ReadFull(f, buf)
+				_ = f.Close()
+			}
+		}
+	}
+
+	if sgdiskOut, sErr := runCmdOutput("sgdisk", "-p", diskDev); sErr == nil {
+		for _, line := range strings.Split(sgdiskOut, "\n") {
+			if !strings.Contains(line, "PUQNAS-CACHE") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) == 0 {
+				continue
+			}
+			num, nErr := strconv.Atoi(fields[0])
+			if nErr != nil || num < 3 {
+				continue
+			}
+			part := boot.PartitionPath(diskDev, num)
+			_ = runCmd("", nil, "wipefs", "-a", part)
+			_ = runCmd("", nil, "sgdisk", "-d", strconv.Itoa(num), diskDev)
+			_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", num, num), diskDev)
+		}
+	}
+	return nil
+}
+
+// ActivateDrive re-enables a previously deactivated drive for initialization, pool allocation, or repair.
+func (m *Manager) ActivateDrive(diskNameOrPath string) error {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return errors.New("system is locked in Stage 1")
+	}
+	target, err := resolveDiskByNameOrPath(diskNameOrPath)
+	if err != nil {
+		return err
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return err
+	}
+	if _, exists := isDiskDeactivated(cfg, *target); !exists {
+		return fmt.Errorf("drive %s is not deactivated", target.DevPath)
+	}
+
+	// Protect active non-failed data array members (for example if /dev/sdX device letters shifted).
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	for _, arr := range sysInfo.Arrays {
+		if arr.Name == "md0" || arr.Name == "md1" {
+			continue
+		}
+		for _, member := range arr.Members {
+			if strings.Contains(member, "(F)") {
+				continue
+			}
+			partName := member
+			if idx := strings.Index(member, "["); idx > 0 {
+				partName = member[:idx]
+			}
+			pDisk, _ := partitionDiskAndNumber(filepath.Join("/dev", partName))
+			if pDisk == target.DevPath {
+				deleteDeactivatedDisk(&cfg, *target)
+				if err := m.saveConfig(cfg); err != nil {
+					return err
+				}
+				m.emitChange("disk_activated", "info", fmt.Sprintf("Drive %s activated", target.DevPath),
+					fmt.Sprintf("Drive %s is an active member of %s and was restored cleanly.", target.DevPath, arr.Name))
+				return nil
+			}
+		}
+	}
+
+	// Clean only lingering failed MD member slots referencing this drive before wiping p3+.
+	for _, arr := range sysInfo.Arrays {
+		mdDev := filepath.Join("/dev", arr.Name)
+		for _, member := range arr.Members {
+			if !strings.Contains(member, "(F)") {
+				continue
+			}
+			partName := member
+			if idx := strings.Index(member, "["); idx > 0 {
+				partName = member[:idx]
+			}
+			partDev := filepath.Join("/dev", partName)
+			pDisk, _ := partitionDiskAndNumber(partDev)
+			if pDisk == target.DevPath {
+				_ = runCmd("", nil, "mdadm", mdDev, "--fail", partDev)
+				_ = runCmd("", nil, "mdadm", mdDev, "--remove", partDev)
+			}
+		}
+	}
+
+	// Clear any residual data partitions >= 3 so the reactivated drive cleanly enters inventory.
+	_ = wipeDataPartitions(target.DevPath)
+	if !md0Members[target.Name] {
+		p1 := boot.PartitionPath(target.DevPath, 1)
+		p2 := boot.PartitionPath(target.DevPath, 2)
+		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p1)
+		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
+	}
+
+	deleteDeactivatedDisk(&cfg, *target)
+	if err := m.saveConfig(cfg); err != nil {
+		return err
+	}
+	m.emitChange("disk_activated", "info", fmt.Sprintf("Drive %s activated", target.DevPath), "Drive is enabled. Initialize its 12 GiB System RAID before pool allocation or Repair.")
+	return nil
+}
+
+// RepairPool repairs a degraded storage pool using one or more healthy initialized free drives.
+func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	if len(targetDisks) == 0 {
+		return nil, errors.New("select at least one free drive to repair the pool")
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return nil, fmt.Errorf("pool %q not found", poolID)
+	}
+	pool := &cfg.Pools[pIdx]
+	if busy, lbl := m.isPoolBusy(*pool); busy {
+		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+
+	hStatus, _, insuff, _, _, canRep, minRepairBytes := evaluatePoolHealthView(*pool, sysInfo.Arrays, byDev, nil, cfg.DeactivatedDisks)
+	if hStatus != "degraded" || insuff <= 0 || !canRep {
+		return nil, errors.New("storage pool is not in a repairable degraded state")
+	}
+
+	seen := make(map[string]bool, len(targetDisks))
+	cleanTargets := make([]string, 0, len(targetDisks))
+	for _, raw := range targetDisks {
+		d := filepath.Clean(strings.TrimSpace(raw))
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		cleanTargets = append(cleanTargets, d)
+	}
+	if len(cleanTargets) == 0 || len(cleanTargets) > insuff {
+		return nil, fmt.Errorf("select between 1 and %d drive(s) to repair %s", insuff, pool.Name)
+	}
+
+	expectedClass := mediaClass(poolExpectedMediaType(*pool, system.PreflightInfo{Disks: sysInfo.Disks}))
+	remainingAvail := make(map[string]uint64, len(cleanTargets))
+	for _, dev := range cleanTargets {
+		info, err := m.requireInitializedActiveDiskEx(dev, cfg, md0Members, byDev, true)
+		if err != nil {
+			return nil, err
+		}
+		if expectedClass != "" && mediaClass(info.MediaType) != expectedClass {
+			return nil, fmt.Errorf("drive class mismatch: pool uses %s class, selected %s (%s)", expectedClass, info.MediaType, dev)
+		}
+		avail := AvailableDataBytes(info.SizeBytes)
+		if avail < minRepairBytes {
+			return nil, fmt.Errorf("drive %s (%d MiB free) is smaller than required repair capacity (%d MiB)",
+				dev, avail/(1024*1024), minRepairBytes/(1024*1024))
+		}
+		remainingAvail[dev] = avail
+	}
+
+	for _, dev := range cleanTargets {
+		_ = wipeDataPartitions(dev)
+	}
+
+	var repairedMDs []string
+	for li := range pool.Layers {
+		layer := &pool.Layers[li]
+		if layer.MDDev == "" {
+			continue
+		}
+		missing := countDegradedSlots(sysInfo.Arrays, layer.MDDev)
+		if missing <= 0 {
+			continue
+		}
+		_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", "detached")
+		_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", "detached")
+
+		// Also strip any failed "(F)" partitions from this layer so fresh spares can take their slot.
+		for _, arr := range sysInfo.Arrays {
+			if arr.Name != filepath.Base(layer.MDDev) {
+				continue
+			}
+			for _, member := range arr.Members {
+				if !strings.Contains(member, "(F)") {
+					continue
+				}
+				partName := member
+				if idx := strings.Index(member, "["); idx > 0 {
+					partName = member[:idx]
+				}
+				fPart := filepath.Join("/dev", partName)
+				_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", fPart)
+				_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", fPart)
+				layer.Partitions = removeString(layer.Partitions, fPart)
+			}
+		}
+
+		added := 0
+		for _, dev := range cleanTargets {
+			if added >= missing {
+				break
+			}
+			if remainingAvail[dev] < layer.SliceBytes {
+				continue
+			}
+			partPath, err := appendGPTPartition(dev, layer.SliceBytes/(1024*1024), fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+			if err != nil {
+				return nil, fmt.Errorf("partition %s for %s: %w", dev, layer.MDDev, err)
+			}
+			if err := runCmd("", nil, "mdadm", layer.MDDev, "--add", partPath); err != nil {
+				return nil, fmt.Errorf("mdadm add %s to %s: %w", partPath, layer.MDDev, err)
+			}
+			layer.Partitions = append(layer.Partitions, partPath)
+			remainingAvail[dev] -= layer.SliceBytes
+			added++
+		}
+		if added > 0 {
+			repairedMDs = append(repairedMDs, layer.MDDev)
+		}
+	}
+	if len(repairedMDs) == 0 {
+		return nil, errors.New("no degraded RAID layers could be matched with selected drive(s)")
+	}
+
+	inPool := make(map[string]bool, len(pool.Disks))
+	for _, d := range pool.Disks {
+		inPool[d] = true
+	}
+	consumedIDs := make(map[string]bool)
+	for _, dev := range cleanTargets {
+		if !inPool[dev] {
+			pool.Disks = append(pool.Disks, dev)
+			inPool[dev] = true
+		}
+		if d, ok := byDev[dev]; ok && d.DiskUUID != "" {
+			consumedIDs[canonicalHotSpareDiskID(d.DiskUUID)] = true
+		}
+	}
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		for i := range latest.Pools {
+			if latest.Pools[i].ID == pool.ID {
+				latest.Pools[i].Disks = append([]string(nil), pool.Disks...)
+				latest.Pools[i].Layers = append([]MDLayerRecord(nil), pool.Layers...)
+				break
+			}
+		}
+		filtered := make([]HotSpareRecord, 0, len(latest.HotSpares))
+		for _, hs := range latest.HotSpares {
+			matched := false
+			for _, dev := range cleanTargets {
+				if hs.DiskDev == dev {
+					matched = true
+					break
+				}
+			}
+			if !matched && hs.DiskID != "" && consumedIDs[canonicalHotSpareDiskID(hs.DiskID)] {
+				matched = true
+			}
+			if !matched {
+				filtered = append(filtered, hs)
+			}
+		}
+		latest.HotSpares = filtered
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	m.watchMDProgressAsync(pool.ID, pool.Name, "repair", "Repairing", 1, 1, repairedMDs, nil)
+	cp := *pool
+	return &cp, nil
+}
+
+// ReplaceDrive replaces a pool member drive with a healthy free drive without losing redundancy,
+// and automatically transitions the replaced drive to Deactivated status.
+func (m *Manager) ReplaceDrive(poolID, sourceDisk, targetDisk string) (*PoolRecord, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return nil, fmt.Errorf("pool %q not found", poolID)
+	}
+	pool := &cfg.Pools[pIdx]
+	if busy, lbl := m.isPoolBusy(*pool); busy {
+		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
+	}
+	rt := strings.ToLower(pool.RAIDType)
+	if rt == "basic" || rt == "raid0" || rt == "jbod" {
+		return nil, fmt.Errorf("Replace Drive requires a redundant RAID pool (%s has no redundancy)", strings.ToUpper(rt))
+	}
+
+	inPool := false
+	for _, pd := range pool.Disks {
+		if pd == sourceDisk {
+			inPool = true
+			break
+		}
+	}
+	if !inPool {
+		return nil, fmt.Errorf("source drive %s is not an active member of %s", sourceDisk, pool.Name)
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+	srcInfo, ok := byDev[sourceDisk]
+	if !ok {
+		return nil, fmt.Errorf("unknown source disk %s", sourceDisk)
+	}
+	tgtInfo, err := m.requireInitializedActiveDisk(targetDisk, cfg, md0Members, byDev)
+	if err != nil {
+		return nil, err
+	}
+	if mediaClass(tgtInfo.MediaType) != mediaClass(srcInfo.MediaType) {
+		return nil, fmt.Errorf("drive class mismatch: source is %s, replacement is %s", srcInfo.MediaType, tgtInfo.MediaType)
+	}
+
+	var requiredBytes uint64
+	for _, layer := range pool.Layers {
+		for _, part := range layer.Partitions {
+			if pd, _ := partitionDiskAndNumber(part); pd == sourceDisk {
+				requiredBytes += layer.SliceBytes
+			}
+		}
+	}
+	if AvailableDataBytes(tgtInfo.SizeBytes) < requiredBytes {
+		return nil, fmt.Errorf("replacement drive %s (%d MiB free) is smaller than required pool slices (%d MiB)",
+			targetDisk, AvailableDataBytes(tgtInfo.SizeBytes)/(1024*1024), requiredBytes/(1024*1024))
+	}
+
+	_ = wipeDataPartitions(targetDisk)
+
+	var touchedMDs []string
+	for li := range pool.Layers {
+		layer := &pool.Layers[li]
+		var oldPart string
+		for _, part := range layer.Partitions {
+			if pd, _ := partitionDiskAndNumber(part); pd == sourceDisk {
+				oldPart = part
+				break
+			}
+		}
+		if oldPart == "" || layer.MDDev == "" {
+			continue
+		}
+		sliceMiB := layer.SliceBytes / (1024 * 1024)
+		newPart, err := appendGPTPartition(targetDisk, sliceMiB, fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+		if err != nil {
+			return nil, fmt.Errorf("partition %s for layer %d: %w", targetDisk, layer.Index, err)
+		}
+		if err := runCmd("", nil, "mdadm", layer.MDDev, "--add", newPart); err != nil {
+			return nil, fmt.Errorf("mdadm add %s to %s: %w", newPart, layer.MDDev, err)
+		}
+		// Prefer non-degrading mdadm --replace; fall back to failing old partition if already dropped.
+		if err := runCmd("", nil, "mdadm", layer.MDDev, "--replace", oldPart, "--with", newPart); err != nil {
+			_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", oldPart)
+			_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", oldPart)
+		}
+		layer.Partitions = replaceString(layer.Partitions, oldPart, newPart)
+		touchedMDs = append(touchedMDs, layer.MDDev)
+	}
+
+	pool.Disks = replaceString(pool.Disks, sourceDisk, targetDisk)
+	cfg.DeactivatedDisks[diskDeactivatedKey(srcInfo)] = "Replaced in " + pool.Name
+	if err := m.saveConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	m.watchMDProgressAsync(pool.ID, pool.Name, "replace", "Replacing drive", 1, 1, touchedMDs, nil)
+	cp := *pool
+	return &cp, nil
+}
+
+// AddDriveToPool expands an existing Storage Pool with free initialized drives
+// (growing single-layer arrays or adding protected RAID slice tiers) and optionally auto-expands a single volume.
+func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVolume bool) (*PoolRecord, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	if len(diskDevs) == 0 {
+		return nil, errors.New("select at least one free drive")
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return nil, fmt.Errorf("pool %q not found", poolID)
+	}
+	pool := &cfg.Pools[pIdx]
+	if busy, lbl := m.isPoolBusy(*pool); busy {
+		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+	expectedClass := poolExpectedMediaType(*pool, system.PreflightInfo{Disks: sysInfo.Disks})
+
+	cands := make([]DiskCandidate, 0, len(diskDevs))
+	for _, dev := range diskDevs {
+		info, err := m.requireInitializedActiveDisk(dev, cfg, md0Members, byDev)
+		if err != nil {
+			return nil, err
+		}
+		if expectedClass != "" && mediaClass(info.MediaType) != mediaClass(expectedClass) {
+			return nil, fmt.Errorf("drive class mismatch: pool uses %s, selected %s (%s)", expectedClass, info.MediaType, dev)
+		}
+		if AvailableDataBytes(info.SizeBytes) < MinSliceBytes {
+			return nil, fmt.Errorf("disk %s has insufficient free data space", dev)
+		}
+		cands = append(cands, DiskCandidate{DevPath: dev, SizeBytes: info.SizeBytes, MediaType: info.MediaType})
+	}
+	for _, dev := range diskDevs {
+		_ = wipeDataPartitions(dev)
+	}
+
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	_ = os.MkdirAll(mdGrowBackupDir, 0o700)
+
+	// Single-layer expansion (supports single-drive and multi-drive growth on RAID 1/5/6 and PUQ-HR1/HR2).
+	if len(pool.Layers) == 1 {
+		layer := &pool.Layers[0]
+		if layer.MDLevel == "raid1" || layer.MDLevel == "raid5" || layer.MDLevel == "raid6" {
+			sliceBytes := layer.SliceBytes
+			for _, c := range cands {
+				if AvailableDataBytes(c.SizeBytes) < sliceBytes {
+					return nil, fmt.Errorf("drive %s is smaller than the existing RAID slice (%d MiB)", c.DevPath, sliceBytes/(1024*1024))
+				}
+			}
+
+			backupFile := filepath.Join(mdGrowBackupDir, fmt.Sprintf("grow-%s.bak", pool.ID))
+			var addedParts []string
+			for _, c := range cands {
+				partPath, err := appendGPTPartition(c.DevPath, sliceBytes/(1024*1024), fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+				if err != nil {
+					return nil, fmt.Errorf("partition %s: %w", c.DevPath, err)
+				}
+				if err := runCmd("", nil, "mdadm", layer.MDDev, "--add", partPath); err != nil {
+					return nil, fmt.Errorf("mdadm add %s: %w", partPath, err)
+				}
+				addedParts = append(addedParts, partPath)
+			}
+
+			newCount := len(layer.Partitions) + len(addedParts)
+			needGrowLevel := ""
+			if layer.MDLevel == "raid1" && strings.ToLower(pool.RAIDType) == "puq-hr1" && newCount >= 3 {
+				needGrowLevel = "5"
+				layer.MDLevel = "raid5"
+				pool.TotalUsableBytes = sliceBytes * uint64(newCount-1)
+			} else if layer.MDLevel == "raid5" {
+				pool.TotalUsableBytes = sliceBytes * uint64(newCount-1)
+			} else if layer.MDLevel == "raid6" {
+				pool.TotalUsableBytes = sliceBytes * uint64(newCount-2)
+			}
+
+			_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=none")
+			growArgs := []string{"--grow", layer.MDDev, fmt.Sprintf("--raid-devices=%d", newCount)}
+			if needGrowLevel != "" {
+				growArgs = append(growArgs, "--level="+needGrowLevel)
+			}
+			if layer.MDLevel == "raid5" || layer.MDLevel == "raid6" {
+				growArgs = append(growArgs, "--backup-file="+backupFile)
+			}
+			if err := runCmd("", nil, "mdadm", growArgs...); err != nil {
+				_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=internal")
+				return nil, fmt.Errorf("mdadm grow %s: %w", layer.MDDev, err)
+			}
+
+			layer.Partitions = append(layer.Partitions, addedParts...)
+			pool.Disks = append(pool.Disks, diskDevs...)
+			if err := m.saveConfig(cfg); err != nil {
+				return nil, err
+			}
+
+			m.watchMDProgressAsync(pool.ID, pool.Name, "add_drive", "Adding drives", 1, 1, []string{layer.MDDev}, func() error {
+				return m.finishMDGrowth(pool.ID, []string{layer.MDDev}, []string{backupFile}, autoExpandVolume)
+			})
+			cp := *pool
+			return &cp, nil
+		}
+	}
+
+	// For multi-layer additions (including PUQ-HR1/HR2), plan a new protected RAID layer across the added drives.
+	planType := strings.ToLower(pool.RAIDType)
+	if len(cands) == 2 && (planType == "puq-hr1" || planType == "raid5" || planType == "raid6") {
+		planType = "raid1"
+	} else if len(cands) < 4 && (planType == "puq-hr2" || planType == "raid6") {
+		return nil, errors.New("expanding multi-layer PUQ-HR2 / RAID 6 with a new slice requires at least 4 free drives")
+	} else if len(cands) == 1 {
+		return nil, errors.New("adding a single drive requires a single-layer RAID 1/5/6/PUQ-HR pool; select 2+ drives to add a new slice")
+	}
+	subPlan, err := PlanPool(planType, cands)
+	if err != nil {
+		return nil, err
+	}
+	nextMD := nextFreeMDNumber()
+	nextLayerIdx := len(pool.Layers) + 1
+	pvDevs := []string{}
+	for _, lp := range subPlan.Layers {
+		sliceMiB := lp.SliceBytes / (1024 * 1024)
+		parts := make([]string, 0, len(lp.Disks))
+		for _, diskDev := range lp.Disks {
+			partPath, err := appendGPTPartition(diskDev, sliceMiB, fmt.Sprintf("PUQ-%s-L%d", pool.ID, nextLayerIdx))
+			if err != nil {
+				return nil, fmt.Errorf("partition %s: %w", diskDev, err)
+			}
+			parts = append(parts, partPath)
+		}
+		if lp.MDLevel == "basic" {
+			pvDevs = append(pvDevs, parts[0])
+			pool.Layers = append(pool.Layers, MDLayerRecord{
+				Index:      nextLayerIdx,
+				MDLevel:    lp.MDLevel,
+				SliceBytes: lp.SliceBytes,
+				Partitions: parts,
+			})
+			nextLayerIdx++
+			continue
+		}
+		mdDev := fmt.Sprintf("/dev/md%d", nextMD)
+		nextMD++
+		mdName := fmt.Sprintf("%s_l%d", pool.ID, nextLayerIdx)
+		args := []string{
+			"--create", mdDev,
+			"--level=" + lp.MDLevel,
+			fmt.Sprintf("--raid-devices=%d", len(parts)),
+			"--metadata=1.2",
+			"--homehost=puqnas",
+			"--name=" + mdName,
+			"--assume-clean", "--force", "--run",
+		}
+		if len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10") {
+			args = append(args, "--bitmap=internal")
+		}
+		args = append(args, parts...)
+		if err := runCmd("", nil, "mdadm", args...); err != nil {
+			return nil, fmt.Errorf("create MD layer %s: %w", mdDev, err)
+		}
+		uuid := inspectMDUUID(mdDev)
+		pvDevs = append(pvDevs, mdDev)
+		pool.Layers = append(pool.Layers, MDLayerRecord{
+			Index:      nextLayerIdx,
+			MDDev:      mdDev,
+			UUID:       uuid,
+			MDLevel:    lp.MDLevel,
+			SliceBytes: lp.SliceBytes,
+			Partitions: parts,
+		})
+		nextLayerIdx++
+	}
+	for _, pv := range pvDevs {
+		if err := runCmd("", noUdevEnv, "lvm", "pvcreate", "-ff", "-y", pv); err != nil {
+			return nil, fmt.Errorf("pvcreate %s: %w", pv, err)
+		}
+	}
+	vgArgs := append([]string{"vgextend", pool.VGName}, pvDevs...)
+	if err := runCmd("", noUdevEnv, "lvm", vgArgs...); err != nil {
+		return nil, fmt.Errorf("vgextend %s: %w", pool.VGName, err)
+	}
+	pool.Disks = append(pool.Disks, diskDevs...)
+	pool.TotalUsableBytes += subPlan.TotalUsableBytes
+	if err := m.saveConfig(cfg); err != nil {
+		return nil, err
+	}
+	if autoExpandVolume {
+		if volID := m.singleVolumeIDLocked(cfg, pool.ID); volID != "" {
+			_ = m.ExpandVolume(volID, 0, true)
+		}
+	}
+	cp := *pool
+	return &cp, nil
+}
+
+// ChangeRAIDType performs online non-destructive RAID level upgrades:
+// basic -> raid1, raid1 -> raid5, raid5 -> raid6, and puq-hr1 -> puq-hr2.
+func (m *Manager) ChangeRAIDType(poolID, targetRAID string, addDisks []string, autoExpandVolume bool) (*PoolRecord, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	target := strings.ToLower(strings.TrimSpace(targetRAID))
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return nil, fmt.Errorf("pool %q not found", poolID)
+	}
+	pool := &cfg.Pools[pIdx]
+	if busy, lbl := m.isPoolBusy(*pool); busy {
+		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
+	}
+
+	allowed := false
+	for _, opt := range AllowedRAIDTransitions(*pool) {
+		if opt == target {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return nil, fmt.Errorf("cannot change RAID type from %s to %s", strings.ToUpper(pool.RAIDType), strings.ToUpper(target))
+	}
+	if len(pool.Layers) != 1 {
+		return nil, errors.New("Change RAID Type requires a single-layer storage pool")
+	}
+	layer := &pool.Layers[0]
+
+	if len(addDisks) == 0 && !(strings.ToLower(pool.RAIDType) == "raid5" && target == "raid6" && len(pool.Disks) >= 4) {
+		return nil, fmt.Errorf("select at least one additional drive to convert %s to %s", strings.ToUpper(pool.RAIDType), strings.ToUpper(target))
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+	expectedClass := poolExpectedMediaType(*pool, system.PreflightInfo{Disks: sysInfo.Disks})
+	for _, dev := range addDisks {
+		info, err := m.requireInitializedActiveDisk(dev, cfg, md0Members, byDev)
+		if err != nil {
+			return nil, err
+		}
+		if expectedClass != "" && mediaClass(info.MediaType) != mediaClass(expectedClass) {
+			return nil, fmt.Errorf("drive class mismatch: pool uses %s, selected %s (%s)", expectedClass, info.MediaType, dev)
+		}
+		if AvailableDataBytes(info.SizeBytes) < layer.SliceBytes {
+			return nil, fmt.Errorf("drive %s (%d MiB free) is smaller than pool slice (%d MiB)",
+				dev, AvailableDataBytes(info.SizeBytes)/(1024*1024), layer.SliceBytes/(1024*1024))
+		}
+	}
+	for _, dev := range addDisks {
+		_ = wipeDataPartitions(dev)
+	}
+
+	_ = os.MkdirAll(mdGrowBackupDir, 0o700)
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	current := strings.ToLower(pool.RAIDType)
+
+	// 1. Basic -> RAID 1 (online LVM pvmove onto degraded MD RAID 1 mirror, then add original partition)
+	if current == "basic" && target == "raid1" {
+		if len(addDisks) < 1 {
+			return nil, errors.New("converting Basic to RAID 1 requires at least 1 additional drive")
+		}
+		oldPart := layer.Partitions[0]
+		sliceMiB := layer.SliceBytes / (1024 * 1024)
+		var newParts []string
+		for _, dev := range addDisks {
+			np, err := appendGPTPartition(dev, sliceMiB, fmt.Sprintf("PUQ-%s-L1", pool.ID))
+			if err != nil {
+				return nil, fmt.Errorf("partition %s: %w", dev, err)
+			}
+			newParts = append(newParts, np)
+		}
+
+		mdDev := fmt.Sprintf("/dev/md%d", nextFreeMDNumber())
+		mdName := fmt.Sprintf("%s_l1", pool.ID)
+		if err := runCmd("", nil, "mdadm",
+			"--create", mdDev,
+			"--level=raid1",
+			"--raid-devices=2",
+			"--bitmap=internal",
+			"--metadata=1.2",
+			"--homehost=puqnas",
+			"--name="+mdName,
+			"--force", "--run",
+			newParts[0], "missing",
+		); err != nil {
+			return nil, fmt.Errorf("create mirror %s: %w", mdDev, err)
+		}
+
+		_ = runCmd("", nil, "modprobe", "dm-mirror")
+		if err := runCmd("", noUdevEnv, "lvm", "pvcreate", "-ff", "-y", mdDev); err != nil {
+			return nil, fmt.Errorf("pvcreate %s: %w", mdDev, err)
+		}
+		if err := runCmd("", noUdevEnv, "lvm", "vgextend", pool.VGName, mdDev); err != nil {
+			return nil, fmt.Errorf("vgextend %s: %w", pool.VGName, err)
+		}
+		if err := runCmd("", noUdevEnv, "lvm", "pvmove", oldPart, mdDev); err != nil {
+			return nil, fmt.Errorf("pvmove %s to %s: %w", oldPart, mdDev, err)
+		}
+		_ = runCmd("", noUdevEnv, "lvm", "vgreduce", pool.VGName, oldPart)
+		_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", oldPart)
+		_ = runCmd("", nil, "mdadm", "--zero-superblock", oldPart)
+
+		if err := runCmd("", nil, "mdadm", mdDev, "--add", oldPart); err != nil {
+			return nil, fmt.Errorf("add original partition %s to mirror: %w", oldPart, err)
+		}
+		allParts := []string{newParts[0], oldPart}
+		for _, extraPart := range newParts[1:] {
+			if err := runCmd("", nil, "mdadm", mdDev, "--add", extraPart); err != nil {
+				return nil, fmt.Errorf("add extra partition %s: %w", extraPart, err)
+			}
+			allParts = append(allParts, extraPart)
+		}
+		if len(allParts) > 2 {
+			_ = runCmd("", nil, "mdadm", "--grow", mdDev, fmt.Sprintf("--raid-devices=%d", len(allParts)))
+		}
+
+		layer.MDDev = mdDev
+		layer.UUID = inspectMDUUID(mdDev)
+		layer.MDLevel = "raid1"
+		layer.Partitions = allParts
+		pool.RAIDType = "raid1"
+		pool.Disks = append(pool.Disks, addDisks...)
+		if err := m.saveConfig(cfg); err != nil {
+			return nil, err
+		}
+		m.watchMDProgressAsync(pool.ID, pool.Name, "change_raid", "Changing RAID type (Basic -> RAID 1)", 1, 1, []string{mdDev}, nil)
+		cp := *pool
+		return &cp, nil
+	}
+
+	// Partition new drives for mdadm --grow transitions.
+	sliceMiB := layer.SliceBytes / (1024 * 1024)
+	var addedParts []string
+	for _, dev := range addDisks {
+		np, err := appendGPTPartition(dev, sliceMiB, fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+		if err != nil {
+			return nil, fmt.Errorf("partition %s: %w", dev, err)
+		}
+		if err := runCmd("", nil, "mdadm", layer.MDDev, "--add", np); err != nil {
+			return nil, fmt.Errorf("mdadm add %s: %w", np, err)
+		}
+		addedParts = append(addedParts, np)
+	}
+
+	newTotal := len(layer.Partitions) + len(addedParts)
+	backupFile := filepath.Join(mdGrowBackupDir, fmt.Sprintf("reshape-%s.bak", pool.ID))
+
+	// 2. Two-step PUQ-HR1 (2-drive RAID 1) -> PUQ-HR2 (4+ drive RAID 6)
+	if current == "puq-hr1" && target == "puq-hr2" && layer.MDLevel == "raid1" {
+		if newTotal < 4 {
+			return nil, errors.New("PUQ-HR2 requires at least 4 total drives")
+		}
+		_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=none")
+		step1Count := newTotal - 1
+		if err := runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--level=5", fmt.Sprintf("--raid-devices=%d", step1Count), "--backup-file="+backupFile); err != nil {
+			_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=internal")
+			return nil, fmt.Errorf("mdadm step 1 (RAID1 -> RAID5): %w", err)
+		}
+
+		layer.MDLevel = "raid6"
+		layer.Partitions = append(layer.Partitions, addedParts...)
+		pool.RAIDType = "puq-hr2"
+		pool.Disks = append(pool.Disks, addDisks...)
+		pool.TotalUsableBytes = layer.SliceBytes * uint64(newTotal-2)
+		if err := m.saveConfig(cfg); err != nil {
+			return nil, err
+		}
+
+		mdDev := layer.MDDev
+		pName := pool.Name
+		pID := pool.ID
+		m.watchMDProgressAsync(pID, pName, "change_raid", "Changing RAID type (PUQ-HR1 -> PUQ-HR2)", 1, 2, []string{mdDev}, func() error {
+			// Wait briefly for Step 1 reshape completion, then launch Step 2 (RAID5 -> RAID6).
+			if err := runCmd("", nil, "mdadm", "--grow", mdDev, "--level=6", fmt.Sprintf("--raid-devices=%d", newTotal), "--backup-file="+backupFile); err != nil {
+				_ = runCmd("", nil, "mdadm", "--grow", mdDev, "--bitmap=internal")
+				return fmt.Errorf("step 2 (RAID5 -> RAID6): %w", err)
+			}
+			m.watchMDProgressAsync(pID, pName, "change_raid", "Changing RAID type (PUQ-HR1 -> PUQ-HR2)", 2, 2, []string{mdDev}, func() error {
+				return m.finishMDGrowth(pID, []string{mdDev}, []string{backupFile}, autoExpandVolume)
+			})
+			return nil
+		})
+		cp := *pool
+		return &cp, nil
+	}
+
+	// 3. Single-step grow transitions: RAID 1 -> RAID 5, RAID 5 -> RAID 6, PUQ-HR1 (RAID 5) -> PUQ-HR2 (RAID 6)
+	targetMDLevel := "5"
+	usableMult := uint64(newTotal - 1)
+	if target == "raid6" || target == "puq-hr2" {
+		if newTotal < 4 {
+			return nil, fmt.Errorf("%s requires at least 4 total drives", strings.ToUpper(target))
+		}
+		targetMDLevel = "6"
+		usableMult = uint64(newTotal - 2)
+		layer.MDLevel = "raid6"
+	} else {
+		if newTotal < 3 {
+			return nil, errors.New("RAID 5 requires at least 3 total drives")
+		}
+		layer.MDLevel = "raid5"
+	}
+
+	_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=none")
+	if err := runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--level="+targetMDLevel, fmt.Sprintf("--raid-devices=%d", newTotal), "--backup-file="+backupFile); err != nil {
+		_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=internal")
+		return nil, fmt.Errorf("mdadm grow to RAID %s: %w", targetMDLevel, err)
+	}
+
+	layer.Partitions = append(layer.Partitions, addedParts...)
+	pool.RAIDType = target
+	pool.Disks = append(pool.Disks, addDisks...)
+	pool.TotalUsableBytes = layer.SliceBytes * usableMult
+	if err := m.saveConfig(cfg); err != nil {
+		return nil, err
+	}
+
+	mdDev := layer.MDDev
+	m.watchMDProgressAsync(pool.ID, pool.Name, "change_raid", fmt.Sprintf("Changing RAID type (%s -> %s)", strings.ToUpper(current), strings.ToUpper(target)), 1, 1, []string{mdDev}, func() error {
+		return m.finishMDGrowth(pool.ID, []string{mdDev}, []string{backupFile}, autoExpandVolume)
+	})
+	cp := *pool
+	return &cp, nil
+}

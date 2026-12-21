@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "id": "puq-notes-stack",
+  "name": "PUQ Stack Notes",
+  "version": "1.0.0",
+  "min_puqnas_version": "1.0.0",
+  "developer": "PUQcloud",
+  "license": {
+    "spdx": "GPL-3.0-or-later",
+    "proprietary": false
+  },
+  "category": "Developer Tools",
+  "description": "Reference 3-container Docker Compose PUQ App (web + db + worker) demonstrating isolated internal bridge networking, worker secret isolation, and live container topology.",
+  "icon": "assets/icon.svg",
+  "primary_service": "web",
+  "execution_mode": "shared-service",
+  "storage_slots": [
+    {
+      "id": "db",
+      "label": "Database Storage",
+      "description": "Persistent storage slot for the db container.",
+      "container_path": "/puq/slots/db",
+      "tier_hint": "flash",
+      "required": true
+    }
+  ],
+  "windows": [
+    {
+      "id": "main",
+      "title": "Stack Notes",
+      "path": "/",
+      "role": "user",
+      "icon": "assets/app-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 900,
+      "default_height": 620
+    },
+    {
+      "id": "admin",
+      "title": "Stack Topology Admin",
+      "path": "/admin/",
+      "role": "admin",
+      "icon": "assets/admin-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 900,
+      "default_height": 620
+    }
+  ],
+  "permissions": [],
+  "docker_access": "none",
+  "locales": ["en"]
+}

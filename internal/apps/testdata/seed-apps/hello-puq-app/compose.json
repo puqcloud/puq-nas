@@ -1,0 +1,21 @@
+{
+  "services": {
+    "app": {
+      "image": "ghcr.io/puqcloud/hello-puq-app:1.0.0",
+      "restart": "unless-stopped",
+      "labels": {
+        "io.puqnas.app.id": "hello-puq-app",
+        "io.puqnas.app.role": "primary"
+      },
+      "environment": {
+        "GREETING_PREFIX": "${GREETING_PREFIX:-Welcome to PUQ-NAS}"
+      },
+      "healthcheck": {
+        "test": ["CMD", "/hello-puq-app", "-healthcheck"],
+        "interval": "15s",
+        "timeout": "5s",
+        "retries": 3
+      }
+    }
+  }
+}

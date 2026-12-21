@@ -1,0 +1,9 @@
+{
+  "services": {
+    "workspace": {
+      "image": "puqnas/puq-cloud-workspace:1.0.0",
+      "command": ["-mode=workspace"],
+      "restart": "no"
+    }
+  }
+}

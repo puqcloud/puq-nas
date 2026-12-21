@@ -1,0 +1,8 @@
+{
+  "app.name": "Hello PUQ App",
+  "app.description": "Minimal reference PUQ-NAS application demonstrating UDS IPC, multi-window routing, storage slots, tray, widget, i18n, and Task Scheduler integration.",
+  "tray.status.ready": "Ready",
+  "tray.action.ping": "Send Test Notification",
+  "widget.title": "Hello PUQ Status",
+  "task.heartbeat.name": "Hello App Heartbeat"
+}

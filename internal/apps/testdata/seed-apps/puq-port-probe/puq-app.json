@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0",
+  "id": "puq-port-probe",
+  "name": "PUQ Port Probe",
+  "version": "1.0.0",
+  "min_puqnas_version": "0.11.0-dev",
+  "category": "Networking",
+  "developer": "PUQcloud",
+  "license": {
+    "spdx": "GPL-3.0-or-later",
+    "proprietary": false
+  },
+  "description": "Reference PUQ App demonstrating configurable host TCP port forwarding, live port reassignment events, persistent telemetry storage, and Log Center stdout streaming.",
+  "release_notes": [
+    "1.0.0: Exposes configurable host TCP port 18090 -> container 8090/tcp with live port.changed updates."
+  ],
+  "icon": "assets/icon.svg",
+  "execution_mode": "shared-service",
+  "primary_service": "probe",
+  "docker_access": "none",
+  "permissions": [
+    "desktop.tray",
+    "desktop.widget"
+  ],
+  "windows": [
+    {
+      "id": "main",
+      "title": "Port Probe",
+      "path": "/",
+      "role": "user",
+      "icon": "assets/app-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 760,
+      "default_height": 540
+    },
+    {
+      "id": "admin",
+      "title": "Port Probe Admin",
+      "path": "/admin/",
+      "role": "admin",
+      "icon": "assets/admin-icon.svg",
+      "main_menu": true,
+      "open_mode": "both",
+      "default_open_mode": "window",
+      "default_width": 780,
+      "default_height": 560
+    }
+  ],
+  "storage_slots": [
+    {
+      "id": "data",
+      "label": "Probe Telemetry Data",
+      "container_path": "/puq/slots/data",
+      "tier_hint": "any",
+      "required": true
+    }
+  ],
+  "ports": [
+    {
+      "id": "http_probe",
+      "protocol": "tcp",
+      "container_port": 8090,
+      "default_host_port": 18090,
+      "configurable": true,
+      "description": "Direct HTTP/TCP Probe Listener"
+    }
+  ],
+  "locales": ["en"]
+}
