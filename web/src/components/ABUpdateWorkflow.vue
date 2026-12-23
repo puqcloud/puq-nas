@@ -81,7 +81,14 @@ function fmtFileSize(bytes?: number): string {
   return `${mib.toFixed(1)} MiB`
 }
 
-function clearAllTimers() {
+function formatCountdownMMSS(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec))
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+}
+
+function clearStagingTimers() {
   if (stagingTimer !== null) {
     window.clearInterval(stagingTimer)
     stagingTimer = null
@@ -90,6 +97,10 @@ function clearAllTimers() {
     window.clearInterval(elapsedTimer)
     elapsedTimer = null
   }
+}
+
+function clearAllTimers() {
+  clearStagingTimers()
   if (countdownTimer !== null) {
     window.clearInterval(countdownTimer)
     countdownTimer = null
@@ -170,11 +181,12 @@ async function applyABUpdate() {
     stagedTargetSlot.value = payload.state?.pending_slot || targetSlot.value
     applyMsg.value = `Verified and staged into ${stagedTargetSlot.value}. Reboot required to boot the new OS slot.`
     emit('refresh')
+    clearStagingTimers()
     await openRebootConfirmation()
   } catch (err) {
     applyErr.value = err instanceof Error ? err.message : 'Failed to apply update'
   } finally {
-    clearAllTimers()
+    clearStagingTimers()
     applying.value = false
   }
 }
@@ -438,12 +450,12 @@ onBeforeUnmount(clearAllTimers)
         <div class="flex items-center gap-2">
           <RotateCcw class="h-4 w-4 shrink-0 text-amber-400" />
           <span>
-            Update is staged in <strong class="font-mono">{{ props.state.pending_slot }}</strong>. Reboot when ready to boot and verify the new slot.
+            Update is staged in <strong class="font-mono">{{ props.state.pending_slot }}</strong><template v-if="props.state.pending_version"> (<strong class="font-mono">v{{ props.state.pending_version }}</strong>)</template>. Reboot when ready to boot and verify the new slot.
           </span>
         </div>
         <ActionButton size="xs" variant="primary" :loading="preflightLoading" @click="openRebootConfirmation">
           <Power class="h-3.5 w-3.5" />
-          Reboot to {{ props.state.pending_slot }}
+          Reboot to {{ props.state.pending_slot }}<template v-if="props.state.pending_version"> (v{{ props.state.pending_version }})</template>
         </ActionButton>
       </div>
 
@@ -535,7 +547,7 @@ onBeforeUnmount(clearAllTimers)
         </p>
 
         <div v-if="(preflight?.critical_tasks.length || 0) === 0" class="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-center font-mono text-sm text-sky-200">
-          Rebooting in 00:{{ String(countdownSec).padStart(2, '0') }}
+          Rebooting in {{ formatCountdownMMSS(countdownSec) }}
         </div>
 
         <div v-if="preflight && (preflight.critical_tasks.length > 0 || preflight.warning_tasks.length > 0)" class="space-y-2">

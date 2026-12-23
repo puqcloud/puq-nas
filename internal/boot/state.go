@@ -15,6 +15,7 @@ const defaultMaxBootAttempts = 2
 type BootState struct {
 	ActiveSlot         string `json:"active_slot"`
 	PendingSlot        string `json:"pending_slot"`
+	PendingVersion     string `json:"pending_version,omitempty"`
 	BootAttempts       int    `json:"boot_attempts"`
 	MaxBootAttempts    int    `json:"max_boot_attempts,omitempty"`
 	OSVersion          string `json:"os_version"`
@@ -97,6 +98,7 @@ func NextBootDecision(st BootState) (chosenSlot string, updated BootState, needs
 	if updated.PendingSlot == "slot-a" || updated.PendingSlot == "slot-b" {
 		if updated.BootAttempts >= maxAttempts {
 			updated.PendingSlot = ""
+			updated.PendingVersion = ""
 			updated.BootAttempts = 0
 			updated.LastRollbackReason = fmt.Sprintf("pending slot exceeded %d boot attempts", maxAttempts)
 			return updated.ActiveSlot, updated, true, true
@@ -113,7 +115,11 @@ func CommitHealthyBoot(st BootState, runningSlot string) (updated BootState, cha
 	updated = st
 	if (updated.PendingSlot == "slot-a" || updated.PendingSlot == "slot-b") && updated.PendingSlot == runningSlot {
 		updated.ActiveSlot = runningSlot
+		if updated.PendingVersion != "" {
+			updated.OSVersion = updated.PendingVersion
+		}
 		updated.PendingSlot = ""
+		updated.PendingVersion = ""
 		updated.BootAttempts = 0
 		updated.LastRollbackReason = ""
 		return updated, true
@@ -125,12 +131,19 @@ func CommitHealthyBoot(st BootState, runningSlot string) (updated BootState, cha
 func StagePendingSlot(st BootState, targetSlot, newOSVersion, newMinBootVersion string) BootState {
 	updated := st
 	updated.PendingSlot = targetSlot
+	updated.PendingVersion = newOSVersion
 	updated.BootAttempts = 0
-	if newOSVersion != "" {
-		updated.OSVersion = newOSVersion
-	}
-	if newMinBootVersion != "" {
+	if updated.MinBootVersion == "" && newMinBootVersion != "" {
 		updated.MinBootVersion = newMinBootVersion
 	}
+	return updated
+}
+
+// ClearPendingSlot cancels a staged A/B update before reboot.
+func ClearPendingSlot(st BootState) BootState {
+	updated := st
+	updated.PendingSlot = ""
+	updated.PendingVersion = ""
+	updated.BootAttempts = 0
 	return updated
 }

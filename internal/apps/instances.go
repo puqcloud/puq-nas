@@ -489,6 +489,7 @@ func (m *Manager) startIdleReaper() {
 				return
 			case <-ticker.C:
 				m.reapIdleInstances()
+				m.ReconcileQuotaVolumes(context.Background())
 			}
 		}
 	}()

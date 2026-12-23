@@ -84,13 +84,13 @@ func (s *Server) handleInternalFileServicesReconcile(w http.ResponseWriter, _ *h
 // triggerFileServicesReconcile schedules non-blocking reconciliation either in-process
 // or via UDS to puqnas-storage when called from puqnas-system.
 func (s *Server) triggerFileServicesReconcile() {
-	if s.storage != nil {
+	if s.storage != nil && (s.mode == "all" || s.mode == "core" || s.mode == "files") {
 		go func() {
 			_ = s.storage.ReconcileFileServices()
 		}()
 		return
 	}
-	if s.mode == "system" {
+	if s.mode == "system" || s.mode == "maint" {
 		go func() {
 			client := svc.NewUnixHTTPClient(defaultStorageSocket, 5*time.Second)
 			req, err := http.NewRequest(http.MethodPost, "http://unix/internal/v1/file-services/reconcile", nil)

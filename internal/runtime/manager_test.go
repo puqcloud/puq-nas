@@ -444,3 +444,37 @@ func TestReadAllVaultFilesFromDirAndNegativeCache(t *testing.T) {
 		t.Fatalf("expected cleared startup state, got %+v", stDone)
 	}
 }
+
+func TestClearPendingUpdate(t *testing.T) {
+	md0 := t.TempDir()
+	slotB := filepath.Join(md0, "slot-b")
+	if err := os.MkdirAll(slotB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slotB, "rootfs.squashfs"), []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := boot.StagePendingSlot(boot.BootState{ActiveSlot: "slot-a", OSVersion: "0.12.1000"}, "slot-b", "0.12.0-beta", "0.1.0-dev")
+	if err := boot.AtomicWriteBootState(md0, st); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(md0, "slot-a")
+	mgr.mu.Lock()
+	mgr.locked = false
+	mgr.mu.Unlock()
+
+	if cur := mgr.State(""); cur.PendingSlot != "slot-b" || cur.PendingVersion != "0.12.0-beta" {
+		t.Fatalf("unexpected initial pending state: %+v", cur)
+	}
+	if err := mgr.ClearPendingUpdate(); err != nil {
+		t.Fatalf("ClearPendingUpdate: %v", err)
+	}
+	after := mgr.State("")
+	if after.PendingSlot != "" || after.PendingVersion != "" {
+		t.Fatalf("expected pending slot cleared, got %+v", after)
+	}
+	if _, err := os.Stat(filepath.Join(slotB, "rootfs.squashfs")); !os.IsNotExist(err) {
+		t.Fatalf("expected staged rootfs.squashfs to be removed, got err=%v", err)
+	}
+}

@@ -88,6 +88,21 @@ func NewStorageCoreServer(rt *runtime.Manager) *Server {
 	return newServerWithMode("", "2", nil, rt, "core")
 }
 
+// NewStorageMaintServer constructs an internal UDS Server dedicated to heavy storage maintenance (scrub, dedup, balance, benchmark, wipe, locations).
+func NewStorageMaintServer(rt *runtime.Manager) *Server {
+	return newServerWithMode("", "2", nil, rt, "maint")
+}
+
+// NewFilesServiceServer constructs an internal UDS Server dedicated to File Manager, FTP/FTPS, mDNS, WS-Discovery, and external USB drives.
+func NewFilesServiceServer(rt *runtime.Manager) *Server {
+	return newServerWithMode("", "2", nil, rt, "files")
+}
+
+// NewLogsServiceServer constructs an internal UDS Server dedicated to Log Center ingestion, rotation, and queries.
+func NewLogsServiceServer(rt *runtime.Manager) *Server {
+	return newServerWithMode("", "2", nil, rt, "logs")
+}
+
 func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Manager, mode string) *Server {
 	if addr == "" {
 		addr = DefaultAddr
@@ -140,8 +155,15 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			srv.storageInitActive.Store(true)
 			srv.storageInitPhase.Store("Starting storage service & scanning disks...")
 		}
-		if mode == "all" || mode == "core" {
+		isStorageRole := mode == "all" || mode == "core" || mode == "maint" || mode == "files" || mode == "logs"
+		if isStorageRole {
 			srv.storage = storage.NewManager(srv.runtime)
+			if mode == "core" {
+				srv.storage.SetFileServicesRole("core")
+				srv.storage.SetFilesPeerSocket(defaultFilesSocket)
+			} else if mode == "files" {
+				srv.storage.SetFileServicesRole("files")
+			}
 			srv.notifications = notifications.NewStore(srv.runtime, func() {
 				srv.events.Publish("notifications.updated", nil)
 			})
@@ -262,7 +284,6 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/storage/pools", srv.handleStorageCreatePool)
 			mux.HandleFunc("PUT /api/v1/storage/pools/{id}/settings", srv.handleStorageUpdatePoolSettings)
 			mux.HandleFunc("DELETE /api/v1/storage/pools/{id}", srv.handleStorageRemovePool)
-			mux.HandleFunc("POST /api/v1/storage/pools/{id}/scrub", srv.handleStorageScrubPool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/add-drive", srv.handleStorageAddDrivePool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/replace-drive", srv.handleStorageReplaceDrivePool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/change-raid", srv.handleStorageChangeRAIDPool)
@@ -273,31 +294,12 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("GET /api/v1/storage/volumes/{id}/usage", srv.handleStorageVolumeUsage)
 			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/expand", srv.handleStorageExpandVolume)
 			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/mount", srv.handleStorageMountVolume)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/scrub", srv.handleStorageScrubVolume)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/defrag", srv.handleStorageDefragVolume)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/balance", srv.handleStorageVolumeBalance)
-			mux.HandleFunc("GET /api/v1/storage/volumes/{id}/dedup", srv.handleStorageVolumeDedupGet)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/dedup", srv.handleStorageVolumeDedupStart)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/dedup/cancel", srv.handleStorageVolumeDedupCancel)
 			mux.HandleFunc("GET /api/v1/storage/settings", srv.handleStorageGetSettings)
 			mux.HandleFunc("PUT /api/v1/storage/settings", srv.handleStorageUpdateSettings)
 			mux.HandleFunc("GET /api/v1/storage/hot-spares", srv.handleStorageListHotSpares)
 			mux.HandleFunc("POST /api/v1/storage/hot-spares", srv.handleStorageAssignHotSpare)
 			mux.HandleFunc("PUT /api/v1/storage/hot-spares/{name}", srv.handleStorageUpdateHotSpare)
 			mux.HandleFunc("DELETE /api/v1/storage/hot-spares/{name}", srv.handleStorageRemoveHotSpare)
-			mux.HandleFunc("GET /api/v1/storage/disks/{name}/smart", srv.handleStorageDiskSMART)
-			mux.HandleFunc("GET /api/v1/storage/disks/{name}/benchmark", srv.handleStorageDriveBenchmark)
-			mux.HandleFunc("POST /api/v1/storage/disks/{name}/benchmark", srv.handleStorageDriveBenchmark)
-			mux.HandleFunc("GET /api/v1/storage/benchmarks", srv.handleStorageBenchmarks)
-			mux.HandleFunc("GET /api/v1/storage/volumes/{id}/benchmark", srv.handleStorageVolumeBenchmark)
-			mux.HandleFunc("POST /api/v1/storage/volumes/{id}/benchmark", srv.handleStorageVolumeBenchmark)
-			mux.HandleFunc("GET /api/v1/storage/volume-benchmarks", srv.handleStorageVolumeBenchmarks)
-			mux.HandleFunc("GET /api/v1/storage/locations", srv.handleStorageLocations)
-			mux.HandleFunc("PUT /api/v1/storage/locations/user-home-service", srv.handleStorageLocationsUserHomeService)
-			mux.HandleFunc("PUT /api/v1/storage/locations/{role}", srv.handleStorageLocationAssign)
-			mux.HandleFunc("DELETE /api/v1/storage/locations/{role}", srv.handleStorageLocationUnassign)
-			mux.HandleFunc("GET /api/v1/storage/migrations/{id}", srv.handleStorageMigrationGet)
-			mux.HandleFunc("POST /api/v1/storage/migrations/{id}/cancel", srv.handleStorageMigrationCancel)
 			mux.HandleFunc("GET /api/v1/storage/cache", srv.handleStorageCacheList)
 			mux.HandleFunc("POST /api/v1/storage/cache", srv.handleStorageCacheCreate)
 			mux.HandleFunc("DELETE /api/v1/storage/cache/{id}", srv.handleStorageCacheRemove)
@@ -307,22 +309,15 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/storage/cache/advisor/analyze", srv.handleStorageCacheAdvisorAnalyze)
 			mux.HandleFunc("GET /api/v1/storage/cache/advisor/report", srv.handleStorageCacheAdvisorReport)
 			mux.HandleFunc("POST /api/v1/storage/disks/{name}/locate", srv.handleStorageDriveLocate)
-			mux.HandleFunc("POST /api/v1/storage/disks/{name}/secure-erase", srv.handleStorageDriveSecureErase)
-			mux.HandleFunc("GET /api/v1/storage/wipe/jobs", srv.handleStorageWipeJobsList)
-			mux.HandleFunc("POST /api/v1/storage/wipe/jobs/{id}/cancel", srv.handleStorageWipeJobCancel)
 			mux.HandleFunc("GET /api/v1/storage/disks/{name}/write-cache", srv.handleStorageDriveWriteCacheGet)
 			mux.HandleFunc("PUT /api/v1/storage/disks/{name}/write-cache", srv.handleStorageDriveWriteCachePut)
 			mux.HandleFunc("POST /api/v1/storage/disks/{name}/deactivate", srv.handleStorageDiskDeactivate)
 			mux.HandleFunc("POST /api/v1/storage/disks/{name}/activate", srv.handleStorageDiskActivate)
 			mux.HandleFunc("POST /api/v1/storage/disks/{name}/usb-mode", srv.handleStorageDiskUSBMode)
-			mux.HandleFunc("POST /api/v1/storage/external/{name}/mount", srv.handleStorageExternalMount)
-			mux.HandleFunc("POST /api/v1/storage/external/{name}/eject", srv.handleStorageExternalEject)
 			mux.HandleFunc("POST /api/v1/storage/foreign/unlock", srv.handleStorageForeignUnlock)
 			mux.HandleFunc("POST /api/v1/storage/foreign/adopt", srv.handleStorageForeignAdopt)
 			mux.HandleFunc("POST /api/v1/storage/system-raid/sync", srv.handleStorageSyncSystemRAID)
 			srv.registerSharedFolderRoutes(mux)
-			srv.registerFileManagerRoutes(mux)
-			srv.registerLogCenterRoutes(mux)
 			srv.registerFileServiceRoutes(mux)
 			srv.registerStoragePersonalRoutes(mux)
 			srv.registerDriverRoutes(mux)
@@ -330,14 +325,30 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("GET /internal/v1/power/preflight", srv.handleInternalPowerPreflight)
 			mux.HandleFunc("POST /internal/v1/storage/reconcile", srv.handleInternalStorageReconcile)
 			mux.HandleFunc("POST /internal/v1/storage/auto-replace", srv.handleInternalStorageAutoReplace)
-			mux.HandleFunc("POST /internal/v1/storage/jobs/run", srv.handleInternalStorageJobRun)
 			mux.HandleFunc("GET /internal/v1/storage/shared-folders/{ref}/path", srv.handleInternalSharedFolderPath)
 			mux.HandleFunc("POST /internal/v1/file-services/reconcile", srv.handleInternalFileServicesReconcile)
 			mux.HandleFunc("DELETE /internal/v1/storage/users/{username}/home", srv.handleInternalDeleteUserHome)
 			mux.HandleFunc("POST /internal/v1/notifications", srv.handleInternalNotificationAdd)
-			mux.HandleFunc("GET /internal/v1/storage/locations", srv.handleInternalStorageLocations)
-			mux.HandleFunc("PUT /internal/v1/storage/locations/{role}", srv.handleInternalStorageLocationAssign)
 			mux.HandleFunc("GET /internal/v1/storage/startup-status", srv.handleInternalStorageStartupStatus)
+			if mode == "core" {
+				mux.HandleFunc("GET /internal/v1/storage/locations", srv.handleInternalStorageLocations)
+				mux.HandleFunc("POST /internal/v1/storage/jobs/run", srv.handleInternalStorageJobRun)
+			} else {
+				srv.registerStorageMaintRoutes(mux)
+				srv.registerFileManagerRoutes(mux)
+				srv.registerLogCenterRoutes(mux)
+				mux.HandleFunc("POST /api/v1/storage/external/{name}/mount", srv.handleStorageExternalMount)
+				mux.HandleFunc("POST /api/v1/storage/external/{name}/eject", srv.handleStorageExternalEject)
+			}
+		}
+		if mode == "maint" {
+			srv.registerStorageMaintRoutes(mux)
+		}
+		if mode == "files" {
+			srv.registerFilesOnlyRoutes(mux)
+		}
+		if mode == "logs" {
+			srv.registerLogsOnlyRoutes(mux)
 		}
 
 		if mode == "all" || mode == "system" {
@@ -363,6 +374,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/system/update/online/download-os", srv.handleSystemOnlineUpdateDownloadOS)
 			mux.HandleFunc("POST /api/v1/system/update/online/download-boot-usb", srv.handleSystemOnlineUpdateDownloadBootUSB)
 			mux.HandleFunc("POST /api/v1/system/update/online/cancel", srv.handleSystemOnlineUpdateCancel)
+			mux.HandleFunc("DELETE /api/v1/system/update/pending", srv.handleSystemPendingUpdateClear)
 			mux.HandleFunc("POST /api/v1/system/boot-usb/update", srv.handleBootUSBUpdate)
 			mux.HandleFunc("GET /api/v1/system/power/preflight", srv.handleSystemPowerPreflight)
 			mux.HandleFunc("POST /api/v1/system/reboot", srv.handleSystemReboot)
@@ -439,9 +451,13 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 func (s *Server) startBackgroundWorkers() {
 	s.startOnce.Do(func() {
 		if s.storage != nil {
-			s.storage.StartWatcher(s.stopCh)
+			if s.mode == "all" || s.mode == "core" {
+				s.storage.StartWatcher(s.stopCh)
+			}
 			if s.mode == "core" {
 				go s.initCoreStorageStage2()
+			} else if s.mode == "files" {
+				go s.initFilesServiceStage2()
 			}
 		}
 	})
@@ -546,7 +562,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	default:
 		close(s.stopCh)
 	}
-	if s.storage != nil {
+	if s.storage != nil && (s.mode == "all" || s.mode == "core" || s.mode == "files") {
 		s.storage.ShutdownFileServices()
 	}
 	if s.tlsMux != nil {
@@ -612,6 +628,21 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 			Commit:    info.Commit,
 			UptimeSec: uptime,
 			Detail:    "storage ready",
+		})
+		return
+	}
+	if s.mode == "maint" || s.mode == "files" || s.mode == "logs" {
+		svcName := s.mode
+		if s.mode == "maint" {
+			svcName = "storage-maint"
+		}
+		writeJSON(w, http.StatusOK, svc.HealthPayload{
+			Status:    "ok",
+			Service:   svcName,
+			Version:   info.OSVersion,
+			Commit:    info.Commit,
+			UptimeSec: uptime,
+			Detail:    svcName + " ready",
 		})
 		return
 	}
@@ -1511,6 +1542,12 @@ func (s *Server) requireSessionInfo(w http.ResponseWriter, r *http.Request, requ
 	var vs runtime.ValidatedSession
 	if s.sessionInfoValidator != nil || s.sessionValidator != nil {
 		vs = s.resolveRequestSession(tok)
+	} else if tok == "" && s.mode != "all" {
+		if peerVS, ok := runtime.ValidatedSessionFromProxyHeaders(r); ok {
+			vs = peerVS
+		} else {
+			vs = s.runtime.ResolveSessionInfoWithIP(tok, clientIPFromRequest(r))
+		}
 	} else {
 		vs = s.runtime.ResolveSessionInfoWithIP(tok, clientIPFromRequest(r))
 	}
@@ -1634,6 +1671,7 @@ func (s *Server) handleStorageOverview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.overlayMaintLiveState(&ov)
 	writeJSON(w, http.StatusOK, ov)
 }
 
@@ -2360,11 +2398,15 @@ func extractPassphraseFromRequest(r *http.Request) (string, error) {
 }
 
 func readSessionToken(r *http.Request) string {
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		return ""
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
 	}
-	return c.Value
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			return strings.TrimSpace(auth[7:])
+		}
+	}
+	return ""
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

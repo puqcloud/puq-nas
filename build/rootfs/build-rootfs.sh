@@ -116,7 +116,7 @@ doc = {
     "dataLicense": "CC0-1.0",
     "SPDXID": "SPDXRef-DOCUMENT",
     "name": f"PUQ-NAS-{os_version}",
-    "documentNamespace": f"https://puqcloud.com/spdx/puq-nas/{os_version}",
+    "documentNamespace": f"https://puqsoftware.com/spdx/puq-nas/{os_version}",
     "creationInfo": {
         "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "creators": ["Tool: puqnas-build-rootfs"],
@@ -161,12 +161,17 @@ if [[ -f "$ROOT_DIR/bin/puqnas-system" ]]; then
   "description": "Stage 1/2 LUKS2 vault unlock, auth sessions, A/B updates, and host power",
   "binary": "/usr/libexec/puqnas/puqnas-system",
   "stage": 1,
+  "startup_priority": 10,
   "critical": true,
   "depends_on": [],
   "socket_path": "/run/puqnas/sockets/system.sock",
   "health_url": "http://unix/healthz",
   "restart_policy": "always",
-  "enabled": true
+  "enabled": true,
+  "nice": -5,
+  "io_class": "best-effort",
+  "io_priority": 1,
+  "oom_score_adj": -700
 }
 EOF
 fi
@@ -179,30 +184,107 @@ if [[ -f "$ROOT_DIR/bin/puqnas-gateway" ]]; then
   "description": "Public HTTPS ingress, Vue SPA assets, service control API, and SSE event hub",
   "binary": "/usr/libexec/puqnas/puqnas-gateway",
   "stage": 1,
+  "startup_priority": 20,
   "critical": true,
   "depends_on": ["system"],
   "socket_path": "/run/puqnas/sockets/gateway.sock",
   "health_url": "http://unix/healthz",
   "restart_policy": "always",
-  "enabled": true
+  "enabled": true,
+  "nice": -2,
+  "io_class": "best-effort",
+  "io_priority": 2,
+  "oom_score_adj": -500
 }
 EOF
 fi
 if [[ -f "$ROOT_DIR/bin/puqnas-storage" ]]; then
   install -m 0755 "$ROOT_DIR/bin/puqnas-storage" "$WORK_DIR/usr/libexec/puqnas/puqnas-storage"
+  ln -sf puqnas-storage "$WORK_DIR/usr/libexec/puqnas/puqnas-storage-maint"
+  ln -sf puqnas-storage "$WORK_DIR/usr/libexec/puqnas/puqnas-files"
+  ln -sf puqnas-storage "$WORK_DIR/usr/libexec/puqnas/puqnas-logs"
   cat <<'EOF' > "$WORK_DIR/etc/puqnas/services.d/03-storage.json"
 {
   "id": "storage",
-  "name": "Storage Engine",
-  "description": "Stage 2 disk, RAID, LVM/LUKS2/Btrfs pools, SSD cache, hot spares, and alerts",
+  "name": "Storage Core",
+  "description": "Stage 2 disk, RAID, LVM/LUKS2/Btrfs pools, SSD cache, hot spares, shared folders, and SMB/NFS/SFTP",
   "binary": "/usr/libexec/puqnas/puqnas-storage",
+  "args": ["-role", "core"],
   "stage": 2,
-  "critical": false,
+  "startup_priority": 10,
+  "critical": true,
   "depends_on": ["system", "gateway"],
   "socket_path": "/run/puqnas/sockets/storage.sock",
   "health_url": "http://unix/healthz",
   "restart_policy": "always",
-  "enabled": true
+  "enabled": true,
+  "nice": -5,
+  "io_class": "best-effort",
+  "io_priority": 0,
+  "oom_score_adj": -500
+}
+EOF
+  cat <<'EOF' > "$WORK_DIR/etc/puqnas/services.d/09-logs.json"
+{
+  "id": "logs",
+  "name": "Log Center",
+  "description": "Autonomous OS, file services, applications, and Docker log ingestion and rotation",
+  "binary": "/usr/libexec/puqnas/puqnas-logs",
+  "args": ["-role", "logs"],
+  "stage": 2,
+  "startup_priority": 20,
+  "critical": false,
+  "depends_on": ["system", "gateway", "storage"],
+  "socket_path": "/run/puqnas/sockets/logs.sock",
+  "health_url": "http://unix/healthz",
+  "restart_policy": "always",
+  "enabled": true,
+  "nice": 0,
+  "io_class": "best-effort",
+  "io_priority": 4,
+  "oom_score_adj": -200
+}
+EOF
+  cat <<'EOF' > "$WORK_DIR/etc/puqnas/services.d/08-files.json"
+{
+  "id": "files",
+  "name": "Files & Discovery",
+  "description": "File Manager, embedded FTP/FTPS server, mDNS, WS-Discovery, and external USB drives",
+  "binary": "/usr/libexec/puqnas/puqnas-files",
+  "args": ["-role", "files"],
+  "stage": 2,
+  "startup_priority": 40,
+  "critical": false,
+  "depends_on": ["system", "gateway", "storage"],
+  "socket_path": "/run/puqnas/sockets/files.sock",
+  "health_url": "http://unix/healthz",
+  "restart_policy": "always",
+  "enabled": true,
+  "nice": 5,
+  "io_class": "best-effort",
+  "io_priority": 5,
+  "oom_score_adj": 100
+}
+EOF
+  cat <<'EOF' > "$WORK_DIR/etc/puqnas/services.d/07-storage-maint.json"
+{
+  "id": "storage-maint",
+  "name": "Storage Maintenance",
+  "description": "Low-priority scrub, defrag, balance, dedup/wipe child workers, benchmarks, and storage locations",
+  "binary": "/usr/libexec/puqnas/puqnas-storage-maint",
+  "args": ["-role", "maint"],
+  "stage": 2,
+  "startup_priority": 90,
+  "critical": false,
+  "depends_on": ["system", "gateway", "storage"],
+  "socket_path": "/run/puqnas/sockets/storage-maint.sock",
+  "health_url": "http://unix/healthz",
+  "restart_policy": "always",
+  "enabled": true,
+  "nice": 10,
+  "io_class": "idle",
+  "io_priority": 7,
+  "oom_score_adj": 500
 }
 EOF
 fi
@@ -244,6 +326,11 @@ EOF
 fi
 if [[ -f "$ROOT_DIR/bin/puqnas-usb" ]]; then
   install -m 0755 "$ROOT_DIR/bin/puqnas-usb" "$WORK_DIR/usr/local/bin/puqnas-usb"
+fi
+if [[ -f "$ROOT_DIR/bin/puqctl" ]]; then
+  install -m 0755 "$ROOT_DIR/bin/puqctl" "$WORK_DIR/usr/local/bin/puqctl"
+  mkdir -p "$WORK_DIR/etc/bash_completion.d"
+  "$ROOT_DIR/bin/puqctl" completion bash > "$WORK_DIR/etc/bash_completion.d/puqctl"
 fi
 
 cat <<'EOF' > "$WORK_DIR/etc/systemd/system/puqnasd.service"

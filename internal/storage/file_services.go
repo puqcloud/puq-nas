@@ -14,6 +14,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/runtime"
+	"github.com/puqcloud/puq-nas/internal/svc"
 )
 
 const (
@@ -567,6 +569,8 @@ func (m *Manager) GetFileServicesStatus() (FileServicesStatus, error) {
 
 	m.fsMu.Lock()
 	fr := m.ensureFSRuntimeLocked()
+	fsRole := m.fsRole
+	filesPeerSock := m.filesPeerSock
 	smbRunning := fr.smbProc.running()
 	wsddRunning := fr.wsddSrv != nil
 	ftpRunning := fr.ftpSrv != nil
@@ -578,6 +582,15 @@ func (m *Manager) GetFileServicesStatus() (FileServicesStatus, error) {
 		errCopy[k] = v
 	}
 	m.fsMu.Unlock()
+
+	if fsRole == "core" && filesPeerSock != "" {
+		if peerWSDD, peerFTP, peerWSDDErr, peerFTPErr, ok := queryFilesPeerStatus(filesPeerSock); ok {
+			wsddRunning = peerWSDD
+			ftpRunning = peerFTP
+			errCopy["wsdd"] = peerWSDDErr
+			errCopy["ftp"] = peerFTPErr
+		}
+	}
 
 	ftpDetail := "disabled"
 	if cfg.FTP.Enabled && cfg.FTP.FTPsEnabled {
@@ -717,6 +730,67 @@ func (m *Manager) ControlFileServices(action string, services []string) (string,
 
 // ReconcileFileServices synchronizes OS accounts, POSIX ACLs, smb.conf/smbd/wsdd, /etc/exports/nfsd,
 // SFTP chroots/sshd, and the embedded FTP/FTPS server with current vault state.
+// SetFileServicesRole restricts ReconcileFileServices to "core" (SMB/NFS/SFTP/rsync), "files" (FTP/mDNS/WSDD), or "" (all).
+func (m *Manager) SetFileServicesRole(role string) {
+	m.fsMu.Lock()
+	m.fsRole = strings.TrimSpace(role)
+	m.fsMu.Unlock()
+}
+
+// SetFilesPeerSocket configures the Unix socket path of 08-files for cross-service reconcile and status queries.
+func (m *Manager) SetFilesPeerSocket(sock string) {
+	m.fsMu.Lock()
+	m.filesPeerSock = strings.TrimSpace(sock)
+	m.fsMu.Unlock()
+}
+
+// FilesPeerRuntimeStatus reports live running and error state of FTP/FTPS, mDNS, and WS-Discovery on 08-files.
+func (m *Manager) FilesPeerRuntimeStatus() map[string]any {
+	m.fsMu.Lock()
+	fr := m.ensureFSRuntimeLocked()
+	wsddRunning := fr.wsddSrv != nil
+	ftpRunning := fr.ftpSrv != nil
+	wsddErr := fr.lastErr["wsdd"]
+	ftpErr := fr.lastErr["ftp"]
+	m.fsMu.Unlock()
+	return map[string]any{
+		"wsdd_running": wsddRunning,
+		"ftp_running":  ftpRunning,
+		"wsdd_error":   wsddErr,
+		"ftp_error":    ftpErr,
+	}
+}
+
+func queryFilesPeerStatus(sock string) (wsddRunning, ftpRunning bool, wsddErr, ftpErr string, ok bool) {
+	c := svc.NewUnixHTTPClient(sock, 350*time.Millisecond)
+	res, err := c.Get("http://unix/internal/v1/files/status")
+	if err != nil {
+		return false, false, "", "", false
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return false, false, "", "", false
+	}
+	var out struct {
+		WSDDRunning bool   `json:"wsdd_running"`
+		FTPRunning  bool   `json:"ftp_running"`
+		WSDDError   string `json:"wsdd_error"`
+		FTPError    string `json:"ftp_error"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 16*1024)).Decode(&out) != nil {
+		return false, false, "", "", false
+	}
+	return out.WSDDRunning, out.FTPRunning, out.WSDDError, out.FTPError, true
+}
+
+func notifyFilesPeerReconcile(sock string) {
+	c := svc.NewUnixHTTPClient(sock, 2*time.Second)
+	res, err := c.Post("http://unix/internal/v1/files/reconcile", "application/json", nil)
+	if err == nil {
+		_ = res.Body.Close()
+	}
+}
+
 func (m *Manager) ReconcileFileServices() error {
 	if m.rt == nil {
 		return nil
@@ -725,6 +799,34 @@ func (m *Manager) ReconcileFileServices() error {
 	if err != nil {
 		return err
 	}
+
+	m.fsMu.Lock()
+	fsRole := m.fsRole
+	filesPeerSock := m.filesPeerSock
+	m.fsMu.Unlock()
+
+	hostname := "puq-nas"
+	if h, hErr := os.Hostname(); hErr == nil && strings.TrimSpace(h) != "" {
+		hostname = strings.TrimSpace(h)
+	}
+
+	if fsRole == "files" {
+		m.fsMu.Lock()
+		defer m.fsMu.Unlock()
+		fr := m.ensureFSRuntimeLocked()
+		fr.lastErr = make(map[string]string)
+		if wErr := m.reconcileWSDD(fr, cfg.SMB, hostname); wErr != nil {
+			fr.lastErr["wsdd"] = wErr.Error()
+		}
+		if mErr := m.reconcileMDNS(fr, cfg, hostname); mErr != nil && fr.lastErr["wsdd"] == "" {
+			fr.lastErr["wsdd"] = "mDNS: " + mErr.Error()
+		}
+		if pErr := m.reconcileFTP(fr, cfg.FTP); pErr != nil {
+			fr.lastErr["ftp"] = pErr.Error()
+		}
+		return nil
+	}
+
 	users, groups, err := m.rt.IdentitySnapshot()
 	if err != nil {
 		return nil
@@ -748,7 +850,6 @@ func (m *Manager) ReconcileFileServices() error {
 	}
 
 	m.fsMu.Lock()
-	defer m.fsMu.Unlock()
 	fr := m.ensureFSRuntimeLocked()
 	fr.lastErr = make(map[string]string)
 
@@ -756,11 +857,6 @@ func (m *Manager) ReconcileFileServices() error {
 		m.syncSystemAccountFiles(users, groups)
 	}
 	_ = m.SyncAllSharedFolderACLs()
-
-	hostname := "puq-nas"
-	if h, hErr := os.Hostname(); hErr == nil && strings.TrimSpace(h) != "" {
-		hostname = strings.TrimSpace(h)
-	}
 
 	if os.Geteuid() == 0 {
 		if sErr := m.reconcileSMB(fr, cfg.SMB, hostname, folders, users, groups, locCfg.UserHomeEnabled, homesParent); sErr != nil {
@@ -777,14 +873,21 @@ func (m *Manager) ReconcileFileServices() error {
 		}
 	}
 
-	if wErr := m.reconcileWSDD(fr, cfg.SMB, hostname); wErr != nil {
-		fr.lastErr["wsdd"] = wErr.Error()
+	if fsRole != "core" {
+		if wErr := m.reconcileWSDD(fr, cfg.SMB, hostname); wErr != nil {
+			fr.lastErr["wsdd"] = wErr.Error()
+		}
+		if mErr := m.reconcileMDNS(fr, cfg, hostname); mErr != nil && fr.lastErr["wsdd"] == "" {
+			fr.lastErr["wsdd"] = "mDNS: " + mErr.Error()
+		}
+		if pErr := m.reconcileFTP(fr, cfg.FTP); pErr != nil {
+			fr.lastErr["ftp"] = pErr.Error()
+		}
 	}
-	if mErr := m.reconcileMDNS(fr, cfg, hostname); mErr != nil && fr.lastErr["wsdd"] == "" {
-		fr.lastErr["wsdd"] = "mDNS: " + mErr.Error()
-	}
-	if pErr := m.reconcileFTP(fr, cfg.FTP); pErr != nil {
-		fr.lastErr["ftp"] = pErr.Error()
+	m.fsMu.Unlock()
+
+	if fsRole == "core" && filesPeerSock != "" {
+		go notifyFilesPeerReconcile(filesPeerSock)
 	}
 
 	return nil

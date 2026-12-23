@@ -77,3 +77,14 @@ func TestExecuteDirectoryDeduplicationFindsDuplicateExtentsAndSkipsSystemDirs(t 
 			wantSaved, rep.DuplicateExtents, rep.BytesSaved, calls)
 	}
 }
+
+func TestAdaptiveDedupLimits(t *testing.T) {
+	limLow, entLow := AdaptiveDedupLimits(512 << 20)
+	if limLow != minDedupWorkerRAMBytes || entLow != minDedupIndexEntries {
+		t.Fatalf("expected clamped min limits for 512 MiB host, got lim=%d ent=%d", limLow, entLow)
+	}
+	limHigh, entHigh := AdaptiveDedupLimits(64 << 30)
+	if limHigh != maxDedupWorkerRAMBytes || entHigh != maxDedupIndexEntries {
+		t.Fatalf("expected clamped max limits for 64 GiB host, got lim=%d ent=%d", limHigh, entHigh)
+	}
+}

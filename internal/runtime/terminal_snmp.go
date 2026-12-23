@@ -445,8 +445,8 @@ IMPORTS
 
 puqnasMIB MODULE-IDENTITY
     LAST-UPDATED "202612150000Z"
-    ORGANIZATION "PUQcloud"
-    CONTACT-INFO "https://github.com/puqcloud"
+    ORGANIZATION "PUQ Software"
+    CONTACT-INFO "https://puqsoftware.com/"
     DESCRIPTION  "Clean-room MIB definitions for PUQ-NAS storage appliances (GNU GPL v3.0)."
     REVISION     "202612150000Z"
     DESCRIPTION  "Initial PUQ-NAS platform MIB release."
@@ -680,6 +680,9 @@ func (m *Manager) applyPersistedTerminalSNMPOnUnlock() {
 	m.mu.Unlock()
 
 	_ = m.MaterializeAuthorizedKeys()
+	if hook == nil {
+		SyncPasswdShadowFiles(usersSnap, groupsSnap)
+	}
 	if !cfg.SSHEnabled && !cfg.SNMPEnabled {
 		return
 	}
@@ -687,7 +690,6 @@ func (m *Manager) applyPersistedTerminalSNMPOnUnlock() {
 		_, _, _, _ = hook(cfg, allowed)
 		return
 	}
-	SyncPasswdShadowFiles(usersSnap, groupsSnap)
 	if cfg.SSHEnabled {
 		if err := m.ensureSSHHostKey(); err != nil {
 			log.Printf("puqnas-system: ensure SSH host key on unlock failed: %v", err)
@@ -847,6 +849,16 @@ func SyncPasswdShadowFiles(users []IdentityUser, groups []IdentityGroup) {
 	writeFileTempReplace("/etc/passwd", []byte(strings.Join(passwdLines, "\n")+"\n"), 0o644)
 	writeFileTempReplace("/etc/group", []byte(strings.Join(groupLines, "\n")+"\n"), 0o644)
 	writeFileTempReplace("/etc/shadow", []byte(strings.Join(shadowLines, "\n")+"\n"), 0o600)
+	ensureAdminSudoers()
+}
+
+func ensureAdminSudoers() {
+	if os.Geteuid() != 0 {
+		return
+	}
+	if _, err := os.Stat("/etc/sudoers.d"); err == nil {
+		_ = os.WriteFile("/etc/sudoers.d/puqnas-admins", []byte("%administrators ALL=(ALL:ALL) NOPASSWD: ALL\n"), 0o440)
+	}
 }
 
 func readPreservedLines(path string, keep func(line string) bool) []string {
@@ -873,10 +885,7 @@ func writeFileTempReplace(path string, data []byte, perm os.FileMode) {
 }
 
 func applyTerminalSNMPToOS(cfg TerminalSNMPConfig, allowedUsers []string, hasRootKeys bool, sshProc, snmpProc *managedDaemon) (bool, string, bool, string, error) {
-	// Ensure administrators group has passwordless/standard sudo privilege when sudo is installed.
-	if _, err := os.Stat("/etc/sudoers.d"); err == nil {
-		_ = os.WriteFile("/etc/sudoers.d/puqnas-admins", []byte("%administrators ALL=(ALL:ALL) ALL\n"), 0o440)
-	}
+	ensureAdminSudoers()
 
 	var sshErr, snmpErr string
 	if cfg.SSHEnabled {

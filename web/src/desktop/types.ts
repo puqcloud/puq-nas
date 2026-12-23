@@ -18,6 +18,7 @@ export interface RuntimeState {
   boot_version: string
   active_slot: string
   pending_slot: string
+  pending_version?: string
   running_slot: string
   boot_attempts: number
   last_rollback_reason?: string
@@ -243,7 +244,67 @@ export type AppId =
   | 'personal'
   | 'notifications'
   | 'file-tasks'
+  | 'docker-tasks'
   | 'about'
+  | 'web-shell'
+
+export interface CMTaskLayerProgress {
+  id: string
+  status: string
+  detail?: string
+  percent: number
+}
+
+export interface CMTaskItem {
+  id: string
+  kind:
+    | 'compose'
+    | 'vdisk_create'
+    | 'vdisk_move'
+    | 'vdisk_resize'
+    | 'vdisk_trim'
+    | 'vdisk_import'
+    | 'image_pull'
+    | 'image_prune'
+    | 'image_import'
+    | 'container'
+    | string
+  title: string
+  project_id?: string
+  project_name?: string
+  action: string
+  target?: string
+  source_path?: string
+  dest_path?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  phase?: string
+  percent: number
+  bytes_done?: number
+  bytes_total?: number
+  speed_bytes_sec?: number
+  eta_seconds?: number
+  can_cancel: boolean
+  actor?: string
+  result_summary?: string
+  started_at: string
+  finished_at?: string
+  error?: string
+  layers?: CMTaskLayerProgress[]
+  lines?: string[]
+}
+
+export interface ClientImageImportItem {
+  id: string
+  name: string
+  sizeBytes: number
+  loadedBytes: number
+  percent: number
+  speedBytesSec: number
+  etaSeconds: number
+  status: 'uploading' | 'completed' | 'failed' | 'cancelled'
+  error?: string
+  xhr?: XMLHttpRequest
+}
 
 export interface DesktopAppDef {
   id: AppId
@@ -2218,6 +2279,7 @@ export interface OnlineUpdateStatus {
   current_boot_version: string
   running_slot: string
   pending_slot?: string
+  pending_version?: string
   last_checked_at?: string
   next_check_at?: string
   last_error?: string

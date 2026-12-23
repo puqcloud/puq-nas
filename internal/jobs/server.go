@@ -102,7 +102,16 @@ func (s *Server) requireSessionInfo(w http.ResponseWriter, r *http.Request, requ
 		return runtime.ValidatedSession{Authenticated: true, Username: "admin", Role: "admin", IsAdmin: true}, true
 	}
 	tok := readSessionCookieOrHeader(r)
-	vs := s.systemClient.ValidateSessionInfo(tok)
+	var vs runtime.ValidatedSession
+	if tok == "" {
+		if peerVS, ok := runtime.ValidatedSessionFromProxyHeaders(r); ok {
+			vs = peerVS
+		} else {
+			vs = s.systemClient.ValidateSessionInfo(tok)
+		}
+	} else {
+		vs = s.systemClient.ValidateSessionInfo(tok)
+	}
 	if !vs.Authenticated {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return runtime.ValidatedSession{}, false

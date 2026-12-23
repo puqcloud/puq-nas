@@ -92,6 +92,10 @@ const FILE_SERVICE_OPTIONS = [
 const MAINTENANCE_TYPES = [
   { id: 'log_rotation', label: 'Log Center Rotation & Prune' },
   { id: 'app_image_prune', label: 'Unused App Container Images Cleanup' },
+  { id: 'docker_image_prune', label: 'Unused User Container Images Cleanup' },
+  { id: 'docker_volume_trim', label: 'Container Quota Volumes TRIM (fstrim)' },
+  { id: 'app_auto_update', label: 'App Center Update Check & Auto-Update' },
+  { id: 'os_update_check', label: 'Online OS Update Check' },
   { id: 'data_scrubbing', label: 'Btrfs Data Scrubbing (2-phase)' },
   { id: 'ssd_trim', label: 'SSD TRIM Maintenance (fstrim)' },
   { id: 'btrfs_balance', label: 'Btrfs Balance (filtered)' },
@@ -160,7 +164,7 @@ const triggeredPreTaskOptions = computed(() =>
 const selectedRun = computed(() => resultsList.value.find((r) => r.run_id === selectedRunID.value) || resultsList.value[0] || null)
 
 const isMaintenanceType = (t: string) =>
-  ['log_rotation', 'app_image_prune', 'data_scrubbing', 'volume_defrag', 'btrfs_balance', 'ssd_trim'].includes(t)
+  ['log_rotation', 'app_image_prune', 'docker_image_prune', 'docker_volume_trim', 'app_auto_update', 'os_update_check', 'data_scrubbing', 'volume_defrag', 'btrfs_balance', 'ssd_trim'].includes(t)
 
 function taskTypeLabel(t: string): string {
   switch (t) {
@@ -176,6 +180,14 @@ function taskTypeLabel(t: string): string {
       return 'Log Rotation'
     case 'app_image_prune':
       return 'App Image Cleanup'
+    case 'docker_image_prune':
+      return 'Container Image Cleanup'
+    case 'docker_volume_trim':
+      return 'Quota Volume TRIM'
+    case 'app_auto_update':
+      return 'App Auto-Update'
+    case 'os_update_check':
+      return 'OS Update Check'
     case 'data_scrubbing':
       return 'Data Scrubbing'
     case 'volume_defrag':
@@ -1203,7 +1215,7 @@ onBeforeUnmount(() => {
                     <option v-for="mt in MAINTENANCE_TYPES" :key="mt.id" :value="mt.id">{{ mt.label }}</option>
                   </select>
 
-                  <template v-if="taskForm.type !== 'log_rotation' && taskForm.type !== 'app_image_prune'">
+                  <template v-if="taskForm.type !== 'log_rotation' && taskForm.type !== 'app_image_prune' && taskForm.type !== 'app_auto_update'">
                     <label class="text-slate-300">Target:</label>
                     <select v-model="taskForm.target_id" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100">
                       <option value="all">All pools &amp; mounted Btrfs volumes</option>
@@ -1214,6 +1226,9 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-if="taskForm.type === 'app_image_prune'" class="text-[11px] text-slate-400">
                   Prunes unused PUQ App and dangling container images in @puq-docker while preserving active app images and Container Manager (puqnas.scope=user) images.
+                </p>
+                <p v-else-if="taskForm.type === 'app_auto_update'" class="text-[11px] text-slate-400">
+                  Refreshes App Center remote catalogs and updates eligible installed PUQ Apps according to App Center Auto-update settings.
                 </p>
                 <p v-else class="text-[11px] text-slate-400">
                   Maintenance tasks execute synchronously inside the scheduler worker and record full command output in View Result.

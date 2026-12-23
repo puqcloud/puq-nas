@@ -12,7 +12,7 @@
 
 ## Supported Versions
 
-Only the latest `0.12.x` release receives security fixes.
+Only the latest published release receives security fixes.
 
 ## Reporting a Vulnerability
 

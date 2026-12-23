@@ -2,8 +2,8 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.11.1017
-BOOT_VERSION ?= 0.1.0-dev
+VERSION ?= 0.13.0-beta
+BOOT_VERSION ?= 0.1.0-beta
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -59,6 +59,7 @@ build-go:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-core ./cmd/puqnas-core
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-installer ./cmd/puqnas-installer
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-usb ./cmd/puqnas-usb
+	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqctl ./cmd/puqctl
 
 build-dev-bundle: build-web build-go
 	@mkdir -p $(DIST_DIR)

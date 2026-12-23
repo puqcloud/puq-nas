@@ -372,8 +372,10 @@ type Manager struct {
 	logSourceDirsHook       func() (string, []string)
 	dockerContainersDirHook func() string
 
-	fsMu      sync.Mutex
-	fsRuntime *fileServicesRuntime
+	fsMu          sync.Mutex
+	fsRuntime     *fileServicesRuntime
+	fsRole        string
+	filesPeerSock string
 
 	dedupMu        sync.Mutex
 	dedupReports   map[string]*VolumeDedupReport

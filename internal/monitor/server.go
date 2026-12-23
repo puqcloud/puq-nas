@@ -68,7 +68,16 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	tok := readToken(r)
-	vs := s.systemClient.ValidateSessionInfo(tok)
+	var vs runtime.ValidatedSession
+	if tok == "" {
+		if peerVS, ok := runtime.ValidatedSessionFromProxyHeaders(r); ok {
+			vs = peerVS
+		} else {
+			vs = s.systemClient.ValidateSessionInfo(tok)
+		}
+	} else {
+		vs = s.systemClient.ValidateSessionInfo(tok)
+	}
 	if !vs.Authenticated {
 		svc.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		return false

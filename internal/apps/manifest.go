@@ -99,6 +99,26 @@ type ScheduledTaskSpec struct {
 	EnabledByDefault bool   `json:"enabled_by_default,omitempty"`
 }
 
+// TrayPopoverSize constrains custom tray popover iframe dimensions.
+type TrayPopoverSize struct {
+	Width  int `json:"width,omitempty"`
+	Height int `json:"height,omitempty"`
+}
+
+// TraySpec configures per-user taskbar tray integration for a PUQ App (TASK-050).
+type TraySpec struct {
+	Enabled         bool              `json:"enabled"`
+	Icon            string            `json:"icon,omitempty"`
+	Icons           map[string]string `json:"icons,omitempty"`
+	Tooltip         string            `json:"tooltip,omitempty"`
+	StatusEndpoint  string            `json:"status_endpoint,omitempty"`
+	ActionEndpoint  string            `json:"action_endpoint,omitempty"`
+	PopoverURL      string            `json:"popover_url,omitempty"`
+	PopoverSize     *TrayPopoverSize  `json:"popover_size,omitempty"`
+	PollIntervalSec int               `json:"poll_interval_sec,omitempty"`
+	DefaultWindow   string            `json:"default_window,omitempty"`
+}
+
 // IntegrationsSpec declares Desktop & Scheduler integrations.
 type IntegrationsSpec struct {
 	Tray           bool                `json:"tray,omitempty"`
@@ -140,10 +160,12 @@ type AppManifest struct {
 	Permissions      []string          `json:"permissions,omitempty"`
 	DockerAccess     string            `json:"docker_access,omitempty"` // "none" | "readonly" | "user_scope" | "raw"
 	Integrations     *IntegrationsSpec `json:"integrations,omitempty"`
+	Tray             *TraySpec         `json:"tray,omitempty"`
 	ConfigSchema     []ConfigFieldSpec `json:"config_schema,omitempty"`
 	Locales          []string          `json:"locales,omitempty"`
 	ReleaseNotes     []string          `json:"release_notes,omitempty"`
 	Beta             bool              `json:"beta,omitempty"`
+	ImportantUpdate  bool              `json:"important_update,omitempty"`
 }
 
 // ComposeService is a sanitized service definition inside compose.json.
@@ -315,6 +337,29 @@ func ParsePackageArchive(archiveBytes []byte) (*ParsedPackage, error) {
 			icons["window:"+w.ID] = AppIconAsset{Data: wData, MediaType: wType}
 		}
 	}
+	if m.Tray != nil && m.Tray.Enabled {
+		if strings.TrimSpace(m.Tray.Icon) != "" {
+			tData, tType, tErr := extractAndValidateIconPath(files, m.Tray.Icon)
+			if tErr != nil {
+				return nil, fmt.Errorf("tray icon: %w", tErr)
+			}
+			if len(tData) > 0 {
+				icons["tray:default"] = AppIconAsset{Data: tData, MediaType: tType}
+			}
+		}
+		for k, rel := range m.Tray.Icons {
+			if strings.TrimSpace(rel) == "" {
+				continue
+			}
+			tData, tType, tErr := extractAndValidateIconPath(files, rel)
+			if tErr != nil {
+				return nil, fmt.Errorf("tray icon %q: %w", k, tErr)
+			}
+			if len(tData) > 0 {
+				icons["tray:"+k] = AppIconAsset{Data: tData, MediaType: tType}
+			}
+		}
+	}
 
 	pkg := &ParsedPackage{
 		Manifest:      m,
@@ -414,6 +459,11 @@ func ValidateManifestAndCompose(m *AppManifest, c *ComposeDefinition) error {
 			return fmt.Errorf("invalid config_schema key %q", cf.Key)
 		}
 	}
+	if m.Tray != nil && m.Tray.Enabled {
+		if err := validateTraySpec(m.Tray); err != nil {
+			return err
+		}
+	}
 
 	if len(c.Services) == 0 {
 		return errors.New("compose.json must define at least one service")
@@ -442,6 +492,47 @@ func ValidateManifestAndCompose(m *AppManifest, c *ComposeDefinition) error {
 				return fmt.Errorf("service %q cannot declare raw host bind mount %q", svcName, v)
 			}
 		}
+	}
+	return nil
+}
+
+func validateTraySpec(t *TraySpec) error {
+	if t == nil || !t.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(t.Icon) == "" {
+		return errors.New("tray.icon is required when tray.enabled is true")
+	}
+	if err := validateSafeRelAssetPath("tray.icon", t.Icon); err != nil {
+		return err
+	}
+	for k, rel := range t.Icons {
+		if !validSlotIDRe.MatchString(k) {
+			return fmt.Errorf("invalid tray.icons key %q", k)
+		}
+		if err := validateSafeRelAssetPath("tray.icons."+k, rel); err != nil {
+			return err
+		}
+	}
+	for field, ep := range map[string]string{
+		"tray.status_endpoint": t.StatusEndpoint,
+		"tray.action_endpoint": t.ActionEndpoint,
+		"tray.popover_url":     t.PopoverURL,
+	} {
+		if strings.TrimSpace(ep) == "" {
+			continue
+		}
+		if !strings.HasPrefix(ep, "/") || strings.Contains(ep, "..") || strings.Contains(ep, "://") {
+			return fmt.Errorf("%s must be a clean internal path starting with '/'", field)
+		}
+	}
+	return nil
+}
+
+func validateSafeRelAssetPath(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "://") {
+		return fmt.Errorf("%s must be a relative path inside the package", field)
 	}
 	return nil
 }

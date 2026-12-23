@@ -43,7 +43,7 @@ func TestDeviceCollectorSyntheticSysfs(t *testing.T) {
 	writeTestFile(t, filepath.Join(procRoot, "modules"), "ahci 49152 1 - Live 0xffffffffc0000000\nigb 270336 0 - Live 0xffffffffc0100000\nusb_storage 81920 1 - Live 0xffffffffc0200000\n")
 
 	// 2. DMI fixtures
-	writeTestFile(t, filepath.Join(sysRoot, "class/dmi/id/sys_vendor"), "PUQcloud\n")
+	writeTestFile(t, filepath.Join(sysRoot, "class/dmi/id/sys_vendor"), "PUQ Software\n")
 	writeTestFile(t, filepath.Join(sysRoot, "class/dmi/id/product_name"), "PUQ-NAS X4\n")
 	writeTestFile(t, filepath.Join(sysRoot, "class/dmi/id/board_vendor"), "ASRockRack\n")
 	writeTestFile(t, filepath.Join(sysRoot, "class/dmi/id/board_name"), "EPYC-TEST\n")

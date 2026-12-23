@@ -27,10 +27,11 @@ func (s *Server) initOnlineUpdater() {
 		CurrentVersionsFn: func() update.VersionSnapshot {
 			st := s.runtime.State("")
 			return update.VersionSnapshot{
-				OSVersion:   st.OSVersion,
-				BootVersion: st.BootVersion,
-				RunningSlot: st.RunningSlot,
-				PendingSlot: st.PendingSlot,
+				OSVersion:      st.OSVersion,
+				BootVersion:    st.BootVersion,
+				RunningSlot:    st.RunningSlot,
+				PendingSlot:    st.PendingSlot,
+				PendingVersion: st.PendingVersion,
 			}
 		},
 		ResolveTempDirFn: func() string {
@@ -185,6 +186,28 @@ func (s *Server) handleSystemOnlineUpdateCancel(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cancelled": cancelled,
 		"status":    s.updater.Status(),
+	})
+}
+
+func (s *Server) handleSystemPendingUpdateClear(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminSession(w, r); !ok {
+		return
+	}
+	if err := s.runtime.ClearPendingUpdate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.updater != nil {
+		s.updater.ClearDownloadStatus()
+	}
+	var onlineSt any
+	if s.updater != nil {
+		onlineSt = s.updater.Status()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cleared": true,
+		"state":   s.runtime.State(readSessionToken(r)),
+		"online":  onlineSt,
 	})
 }
 

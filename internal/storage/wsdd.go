@@ -329,7 +329,7 @@ func (s *wsddServer) handleWSDHTTP(w http.ResponseWriter, r *http.Request) {
       </wsx:MetadataSection>
       <wsx:MetadataSection Dialect="http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel">
         <wsdp:ThisModel>
-          <wsdp:Manufacturer>PUQcloud</wsdp:Manufacturer>
+          <wsdp:Manufacturer>PUQ Software</wsdp:Manufacturer>
           <wsdp:ModelName>PUQ-NAS</wsdp:ModelName>
         </wsdp:ThisModel>
       </wsx:MetadataSection>

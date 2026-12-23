@@ -48,7 +48,7 @@ const APP_LABELS: Record<string, string> = {
   ftp: 'FTP / FTPS',
   rsync: 'Rsync',
   webdav: 'WebDAV',
-  ssh: 'SSH (Terminal Service)',
+  ssh: 'SSH & Web Shell (Terminal)',
 }
 const APP_IDS = Object.keys(APP_LABELS)
 const appIDs = ref<string[]>(APP_IDS)

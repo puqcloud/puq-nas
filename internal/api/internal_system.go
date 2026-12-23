@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/puqcloud/puq-nas/internal/runtime"
@@ -15,6 +16,7 @@ import (
 
 func (s *Server) registerInternalSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/v1/session/validate", s.handleInternalSessionValidate)
+	mux.HandleFunc("GET /internal/v1/session/peer-uid", s.handleInternalSessionPeerUID)
 	mux.HandleFunc("POST /internal/v1/auth/verify-password", s.handleInternalVerifyPassword)
 	mux.HandleFunc("GET /internal/v1/vault/key", s.handleInternalVaultKey)
 	mux.HandleFunc("GET /internal/v1/vault/file", s.handleInternalVaultReadFile)
@@ -32,6 +34,16 @@ func (s *Server) handleInternalSessionValidate(w http.ResponseWriter, r *http.Re
 	}
 	clientIP := strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
 	writeJSON(w, http.StatusOK, s.runtime.ResolveSessionInfoWithIP(tok, clientIP))
+}
+
+func (s *Server) handleInternalSessionPeerUID(w http.ResponseWriter, r *http.Request) {
+	uidStr := strings.TrimSpace(r.URL.Query().Get("uid"))
+	uid, err := strconv.Atoi(uidStr)
+	if err != nil || uid < 0 {
+		writeError(w, http.StatusBadRequest, "valid non-negative uid is required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.runtime.ResolvePeerUIDSession(uid))
 }
 
 func (s *Server) handleInternalVerifyPassword(w http.ResponseWriter, r *http.Request) {

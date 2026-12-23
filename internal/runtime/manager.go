@@ -16,9 +16,11 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +107,7 @@ type SystemState struct {
 	BootVersion            string            `json:"boot_version"`
 	ActiveSlot             string            `json:"active_slot"`
 	PendingSlot            string            `json:"pending_slot"`
+	PendingVersion         string            `json:"pending_version,omitempty"`
 	RunningSlot            string            `json:"running_slot"`
 	BootAttempts           int               `json:"boot_attempts"`
 	LastRollbackReason     string            `json:"last_rollback_reason,omitempty"`
@@ -280,10 +283,11 @@ func (m *Manager) StateWithIP(sessionToken, clientIP string) SystemState {
 		Locked:             m.locked,
 		Hostname:           m.hostname,
 		NodeID:             m.nodeID,
-		OSVersion:          m.bootState.OSVersion,
+		OSVersion:          version.OSVersion,
 		BootVersion:        m.bootVersion,
 		ActiveSlot:         m.bootState.ActiveSlot,
 		PendingSlot:        m.bootState.PendingSlot,
+		PendingVersion:     m.bootState.PendingVersion,
 		RunningSlot:        m.runningSlot,
 		BootAttempts:       m.bootState.BootAttempts,
 		LastRollbackReason: m.bootState.LastRollbackReason,
@@ -293,7 +297,7 @@ func (m *Manager) StateWithIP(sessionToken, clientIP string) SystemState {
 		StartupPhase:        m.startupPhase,
 	}
 	if st.OSVersion == "" {
-		st.OSVersion = version.OSVersion
+		st.OSVersion = m.bootState.OSVersion
 	}
 
 	if !m.locked {
@@ -1148,7 +1152,12 @@ func (m *Manager) resolveSessionWithIPLocked(token, clientIP string) ValidatedSe
 	sess.LastActiveAt = now
 	m.sessions[token] = sess
 
-	user := m.findUserLocked(sess.Username)
+	return m.buildValidatedSessionForUsernameLocked(sess.Username, now)
+}
+
+func (m *Manager) buildValidatedSessionForUsernameLocked(username string, now time.Time) ValidatedSession {
+	out := ValidatedSession{Locked: m.locked}
+	user := m.findUserLocked(username)
 	if user == nil || !user.Enabled {
 		return out
 	}
@@ -1168,7 +1177,6 @@ func (m *Manager) resolveSessionWithIPLocked(token, clientIP string) ValidatedSe
 		out.UID = iu.UID
 		out.DisallowPasswordChange = iu.DisallowPasswordChange
 		out.TwoFASetupRequired = m.is2FAEnforcedForUserLocked(user, iu) && (!iu.TwoFAEnabled || iu.TwoFASecret == "")
-		out.DisallowPasswordChange = iu.DisallowPasswordChange
 		groups := m.groupsForUserLocked(iu.Username)
 		out.Groups = slices.Clone(iu.Groups)
 		isAdmin := iu.Username == "admin" || strings.EqualFold(iu.Role, "admin") || slices.Contains(iu.Groups, GroupAdministrators)
@@ -1239,6 +1247,55 @@ func (m *Manager) resolveSessionWithIPLocked(token, clientIP string) ValidatedSe
 	out.EffectiveAppPerms = eff
 	out.AllowedApps = allowed
 	return out
+}
+
+// ResolvePeerUIDSession maps a local Unix SO_PEERCRED UID to a PUQ-NAS RBAC session.
+// UID 0 (root) always receives full administrator privileges; non-root UIDs map to their
+// configured PUQ-NAS identity account with full RBAC enforcement.
+func (m *Manager) ResolvePeerUIDSession(uid int) ValidatedSession {
+	if uid == 0 {
+		eff := make(map[string]string, len(SupportedAppIDs))
+		for _, appID := range SupportedAppIDs {
+			eff[appID] = AppPermAllow
+		}
+		return ValidatedSession{
+			Authenticated:     true,
+			Locked:            m.IsLocked(),
+			Username:          "root",
+			UID:               0,
+			Role:              "admin",
+			IsAdmin:           true,
+			Groups:            []string{GroupAdministrators, GroupUsers},
+			EffectiveAppPerms: eff,
+			AllowedApps:       slices.Clone(SupportedAppIDs),
+		}
+	}
+	if uid < 0 {
+		return ValidatedSession{Locked: m.IsLocked()}
+	}
+	_ = m.ensureIdentityLoaded()
+	_ = m.ensureSecurityLoaded()
+
+	var osUsername string
+	if osUsr, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		osUsername = strings.TrimSpace(osUsr.Username)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.locked {
+		return ValidatedSession{Locked: true}
+	}
+	now := time.Now().UTC()
+	for _, iu := range m.usersCfg.Users {
+		if iu.UID == uid || (iu.UID == 0 && osUsername != "" && strings.EqualFold(iu.Username, osUsername)) {
+			return m.buildValidatedSessionForUsernameLocked(iu.Username, now)
+		}
+	}
+	if osUsername != "" {
+		return m.buildValidatedSessionForUsernameLocked(osUsername, now)
+	}
+	return ValidatedSession{Locked: m.locked}
 }
 
 // ValidateSession verifies a session token and returns user metadata.
@@ -1444,6 +1501,46 @@ func (m *Manager) StageAndApplyABUpdate(r io.Reader, origFilename string) (*bund
 	m.bootState = newBootState
 	m.mu.Unlock()
 	return inspected, nil
+}
+
+// ClearPendingUpdate removes a staged update from the inactive A/B slot and clears pending_slot in boot.state.
+func (m *Manager) ClearPendingUpdate() error {
+	m.mu.Lock()
+	if m.locked {
+		m.mu.Unlock()
+		return errors.New("system is locked")
+	}
+	md0Dir := m.MD0Dir
+	curBootState := m.bootState
+	runningSlot := m.runningSlot
+	pendingSlot := curBootState.PendingSlot
+	m.mu.Unlock()
+
+	if pendingSlot != "slot-a" && pendingSlot != "slot-b" {
+		return errors.New("no pending A/B update to clear")
+	}
+	if pendingSlot == runningSlot {
+		return fmt.Errorf("cannot clear active running slot %s", pendingSlot)
+	}
+
+	targetDir := filepath.Join(md0Dir, pendingSlot)
+	newBootState := boot.ClearPendingSlot(curBootState)
+	if err := withMD0RW(md0Dir, func() error {
+		if err := os.RemoveAll(targetDir); err != nil {
+			return fmt.Errorf("clean %s: %w", pendingSlot, err)
+		}
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			return fmt.Errorf("recreate %s: %w", pendingSlot, err)
+		}
+		return boot.AtomicWriteBootState(md0Dir, newBootState)
+	}); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	m.bootState = newBootState
+	m.mu.Unlock()
+	return nil
 }
 
 // ResetAdminPasswordInVault unlocks vault.luks with the master passphrase and resets `admin` to `puq-nas`.

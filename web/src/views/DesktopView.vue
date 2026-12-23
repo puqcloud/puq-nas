@@ -24,6 +24,7 @@ import {
   ScrollText,
   Settings,
   ShieldCheck,
+  Terminal,
   Trash2,
   User,
   Users,
@@ -36,6 +37,7 @@ import { useTheme, type ThemeMode } from '../desktop/useTheme'
 import { onServerEvent } from '../desktop/useEventStream'
 import { useConnectionWatchdog } from '../desktop/useConnectionWatchdog'
 import { useFileTaskStore } from '../desktop/useFileTaskStore'
+import { useDockerTaskStore, type DockerTaskFilterTab } from '../desktop/useDockerTaskStore'
 import type {
   AppId,
   DesktopShortcut,
@@ -57,6 +59,8 @@ import ResourceMonitorApp from '../apps/ResourceMonitorApp.vue'
 import FileManagerApp from '../apps/FileManagerApp.vue'
 import LogCenterApp from '../apps/LogCenterApp.vue'
 import AppCenterApp from '../apps/AppCenterApp.vue'
+import ContainerManagerApp from '../apps/ContainerManagerApp.vue'
+import WebShellApp from '../apps/WebShellApp.vue'
 import PlaceholderApp from '../apps/PlaceholderApp.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
@@ -64,7 +68,9 @@ import PowerStateOverlay from '../components/PowerStateOverlay.vue'
 import PersonalModal, { type PersonalTabId } from '../components/PersonalModal.vue'
 import NotificationDrawer from '../components/NotificationDrawer.vue'
 import NotificationsHistoryModal from '../components/NotificationsHistoryModal.vue'
+import AppTrayBar from '../components/AppTrayBar.vue'
 import FileTaskMonitor from '../components/FileTaskMonitor.vue'
+import ContainerTaskMonitor from '../components/ContainerTaskMonitor.vue'
 
 const props = defineProps<{ state: RuntimeState }>()
 const emit = defineEmits<{ (e: 'refresh'): void }>()
@@ -95,7 +101,9 @@ const APP_PERM_KEY: Record<AppId, string> = {
   personal: 'web_ui',
   notifications: 'web_ui',
   'file-tasks': 'file_manager',
+  'docker-tasks': 'container_manager',
   about: 'web_ui',
+  'web-shell': 'ssh',
 }
 
 const isAdmin = computed(() =>
@@ -122,6 +130,8 @@ function closeDesktopWindow(w: { id: string; appId: AppId }) {
   closeWindow(w.id)
   if (w.appId === 'file-tasks') {
     fileTaskStore.closeMonitor()
+  } else if (w.appId === 'docker-tasks') {
+    dockerTaskStore.closeMonitor()
   }
 }
 
@@ -133,6 +143,16 @@ function toggleFileTaskMonitorWindow() {
   }
   fileTaskStore.openMonitor()
   openApp('file-tasks', fileTaskStore.monitorTab.value)
+}
+
+function toggleDockerTaskMonitorWindow() {
+  const existing = windows.value.find((w) => w.appId === 'docker-tasks')
+  if (existing) {
+    handleTaskbarClick(existing.id)
+    return
+  }
+  dockerTaskStore.openMonitor()
+  openApp('docker-tasks', dockerTaskStore.monitorFilter.value)
 }
 
 const canUseWidgets = computed(() => canUsePerm('widgets'))
@@ -165,6 +185,12 @@ const onlineUpdate = ref<OnlineUpdateStatus | null>(null)
 const storageLoadAttempted = ref(false)
 const serverNotifications = ref<NotificationItem[]>([])
 const nowTick = ref(Date.now())
+const uptimeAnchor = ref<{ baseSec: number; atMs: number } | null>(null)
+const liveUptimeSeconds = computed(() => {
+  if (!uptimeAnchor.value) return telemetry.value?.uptime_seconds ?? 0
+  const delta = Math.max(0, Math.floor((nowTick.value - uptimeAnchor.value.atMs) / 1000))
+  return uptimeAnchor.value.baseSec + delta
+})
 
 const showMainMenu = ref(false)
 const showWidgets = ref(true)
@@ -235,12 +261,22 @@ const contextMenu = ref<{
 } | null>(null)
 const desktopCtxMenu = ref<{ x: number; y: number } | null>(null)
 const fileTaskStore = useFileTaskStore()
+const dockerTaskStore = useDockerTaskStore()
 
 watch(
-  () => [fileTaskStore.monitorOpen.value, fileTaskStore.monitorTab.value] as const,
+  () => [fileTaskStore.monitorOpen.value, fileTaskStore.monitorTab.value, fileTaskStore.focusSeq.value] as const,
   ([isOpen, tab]) => {
     if (isOpen) {
       openApp('file-tasks', tab)
+    }
+  },
+)
+
+watch(
+  () => [dockerTaskStore.monitorOpen.value, dockerTaskStore.monitorFilter.value, dockerTaskStore.focusSeq.value] as const,
+  ([isOpen, filter]) => {
+    if (isOpen) {
+      openApp('docker-tasks', filter)
     }
   },
 )
@@ -314,6 +350,7 @@ function goToSignIn() {
 let lastJobFetchAt = 0
 
 let fastTimer: number | null = null
+let tickTimer: number | null = null
 let powerTimer: number | null = null
 let powerCountdownTimer: number | null = null
 const sseUnsubs: Array<() => void> = []
@@ -334,7 +371,9 @@ const APP_ICONS: Record<AppId, typeof Settings> = {
   personal: User,
   notifications: Bell,
   'file-tasks': Archive,
+  'docker-tasks': Box,
   about: Info,
+  'web-shell': Terminal,
 }
 
 const topWindowID = computed(() => {
@@ -778,6 +817,13 @@ async function fetchTelemetry() {
       sessions: SessionSummary[]
     }
     telemetry.value = payload.telemetry
+    if (
+      typeof payload.telemetry?.uptime_seconds === 'number' &&
+      Number.isFinite(payload.telemetry.uptime_seconds) &&
+      payload.telemetry.uptime_seconds >= 0
+    ) {
+      uptimeAnchor.value = { baseSec: payload.telemetry.uptime_seconds, atMs: Date.now() }
+    }
     sessions.value = payload.sessions || []
     history.value = [...history.value.slice(-29), payload.telemetry]
   } catch {
@@ -934,6 +980,17 @@ interface IframeAppWindow {
 }
 
 const iframeAppWindows = ref<IframeAppWindow[]>([])
+
+function handleTrayLaunchApp(payload: { appId: string; windowId?: string; route?: string; title?: string; iconUrl?: string }) {
+  const base = `/app/${encodeURIComponent(payload.appId)}`
+  const route = payload.route ? (payload.route.startsWith('/') ? payload.route : `/${payload.route}`) : '/'
+  openInstalledAppWindow({
+    appId: payload.appId,
+    title: payload.title || payload.appId,
+    path: `${base}${route}`,
+    iconUrl: payload.iconUrl,
+  })
+}
 
 function openInstalledAppWindow(payload: {
   appId: string
@@ -1387,7 +1444,13 @@ onMounted(() => {
   if (canUseApp('file-manager')) {
     fileTaskStore.startPolling(props.state.username || 'admin')
   }
+  if (canUseApp('container-manager')) {
+    dockerTaskStore.startPolling(props.state.username || 'admin')
+  }
   fastTimer = window.setInterval(fetchTelemetry, 2000)
+  tickTimer = window.setInterval(() => {
+    nowTick.value = Date.now()
+  }, 1000)
   window.setTimeout(() => {
     emit('refresh')
   }, 3000)
@@ -1429,7 +1492,12 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   fileTaskStore.stopPolling()
+  dockerTaskStore.stopPolling()
   if (fastTimer !== null) window.clearInterval(fastTimer)
+  if (tickTimer !== null) {
+    window.clearInterval(tickTimer)
+    tickTimer = null
+  }
   while (sseUnsubs.length > 0) {
     sseUnsubs.pop()?.()
   }
@@ -1508,6 +1576,8 @@ onBeforeUnmount(() => {
 
       <!-- Right System Tray (No Search Icon) -->
       <div class="flex items-center gap-1.5 shrink-0">
+        <AppTrayBar @launch-app="handleTrayLaunchApp" />
+
         <button
           v-if="props.state.is_admin && onlineUpdate?.update_available && onlineUpdate.latest"
           type="button"
@@ -1540,6 +1610,35 @@ onBeforeUnmount(() => {
           >
             {{ fileTaskStore.activeCount.value }}
           </span>
+        </button>
+
+        <button
+          v-if="canUseApp('container-manager') && (dockerTaskStore.hasItems.value || dockerTaskStore.monitorOpen.value)"
+          type="button"
+          title="Container Task Monitor"
+          class="relative flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition cursor-pointer"
+          :class="windows.some((w) => w.appId === 'docker-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click.stop="toggleDockerTaskMonitorWindow()"
+        >
+          <Loader2 v-if="dockerTaskStore.activeCount.value > 0" class="h-4 w-4 animate-spin text-cyan-300" />
+          <Box v-else class="h-4 w-4" />
+          <span
+            v-if="dockerTaskStore.activeCount.value > 0"
+            class="rounded-full bg-cyan-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+          >
+            {{ dockerTaskStore.activeCount.value }}
+          </span>
+        </button>
+
+        <button
+          v-if="canUseApp('web-shell')"
+          type="button"
+          title="NAS Web Shell (Host Console)"
+          class="flex h-8 w-8 items-center justify-center rounded-lg transition cursor-pointer"
+          :class="windows.some((w) => w.appId === 'web-shell' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click="openApp('web-shell')"
+        >
+          <Terminal class="h-4 w-4" />
         </button>
 
         <div v-if="canSeeNotifications" class="relative">
@@ -1701,9 +1800,9 @@ onBeforeUnmount(() => {
         </template>
       </button>
 
-      <!-- Floating Windows -->
+      <!-- Floating Windows (unmounted immediately when authRequired so WS/terminals close & DOM clears) -->
       <DesktopWindow
-        v-for="w in windows"
+        v-for="w in (authRequired ? [] : windows)"
         :key="w.id"
         :win="w"
         :is-top="w.id === topWindowID && !widgetsAreOnTop"
@@ -1754,11 +1853,17 @@ onBeforeUnmount(() => {
           @open-system-app="(id, sec) => openApp(id as AppId, sec)"
           @apps-updated="fetchInstalledApps"
         />
-        <PlaceholderApp
+        <ContainerManagerApp
           v-else-if="w.appId === 'container-manager'"
-          title="Container Manager"
-          subtitle="User Docker containers, Compose stacks, images and isolated networks."
-          milestone="Upcoming Release"
+          :is-admin="isAdmin"
+          :initial-section="w.section"
+          :task-monitor-visible="windows.some((dw) => dw.appId === 'docker-tasks' && !dw.minimized && dw.zIndex > w.zIndex)"
+          @open-task-monitor="(tab) => { dockerTaskStore.openMonitor(tab); openApp('docker-tasks', tab || dockerTaskStore.monitorFilter.value) }"
+        />
+        <WebShellApp
+          v-else-if="w.appId === 'web-shell'"
+          :is-admin="isAdmin"
+          :username="state.username || 'admin'"
         />
         <PersonalModal
           v-else-if="w.appId === 'personal'"
@@ -1799,6 +1904,21 @@ onBeforeUnmount(() => {
           @remove-task="fileTaskStore.removeTask"
           @clear-tasks="fileTaskStore.clearTasks()"
         />
+        <ContainerTaskMonitor
+          v-else-if="w.appId === 'docker-tasks'"
+          :open="true"
+          :tasks="dockerTaskStore.tasks.value"
+          :imports="dockerTaskStore.imports.value"
+          :initial-tab="(w.section as DockerTaskFilterTab) || dockerTaskStore.monitorFilter.value"
+          :focus-seq="dockerTaskStore.focusSeq.value"
+          @close="closeDesktopWindow(w)"
+          @refresh="dockerTaskStore.loadTasks()"
+          @cancel-task="dockerTaskStore.cancelTask"
+          @remove-task="dockerTaskStore.removeTask"
+          @cancel-import="dockerTaskStore.cancelImageImport"
+          @remove-import="dockerTaskStore.removeImageImport"
+          @clear-completed="dockerTaskStore.clearCompleted()"
+        />
         <div
           v-else-if="w.appId === 'about'"
           class="flex h-full flex-col justify-between text-xs"
@@ -1838,8 +1958,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="border-t px-6 py-3 flex items-center justify-between text-[11px]" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
-            <span>Copyright &copy; 2026 PUQcloud. All rights reserved.</span>
-            <span class="font-bold text-[#0077e6]">PUQcloud</span>
+            <span>Copyright &copy; 2026 PUQ Software. All rights reserved.</span>
+            <a href="https://puqsoftware.com/" target="_blank" rel="noopener noreferrer" class="font-bold text-[#0077e6] hover:underline">PUQ Software</a>
           </div>
         </div>
         <LogCenterApp
@@ -1850,7 +1970,7 @@ onBeforeUnmount(() => {
       </DesktopWindow>
 
       <DesktopWindow
-        v-for="aw in iframeAppWindows"
+        v-for="aw in (authRequired ? [] : iframeAppWindows)"
         :key="aw.id"
         :win="(aw as any)"
         :is-top="aw.id === topWindowID && !widgetsAreOnTop"
@@ -2121,7 +2241,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="flex items-center justify-between gap-2">
                 <span style="color: var(--puq-text-muted);">Uptime</span>
-                <span class="font-mono tabular-nums">{{ telemetry ? formatClockUptime(telemetry.uptime_seconds) : '00:00:00' }}</span>
+                <span class="font-mono tabular-nums">{{ telemetry ? formatClockUptime(liveUptimeSeconds) : '00:00:00' }}</span>
               </div>
             </div>
           </div>
@@ -2569,7 +2689,7 @@ onBeforeUnmount(() => {
     <div
       v-else-if="authRequired"
       data-no-modal-drag="true"
-      class="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-6 select-none"
+      class="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/95 backdrop-blur-md p-6 select-none"
     >
       <div
         class="w-full max-w-md rounded-2xl border p-7 text-center shadow-2xl space-y-4"

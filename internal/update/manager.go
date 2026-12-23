@@ -30,10 +30,11 @@ type VaultStore interface {
 
 // VersionSnapshot describes currently running OS and Boot USB versions.
 type VersionSnapshot struct {
-	OSVersion   string
-	BootVersion string
-	RunningSlot string
-	PendingSlot string
+	OSVersion      string
+	BootVersion    string
+	RunningSlot    string
+	PendingSlot    string
+	PendingVersion string
 }
 
 // Config holds persisted online update check preferences.
@@ -53,6 +54,7 @@ type Status struct {
 	CurrentBootVersion     string            `json:"current_boot_version"`
 	RunningSlot            string            `json:"running_slot"`
 	PendingSlot            string            `json:"pending_slot,omitempty"`
+	PendingVersion         string            `json:"pending_version,omitempty"`
 	LastCheckedAt          string            `json:"last_checked_at,omitempty"`
 	NextCheckAt            string            `json:"next_check_at,omitempty"`
 	LastError              string            `json:"last_error,omitempty"`
@@ -225,6 +227,7 @@ func (m *Manager) buildStatusLocked() Status {
 		CurrentBootVersion:     vers.BootVersion,
 		RunningSlot:            vers.RunningSlot,
 		PendingSlot:            vers.PendingSlot,
+		PendingVersion:         vers.PendingVersion,
 		LastCheckedAt:          m.state.LastCheckedAt,
 		NextCheckAt:            nextCheck,
 		LastError:              m.state.LastError,
@@ -525,6 +528,19 @@ func (m *Manager) CancelDownload() bool {
 	}
 	cancel()
 	return true
+}
+
+// ClearDownloadStatus clears finished/failed download telemetry and notifies listeners.
+func (m *Manager) ClearDownloadStatus() {
+	m.mu.Lock()
+	if m.dl != nil && (m.dl.State == "downloading" || m.dl.State == "verifying" || m.dl.State == "staging") {
+		m.mu.Unlock()
+		return
+	}
+	m.dl = nil
+	st := m.buildStatusLocked()
+	m.mu.Unlock()
+	m.emitEvent(st)
 }
 
 func (m *Manager) setProgress(p *DownloadProgress) {

@@ -182,7 +182,7 @@ func applySystemTimezone(tz string) {
 	}
 	zoneFile := filepath.Join("/usr/share/zoneinfo", filepath.FromSlash(tz))
 	if info, err := os.Stat(zoneFile); err == nil && !info.IsDir() {
-		_ = os.Remove("/etc/localtime")
+		_ = os.RemoveAll("/etc/localtime")
 		_ = os.Symlink(zoneFile, "/etc/localtime")
 	}
 	_ = os.WriteFile("/etc/timezone", []byte(tz+"\n"), 0o644)

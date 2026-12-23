@@ -235,7 +235,7 @@ func normalizeCertificatesStore(store certificatesStore) certificatesStore {
 
 func formatCleanIssuer(rawIssuer, source string) string {
 	trimmed := strings.TrimSpace(rawIssuer)
-	if source == "self_signed" || trimmed == "" || strings.EqualFold(trimmed, "PUQcloud") || strings.Contains(trimmed, "PUQ-NAS Local CA") {
+	if source == "self_signed" || trimmed == "" || strings.EqualFold(trimmed, "PUQ Software") || strings.EqualFold(trimmed, "PUQcloud") || strings.Contains(trimmed, "PUQ-NAS Local CA") {
 		return "PUQ-NAS Local CA (Self-signed certificate)"
 	}
 	return trimmed
@@ -278,7 +278,7 @@ func parseAndValidateCertPair(id, description string, isDefault bool, source str
 	}
 	issuerName := leaf.Issuer.CommonName
 	if len(leaf.Issuer.Organization) > 0 {
-		if issuerName == "" || strings.Contains(leaf.Issuer.Organization[0], "PUQ-NAS Local CA") || strings.EqualFold(leaf.Issuer.Organization[0], "PUQcloud") {
+		if issuerName == "" || strings.Contains(leaf.Issuer.Organization[0], "PUQ-NAS Local CA") || strings.EqualFold(leaf.Issuer.Organization[0], "PUQ Software") || strings.EqualFold(leaf.Issuer.Organization[0], "PUQcloud") {
 			issuerName = leaf.Issuer.Organization[0]
 		} else {
 			issuerName = fmt.Sprintf("%s (%s)", leaf.Issuer.Organization[0], issuerName)

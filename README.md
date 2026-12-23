@@ -77,7 +77,9 @@ PUQ-NAS brings a clean, responsive, desktop-class browser interface (`:3035` HTT
 - **Web File Manager:** Tree/list browser, drag-and-drop file & folder uploads, multi-file download queue, and background File Task Monitor.
 
 ### Apps, Containers & Hardware
-- **Docker-Isolated PUQ Apps & App Center:** Unprivileged containers behind an authenticated reverse proxy with per-endpoint RBAC and container image pruning.
+- **Docker-Isolated PUQ Apps & App Center:** Unprivileged containers behind an authenticated reverse proxy with remote `index.json` catalogs, custom Package Sources, one-click & scheduled updates, unified `EULA`/Licenses ledger, per-endpoint RBAC, Taskbar Tray API, and container image pruning.
+- **Compose-First Container Manager & Quota Volumes:** Full Docker Compose stack management (`compose.yaml` + Visual Compose Editor), Quick Host Mounts, graphical Docker networks, interactive `xterm.js` container terminals, `Container Task Monitor`, and NOCOW `Quota Volumes` (custom save folder, sparse background move, `Mount`/`Unmount`, external `.img` detection & relink, `Import Existing Disk`, and scheduled cron `fstrim`).
+- **Interactive Host & CLI Access:** Browser-based `NAS Web Shell` (`xterm.js`) over HTTPS `:3035` (per-user RBAC + `sudo`) and local `puqctl` CLI/TUI over `/run/puqnas/puqctl.sock` (`SO_PEERCRED` auth, SSE `--watch`, Bash completion).
 - **Driver Manager & Multi-GPU Telemetry:** Optional kernel modules, NVIDIA/Intel/AMD GPU packages, offline `.puqdrv` archives, and Docker CDI spec generation (`/var/run/cdi/`).
 - **Device Manager & Kernel Tuning:** Live PCI/USB/Storage/CPU tree (`sysfs`) and hardware-adaptive kernel tuning profiles.
 
@@ -90,7 +92,7 @@ PUQ-NAS brings a clean, responsive, desktop-class browser interface (`:3035` HTT
 
 ## Architecture & Repository Layout
 
-- `cmd/` — Isolated Go daemons (`puqnasd` supervisor, `puqnas-gateway`, `puqnas-system`, `puqnas-storage`, `puqnas-jobs`, `puqnas-monitor`, `puqnas-apps`, `puqnas-installer`, `puqnas-usb`, `puqnas-core`)
+- `cmd/` — Isolated Go daemons (`puqnasd` supervisor, `puqnas-gateway`, `puqnas-system`, `puqnas-storage`, `puqnas-storage-maint`, `puqnas-files`, `puqnas-logs`, `puqnas-jobs`, `puqnas-monitor`, `puqnas-apps`, `puqnas-installer`, `puqnas-usb`, `puqnas-core`, `puqctl`)
 - `internal/` — Go packages (**Go standard library only** — zero third-party Go module dependencies)
 - `web/` — Vue 3 + TypeScript + Tailwind CSS Web Desktop SPA (embedded into Go binaries)
 - `build/` — Rootless Read-Only Boot USB (`boot-usb/`) and Debian `trixie` SquashFS OS (`rootfs/`) builders
@@ -131,7 +133,7 @@ make clean                # Remove build artifacts
 
 ### Option A: Flash Prebuilt Release Images (Recommended)
 
-Download the latest `puq-nas-boot-usb-<boot_version>-amd64.img.gz` from [GitHub Releases](https://github.com/puqcloud/puq-nas/releases) and flash it to a USB drive (`>= 1 GiB`):
+Download the latest available `puq-nas-boot-usb-*-amd64.img.gz` and its `.sha256` checksum from [GitHub Releases](https://github.com/puqcloud/puq-nas/releases/latest) and flash it to a USB drive (`>= 1 GiB`):
 
 ```bash
 # Verify checksum
@@ -145,7 +147,7 @@ gzip -dc puq-nas-boot-usb-*-amd64.img.gz | sudo dd of=/dev/sdX bs=4M status=prog
 
 ```bash
 ./scripts/flash-usb.sh --list
-make flash-usb USB=/dev/sdX VERSION=0.12.0-beta
+make flash-usb USB=/dev/sdX
 ```
 
 ### First-Time Hardware Installation
@@ -153,7 +155,7 @@ make flash-usb USB=/dev/sdX VERSION=0.12.0-beta
 1. Insert the Boot USB and internal target drives (`>= 14 GiB` each; `2+` drives recommended for `md0`/`md1` RAID 1). Both **UEFI** (Secure Boot disabled) and **Legacy BIOS / CSM** are supported.
 2. Boot from the USB drive, note the IP address on the Stage 0 console banner, and open `https://<NAS-IP>:3035` in a browser.
 3. In the **Network Installer**:
-   - Choose **Download from GitHub** (verifies Ed25519 signature + `SHA-256`), **Boot USB**, or **Upload from PC** (`.puqos`).
+   - Choose **Download from GitHub** (automatically fetches the latest available release and verifies its Ed25519 signature and `SHA-256` checksum), **Boot USB**, or **Upload from PC** (`.puqos`).
    - Select target disks, set your hostname, and **download/save the Master Recovery Key**.
 4. Wait for partitioning (`10 GiB md0 + 2 GiB md1`, `vault.luks`, `slot-a`) and reboot.
 5. Keep the Boot USB plugged in (it remains strictly Read-Only and hands off boot via `kexec` to `md0`), open `https://<NAS-IP>:3035`, and enter your **Master Recovery Key** to unlock Stage 1.

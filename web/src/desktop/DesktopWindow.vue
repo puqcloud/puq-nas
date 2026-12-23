@@ -140,7 +140,7 @@ const windowStyle = computed(() => {
       </div>
     </header>
 
-    <div class="relative flex-1 overflow-hidden puq-themed-surface">
+    <div class="relative flex-1 min-h-0 overflow-hidden puq-themed-surface">
       <slot />
     </div>
 

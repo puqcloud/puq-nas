@@ -142,13 +142,13 @@ func TestSchedulerDefaultsScriptOutputAndTriggeredPreTask(t *testing.T) {
 	bridge := &fakeStorageBridge{shareDir: shareDir}
 	sched := NewScheduler(vault, bridge, nil)
 
-	// First ListTasks seeds 8 built-in system tasks.
+	// First ListTasks seeds 11 built-in system tasks.
 	tasks, _, err := sched.ListTasks()
 	if err != nil {
 		t.Fatalf("ListTasks: %v", err)
 	}
-	if len(tasks) != 8 {
-		t.Fatalf("expected 8 seeded system tasks, got %d", len(tasks))
+	if len(tasks) != 11 {
+		t.Fatalf("expected 11 seeded system tasks, got %d", len(tasks))
 	}
 
 	// Enable saving script outputs.
@@ -273,6 +273,21 @@ func (f *fakeAppsBridge) PruneAppImages(_ context.Context) (string, error) {
 	return "Pruned 1 unused PUQ App image(s), reclaimed 1024 bytes.", nil
 }
 
+func (f *fakeAppsBridge) PruneDockerImages(_ context.Context) (string, error) {
+	f.called++
+	return "Pruned 1 unused container image(s), reclaimed 2048 bytes.", nil
+}
+
+func (f *fakeAppsBridge) TrimDockerQuotaVolumes(_ context.Context, _ string) (string, error) {
+	f.called++
+	return "Trimmed 1 quota volume(s), reclaimed 10 MiB.", nil
+}
+
+func (f *fakeAppsBridge) RunAppAutoUpdate(_ context.Context) (string, error) {
+	f.called++
+	return "All installed PUQ Apps are up to date.", nil
+}
+
 func TestSchedulerBackfillsAppImagePruneAndRuns(t *testing.T) {
 	vault := newMemVaultStore()
 	// Seed an existing pre-1C-W2c vault config without sys-app-image-prune.
@@ -344,5 +359,40 @@ func TestSchedulerBackfillsOSUpdateCheckAndRuns(t *testing.T) {
 	res, err := sched.RunTaskSync(context.Background(), "sys-os-update-check", "manual")
 	if err != nil || res.Status != "completed" || sb.called != 1 {
 		t.Fatalf("expected os_update_check run to succeed via SystemBridge, got res=%+v err=%v called=%d", res, err, sb.called)
+	}
+}
+
+func TestSchedulerBackfillsDockerVolumeTrimAndRuns(t *testing.T) {
+	vault := newMemVaultStore()
+	legacyCfg := `{"version":1,"settings":{},"tasks":[{"id":"sys-log-rotation","name":"Log Center Rotation & Prune","category":"scheduled","type":"log_rotation","owner":"root","enabled":true,"system_builtin":true,"schedule":{"frequency":"daily","start_time":"03:00"}}]}`
+	_ = vault.WriteVaultFile(schedulerConfigVaultFile, []byte(legacyCfg))
+
+	sched := NewScheduler(vault, &fakeStorageBridge{}, nil)
+	ab := &fakeAppsBridge{}
+	sched.SetAppsBridge(ab)
+
+	tasks, _, err := sched.ListTasks()
+	if err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	found := false
+	for _, tk := range tasks {
+		if tk.ID == "sys-docker-volume-trim" {
+			found = true
+			if tk.Type != TaskTypeDockerVolumeTrim || !tk.Enabled {
+				t.Fatalf("unexpected sys-docker-volume-trim task: %+v", tk)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected sys-docker-volume-trim to be backfilled")
+	}
+
+	res, err := sched.RunTaskSync(context.Background(), "sys-docker-volume-trim", "manual")
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("RunTaskSync(sys-docker-volume-trim) = (%+v, %v)", res, err)
+	}
+	if ab.called == 0 {
+		t.Fatal("expected fakeAppsBridge.TrimDockerQuotaVolumes to be called")
 	}
 }

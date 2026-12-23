@@ -10,8 +10,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.10.0-dev"
-BOOT_VERSION="0.1.0-dev"
+VERSION="$(sed -nE 's/^VERSION \?= (.*)$/\1/p' "$ROOT_DIR/Makefile" | head -n1)"
+VERSION="${VERSION:-dev}"
+BOOT_VERSION="$(sed -nE 's/^BOOT_VERSION \?= (.*)$/\1/p' "$ROOT_DIR/Makefile" | head -n1)"
+BOOT_VERSION="${BOOT_VERSION:-0.1.0-dev}"
 DEVICE=""
 BUNDLE=""
 OUTPUT="dist/boot-usb-full.img"
@@ -32,8 +34,8 @@ Usage:
 
 Options:
   --device <dev>        Target whole USB block device (e.g. /dev/sdb)
-  --version <ver>       OS bundle version (default: 0.10.0-dev)
-  --boot-version <ver>  Boot USB version (default: 0.1.0-dev)
+  --version <ver>       OS bundle version (default: value from Makefile)
+  --boot-version <ver>  Boot USB version (default: value from Makefile)
   --bundle <path>       Explicit .puqos bundle path (default: dist/puqnas-<version>-amd64.puqos)
   --output <path>       Combined Boot USB image output (default: dist/boot-usb-full.img)
   --skip-build          Reuse existing .puqos bundle instead of running make build-dev-bundle

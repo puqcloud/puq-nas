@@ -7,6 +7,7 @@
   --puq-bg-titlebar: #f8fafc;
   --puq-bg-sidebar: #f4f6f9;
   --puq-bg-card: #ffffff;
+  --puq-bg-input: #ffffff;
   --puq-bg-muted: #f1f5f9;
   --puq-border: #e2e8f0;
   --puq-border-strong: #cbd5e1;
@@ -28,6 +29,7 @@
   --puq-bg-titlebar: rgba(2, 6, 23, 0.92);
   --puq-bg-sidebar: #0f172a;
   --puq-bg-card: rgba(15, 23, 42, 0.85);
+  --puq-bg-input: #0f172a;
   --puq-bg-muted: #1e293b;
   --puq-border: #1e293b;
   --puq-border-strong: #334155;

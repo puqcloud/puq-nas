@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/puqcloud/puq-nas/internal/supervisor"
 )
 
 const (
@@ -412,12 +414,8 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 	}()
 
 	dedupFn := m.dedupRangeHook
-	if dedupFn == nil {
-		dedupFn = kernelDedupeFileRange
-	}
-
 	lastEmit := time.Now()
-	stats, err := executeDirectoryDeduplication(ctx, vol.MountPath, dedupFn, func(upd VolumeDedupReport) {
+	onProg := func(upd VolumeDedupReport) {
 		m.dedupMu.Lock()
 		if cur, ok := m.dedupReports[vol.ID]; ok && cur != nil {
 			cur.Phase = upd.Phase
@@ -438,7 +436,18 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 			lastEmit = time.Now()
 			m.emitChange("dedup_progress", "", "", "")
 		}
-	})
+	}
+
+	var stats VolumeDedupReport
+	var err error
+	if dedupFn == nil && !strings.HasSuffix(os.Args[0], ".test") {
+		stats, err = runDedupChildWorker(ctx, vol.MountPath, onProg)
+	} else {
+		if dedupFn == nil {
+			dedupFn = kernelDedupeFileRange
+		}
+		stats, err = executeDirectoryDeduplication(ctx, vol.MountPath, dedupFn, onProg)
+	}
 
 	durMs := time.Since(startTime).Milliseconds()
 	finishedAt := time.Now().UTC().Format(time.RFC3339)
@@ -592,6 +601,7 @@ func executeDirectoryDeduplication(
 		return out, nil
 	}
 
+	_, maxEntries := AdaptiveDedupLimits(supervisor.ReadHostMemTotalBytes())
 	index := make(map[dedupChunkKey]dedupCanonExtent)
 	buf := make([]byte, dedupChunkBytes)
 
@@ -666,7 +676,7 @@ func executeDirectoryDeduplication(
 							}
 						}
 					}
-				} else if len(index) < maxDedupIndexEntries {
+				} else if len(index) < maxEntries {
 					index[key] = dedupCanonExtent{
 						path:     cf.path,
 						offset:   offset,

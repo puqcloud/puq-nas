@@ -53,8 +53,11 @@ const (
 	TaskTypeVolumeDefrag  = "volume_defrag"
 	TaskTypeBtrfsBalance  = "btrfs_balance"
 	TaskTypeSSDTrim       = "ssd_trim"
-	TaskTypeAppImagePrune = "app_image_prune"
-	TaskTypeOSUpdateCheck = "os_update_check"
+	TaskTypeAppImagePrune    = "app_image_prune"
+	TaskTypeDockerImagePrune = "docker_image_prune"
+	TaskTypeDockerVolumeTrim = "docker_volume_trim"
+	TaskTypeAppAutoUpdate    = "app_auto_update"
+	TaskTypeOSUpdateCheck    = "os_update_check"
 
 	TriggerEventBootUp   = "boot_up"
 	TriggerEventShutdown = "shutdown"
@@ -75,6 +78,9 @@ type StorageBridge interface {
 // AppsBridge abstracts internal calls into puqnas-apps over UDS.
 type AppsBridge interface {
 	PruneAppImages(ctx context.Context) (string, error)
+	PruneDockerImages(ctx context.Context) (string, error)
+	TrimDockerQuotaVolumes(ctx context.Context, targetID string) (string, error)
+	RunAppAutoUpdate(ctx context.Context) (string, error)
 }
 
 // SystemBridge abstracts internal calls into puqnas-system over UDS.
@@ -214,9 +220,12 @@ type Scheduler struct {
 	wg     sync.WaitGroup
 }
 
-// HTTPStorageBridge implements StorageBridge over a Unix domain socket client to puqnas-storage.
+// HTTPStorageBridge implements StorageBridge over Unix domain socket clients to storage services.
 type HTTPStorageBridge struct {
-	client *http.Client
+	client      *http.Client
+	maintClient *http.Client
+	filesClient *http.Client
+	logsClient  *http.Client
 }
 
 // NewHTTPStorageBridge creates a StorageBridge using an existing HTTP client bound to storage.sock.
@@ -224,10 +233,35 @@ func NewHTTPStorageBridge(client *http.Client) *HTTPStorageBridge {
 	return &HTTPStorageBridge{client: client}
 }
 
-// RunStorageJob posts a synchronous internal maintenance or service command to puqnas-storage.
+// NewMultiStorageBridge creates a StorageBridge routing jobs across storage, storage-maint, files, and logs sockets.
+func NewMultiStorageBridge(coreClient, maintClient, filesClient, logsClient *http.Client) *HTTPStorageBridge {
+	return &HTTPStorageBridge{
+		client:      coreClient,
+		maintClient: maintClient,
+		filesClient: filesClient,
+		logsClient:  logsClient,
+	}
+}
+
+// RunStorageJob posts a synchronous internal maintenance or service command to the matching storage service.
 func (b *HTTPStorageBridge) RunStorageJob(ctx context.Context, jobType, target string, payload map[string]any) (string, error) {
 	if b == nil || b.client == nil {
 		return "", errors.New("storage bridge unavailable")
+	}
+	targetClient := b.client
+	switch jobType {
+	case "log_rotation":
+		if b.logsClient != nil {
+			targetClient = b.logsClient
+		}
+	case "recycle_bin_cleanup":
+		if b.filesClient != nil {
+			targetClient = b.filesClient
+		}
+	case "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim", "pool_scrub", "volume_scrub", "volume_defrag":
+		if b.maintClient != nil {
+			targetClient = b.maintClient
+		}
 	}
 	reqBody, err := json.Marshal(map[string]any{
 		"type":    jobType,
@@ -242,7 +276,7 @@ func (b *HTTPStorageBridge) RunStorageJob(ctx context.Context, jobType, target s
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := b.client.Do(req)
+	res, err := targetClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -320,6 +354,75 @@ func NewHTTPAppsBridge(client *http.Client) *HTTPAppsBridge {
 	return &HTTPAppsBridge{client: client}
 }
 
+// PruneDockerImages triggers unused Container Manager image cleanup in puqnas-apps.
+func (b *HTTPAppsBridge) PruneDockerImages(ctx context.Context) (string, error) {
+	if b == nil || b.client == nil {
+		return "", errors.New("apps bridge unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/v1/docker/images/prune", nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := b.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 128*1024))
+	if res.StatusCode >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && strings.TrimSpace(errObj.Error) != "" {
+			return "", errors.New(errObj.Error)
+		}
+		return "", fmt.Errorf("docker image prune failed (%d)", res.StatusCode)
+	}
+	var out struct {
+		DeletedCount   int    `json:"deleted_count"`
+		ReclaimedBytes uint64 `json:"reclaimed_bytes"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "Pruned unused container images.", nil
+	}
+	return fmt.Sprintf("Pruned %d unused container image(s), reclaimed %d bytes.", out.DeletedCount, out.ReclaimedBytes), nil
+}
+
+// TrimDockerQuotaVolumes triggers fstrim on Container Manager quota volumes in puqnas-apps.
+func (b *HTTPAppsBridge) TrimDockerQuotaVolumes(ctx context.Context, targetID string) (string, error) {
+	if b == nil || b.client == nil {
+		return "", errors.New("apps bridge unavailable")
+	}
+	rawBody, _ := json.Marshal(map[string]string{"target_id": targetID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/v1/docker/volumes/quota/trim", bytes.NewReader(rawBody))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := b.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 128*1024))
+	if res.StatusCode >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && strings.TrimSpace(errObj.Error) != "" {
+			return "", errors.New(errObj.Error)
+		}
+		return "", fmt.Errorf("docker quota volume trim failed (%d)", res.StatusCode)
+	}
+	var out struct {
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(raw, &out) == nil && strings.TrimSpace(out.Summary) != "" {
+		return out.Summary, nil
+	}
+	return "Trimmed Container Manager quota volumes.", nil
+}
+
 // PruneAppImages triggers unused PUQ App image cleanup in puqnas-apps.
 func (b *HTTPAppsBridge) PruneAppImages(ctx context.Context) (string, error) {
 	if b == nil || b.client == nil {
@@ -357,6 +460,39 @@ func (b *HTTPAppsBridge) PruneAppImages(ctx context.Context) (string, error) {
 			out.RemovedCount, strings.Join(out.RemovedImages, ", "), out.ReclaimedBytes), nil
 	}
 	return "Unused PUQ App container images pruned.", nil
+}
+
+// RunAppAutoUpdate triggers App Center update check & background auto-update in puqnas-apps.
+func (b *HTTPAppsBridge) RunAppAutoUpdate(ctx context.Context) (string, error) {
+	if b == nil || b.client == nil {
+		return "", errors.New("apps bridge unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/v1/apps/auto-update", nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := b.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 128*1024))
+	if res.StatusCode >= 400 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && strings.TrimSpace(errObj.Error) != "" {
+			return "", errors.New(errObj.Error)
+		}
+		return "", fmt.Errorf("apps auto-update failed (%d)", res.StatusCode)
+	}
+	var out struct {
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(raw, &out) == nil && strings.TrimSpace(out.Summary) != "" {
+		return out.Summary, nil
+	}
+	return "Checked App Center catalogs for updates.", nil
 }
 
 // SetAppsBridge attaches an AppsBridge for app maintenance tasks such as app_image_prune.
@@ -669,6 +805,56 @@ func defaultBuiltinTasks(now string, nodeID ...string) []ScheduledTask {
 			UpdatedAt: now,
 		},
 		{
+			ID:            "sys-docker-image-prune",
+			Name:          "Unused User Container Images Cleanup",
+			Category:      TaskCategoryScheduled,
+			Type:          TaskTypeDockerImagePrune,
+			Owner:         "root",
+			Enabled:       true,
+			SystemBuiltin: true,
+			Schedule: TaskSchedule{
+				Frequency: "weekly",
+				Weekdays:  []int{0},
+				StartTime: "03:45",
+			},
+			TargetID:  "all",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
+			ID:            "sys-docker-volume-trim",
+			Name:          "Container Quota Volumes TRIM",
+			Category:      TaskCategoryScheduled,
+			Type:          TaskTypeDockerVolumeTrim,
+			Owner:         "root",
+			Enabled:       true,
+			SystemBuiltin: true,
+			Schedule: TaskSchedule{
+				Frequency: "weekly",
+				Weekdays:  []int{0},
+				StartTime: "04:15",
+			},
+			TargetID:  "all",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
+			ID:            "sys-app-auto-update",
+			Name:          "App Center Update Check & Auto-Update",
+			Category:      TaskCategoryScheduled,
+			Type:          TaskTypeAppAutoUpdate,
+			Owner:         "root",
+			Enabled:       true,
+			SystemBuiltin: true,
+			Schedule: TaskSchedule{
+				Frequency: "daily",
+				StartTime: "03:30",
+			},
+			TargetID:  "all",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
 			ID:            "sys-os-update-check",
 			Name:          "Online OS Update Check",
 			Category:      TaskCategoryScheduled,
@@ -775,9 +961,9 @@ func (s *Scheduler) backfillBuiltinTasksLocked() bool {
 		existingSet[t.ID] = true
 	}
 	changed := false
-	// Backfill newly introduced system builtins (such as sys-app-image-prune, sys-os-update-check) once per vault.
+	// Backfill newly introduced system builtins once per vault.
 	for _, bt := range defaultBuiltinTasks(s.nowFn().UTC().Format(time.RFC3339), s.readNodeIDLocked()) {
-		if (bt.ID == "sys-app-image-prune" || bt.ID == "sys-os-update-check") && !existingSet[bt.ID] && !seededSet[bt.ID] {
+		if (bt.ID == "sys-app-image-prune" || bt.ID == "sys-docker-image-prune" || bt.ID == "sys-docker-volume-trim" || bt.ID == "sys-app-auto-update" || bt.ID == "sys-os-update-check") && !existingSet[bt.ID] && !seededSet[bt.ID] {
 			s.tasks = append(s.tasks, bt)
 			existingSet[bt.ID] = true
 			changed = true
@@ -1355,6 +1541,33 @@ func (s *Scheduler) executeTask(ctx context.Context, t ScheduledTask, settings S
 		if runErr != nil {
 			res.ExitCode = 1
 		}
+	case TaskTypeDockerImagePrune:
+		if s.apps == nil {
+			runErr = errors.New("apps bridge unavailable")
+		} else {
+			res.Stdout, runErr = s.apps.PruneDockerImages(ctx)
+		}
+		if runErr != nil {
+			res.ExitCode = 1
+		}
+	case TaskTypeDockerVolumeTrim:
+		if s.apps == nil {
+			runErr = errors.New("apps bridge unavailable")
+		} else {
+			res.Stdout, runErr = s.apps.TrimDockerQuotaVolumes(ctx, t.TargetID)
+		}
+		if runErr != nil {
+			res.ExitCode = 1
+		}
+	case TaskTypeAppAutoUpdate:
+		if s.apps == nil {
+			runErr = errors.New("apps bridge unavailable")
+		} else {
+			res.Stdout, runErr = s.apps.RunAppAutoUpdate(ctx)
+		}
+		if runErr != nil {
+			res.ExitCode = 1
+		}
 	case TaskTypeOSUpdateCheck:
 		if s.system == nil {
 			runErr = errors.New("system bridge unavailable")
@@ -1765,7 +1978,7 @@ func normalizeAndValidateTask(t *ScheduledTask, existingID string, allTasks []Sc
 			return errors.New("select at least one service")
 		}
 		t.Services = clean
-	case TaskTypeLogRotation, TaskTypeDataScrubbing, TaskTypeVolumeDefrag, TaskTypeBtrfsBalance, TaskTypeSSDTrim, TaskTypeAppImagePrune, TaskTypeOSUpdateCheck:
+	case TaskTypeLogRotation, TaskTypeDataScrubbing, TaskTypeVolumeDefrag, TaskTypeBtrfsBalance, TaskTypeSSDTrim, TaskTypeAppImagePrune, TaskTypeDockerImagePrune, TaskTypeDockerVolumeTrim, TaskTypeAppAutoUpdate, TaskTypeOSUpdateCheck:
 		t.Owner = "root"
 		t.TargetID = strings.TrimSpace(t.TargetID)
 		if t.TargetID == "" {
@@ -1914,6 +2127,12 @@ func formatActionSummary(t ScheduledTask) string {
 		return formatMaintenanceSummary("SSD fstrim", t.TargetID)
 	case TaskTypeAppImagePrune:
 		return "Prune unused PUQ App container images"
+	case TaskTypeDockerImagePrune:
+		return "Prune unused Container Manager images"
+	case TaskTypeDockerVolumeTrim:
+		return formatMaintenanceSummary("Reclaim unused blocks on Docker Quota Volumes (fstrim)", t.TargetID)
+	case TaskTypeAppAutoUpdate:
+		return "Check catalogs & auto-update eligible PUQ Apps"
 	case TaskTypeOSUpdateCheck:
 		return "Check GitHub Releases for OS updates (manual install only)"
 	default:

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,30 @@ func (c *SystemClient) ValidateSessionInfoWithIP(token, clientIP string) Validat
 	req.Header.Set("X-Session-Token", token)
 	if clientIP != "" {
 		req.Header.Set("X-PUQ-Client-IP", clientIP)
+	}
+	res, err := c.httpClient.Do(req)
+	if err != nil {
+		return ValidatedSession{}
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return ValidatedSession{}
+	}
+	var payload ValidatedSession
+	if json.NewDecoder(io.LimitReader(res.Body, 32*1024)).Decode(&payload) != nil || !payload.Authenticated {
+		return ValidatedSession{}
+	}
+	return payload
+}
+
+// ResolvePeerUIDSession maps a local SO_PEERCRED UID to a PUQ-NAS RBAC session via puqnas-system.
+func (c *SystemClient) ResolvePeerUIDSession(uid int) ValidatedSession {
+	if uid < 0 {
+		return ValidatedSession{}
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://unix/internal/v1/session/peer-uid?uid="+strconv.Itoa(uid), nil)
+	if err != nil {
+		return ValidatedSession{}
 	}
 	res, err := c.httpClient.Do(req)
 	if err != nil {

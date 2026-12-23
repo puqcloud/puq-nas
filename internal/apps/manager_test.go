@@ -192,15 +192,36 @@ func TestAppIconSettingsCatalogAndPreferencesEndpoints(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(appDir, "assets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(appDir, "puq-app.json"), []byte(`{
-  "schema_version":"1.0","id":"hello-puq-app","name":"Hello PUQ App","version":"1.0.0",
-  "min_puqnas_version":"1.0.0","developer":"PUQcloud","category":"Utilities","description":"Test",
-  "primary_service":"app","execution_mode":"shared-personal",
-  "windows":[{"id":"main","title":"Hello","path":"/","role":"user","open_mode":"both","default_open_mode":"window"}]
-}`), 0o644)
-	_ = os.WriteFile(filepath.Join(appDir, "assets", "icon.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`), 0o644)
+	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			_, _ = w.Write([]byte(`{
+  "schema_version":"1.0",
+  "repository":{"id":"puq-official","name":"PUQ-NAS Official Apps","channel":"stable"},
+  "updated_at":"2026-12-21T00:00:00Z",
+  "apps":[{
+    "id":"hello-puq-app",
+    "icons":{"package":"apps/hello-puq-app/assets/icon.svg"},
+    "manifest":{
+      "schema_version":"1.0","id":"hello-puq-app","name":"Hello PUQ App","version":"1.0.0",
+      "min_puqnas_version":"1.0.0","developer":"PUQ Software","category":"Utilities","description":"Test",
+      "primary_service":"app","execution_mode":"shared-personal",
+      "windows":[{"id":"main","title":"Hello","path":"/","role":"user","open_mode":"both","default_open_mode":"window"}]
+    },
+    "compose":{"services":{"app":{"image":"puqcloud/hello-puq-app:1.0.0"}}}
+  }]
+}`))
+		case "/apps/hello-puq-app/assets/icon.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer catSrv.Close()
 
 	mgr := NewManager("", "", "", t.TempDir(), seedDir)
+	mgr.SetOfficialCatalogURL(catSrv.URL + "/index.json")
 	mgr.installed["hello-puq-app"] = &InstalledApp{
 		ID:      "hello-puq-app",
 		Name:    "Hello PUQ App",

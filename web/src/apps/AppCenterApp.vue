@@ -10,10 +10,14 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Globe,
   HardDrive,
   LayoutGrid,
   Loader2,
+  Lock,
   Package,
+  Pencil,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -123,6 +127,7 @@ interface InstalledAppView {
   release_notes?: string[]
   beta?: boolean
   source?: string
+  source_type?: string
   installed_at: string
   last_error?: string
   data_missing?: boolean
@@ -138,18 +143,35 @@ interface CatalogAppInfo {
   developer: string
   description: string
   source: string
+  source_type?: string
   beta: boolean
+  important_update?: boolean
   release_notes?: string[]
   has_icon?: boolean
   icon_url?: string
   installed: boolean
   installed_version?: string
   update_available: boolean
+  important_update_available?: boolean
   docker_access: string
   windows: WindowSpec[]
   storage_slots?: StorageSlotSpec[]
   ports?: PortSpec[]
   license?: LicenseSpec
+  eula_sha256?: string
+  license_accepted?: boolean
+}
+
+interface AcceptedLicenseRecord {
+  id: string
+  package_id: string
+  package_name: string
+  version: string
+  spdx_license: string
+  eula_sha256: string
+  username: string
+  client_ip: string
+  accepted_at: string
 }
 
 interface EngineStatus {
@@ -174,6 +196,7 @@ interface PackageSource {
   id: string
   name: string
   url: string
+  enabled?: boolean
 }
 
 interface AppCenterSettings {
@@ -181,6 +204,7 @@ interface AppCenterSettings {
   notify_email: boolean
   notify_desktop: boolean
   show_beta_packages: boolean
+  developer_mode: boolean
   auto_update_enabled: boolean
   auto_update_policy: 'important' | 'all' | 'selected'
   package_auto_update: Record<string, string>
@@ -263,6 +287,7 @@ const settings = ref<AppCenterSettings>({
   notify_email: false,
   notify_desktop: true,
   show_beta_packages: false,
+  developer_mode: false,
   auto_update_enabled: false,
   auto_update_policy: 'important',
   package_auto_update: {},
@@ -336,14 +361,34 @@ const wizardWindowModes = ref<Record<string, 'window' | 'new_tab'>>({})
 const wizardConfirmPassword = ref('')
 const wizardError = ref<string | null>(null)
 
-// Settings Modal (3 tabs)
+// Settings Modal (4 tabs)
 const showSettingsModal = ref(false)
-const settingsTab = ref<'general' | 'auto-update' | 'sources'>('general')
+const settingsTab = ref<'general' | 'auto-update' | 'sources' | 'licenses'>('general')
+const acceptedLicenses = ref<AcceptedLicenseRecord[]>([])
+const licensesLoading = ref(false)
+const updateEulaModal = ref<{
+  appIds: string[]
+  appName: string
+  version: string
+  spdx: string
+  eulaText: string
+  accepted: boolean
+} | null>(null)
+const licenseViewerModal = ref<{
+  appName: string
+  version: string
+  spdx: string
+  eulaText: string
+  accepted: boolean
+} | null>(null)
+const updatingAppIds = ref<string[]>([])
+const updateError = ref<string | null>(null)
 const draftSettings = ref<AppCenterSettings>({
   default_apps_volume_id: '',
   notify_email: false,
   notify_desktop: true,
   show_beta_packages: false,
+  developer_mode: false,
   auto_update_enabled: false,
   auto_update_policy: 'important',
   package_auto_update: {},
@@ -357,7 +402,7 @@ const settingsError = ref<string | null>(null)
 interface AppOperationProgress {
   app_id: string
   app_name?: string
-  operation: 'install' | 'uninstall' | 'repair'
+  operation: 'install' | 'uninstall' | 'repair' | 'update'
   state: 'running' | 'completed' | 'failed'
   stage: string
   message: string
@@ -465,12 +510,46 @@ const filteredInstalled = computed(() => {
   )
 })
 
+const wizardSourceName = ref('PUQ Software Official')
+const wizardSourceType = ref('official')
+
+function getRepoBadge(sourceType?: string, sourceName?: string): { label: string; fullName: string; classes: string } {
+  const st = (sourceType || '').toLowerCase()
+  const sn = (sourceName || '').trim()
+  if (st === 'dev' || sn.toLowerCase().includes('dev')) {
+    return {
+      label: 'Dev',
+      fullName: sn || 'PUQ Software Dev',
+      classes: 'border-amber-500/35 bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    }
+  }
+  if (st === 'manual' || sn.toLowerCase().includes('manual')) {
+    return {
+      label: 'Manual',
+      fullName: sn || 'Manual (.puqapp)',
+      classes: 'border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-300',
+    }
+  }
+  if (st === 'custom' || (sn !== '' && st !== 'official' && sn.toLowerCase() !== 'official' && sn.toLowerCase() !== 'puq software official')) {
+    return {
+      label: sn || 'Custom',
+      fullName: sn || 'Custom Repository',
+      classes: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
+    }
+  }
+  return {
+    label: 'Official',
+    fullName: 'PUQ Software Official',
+    classes: 'border-sky-500/35 bg-sky-500/12 text-[#0077e6]',
+  }
+}
+
 const filteredCatalog = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   const list = catalogApps.value.filter((c) => {
     if (activeTab.value === 'beta' && !c.beta) return false
-    if (activeTab.value === 'community' && c.source !== 'community') return false
-    if (activeTab.value === 'all' && c.beta && !settings.value.show_beta_packages) return false
+    if (activeTab.value === 'community' && c.source_type !== 'custom') return false
+    if (activeTab.value === 'all' && c.beta && !settings.value.show_beta_packages && c.source_type !== 'dev') return false
     if (selectedCategory.value !== 'all' && c.category !== selectedCategory.value) return false
     if (!q) return true
     return (
@@ -584,9 +663,10 @@ async function loadAll(quiet = false) {
   if (!quiet) loading.value = true
   errorMsg.value = null
   try {
+    const catalogUrl = quiet ? '/api/v1/apps/catalog' : '/api/v1/apps/catalog?refresh=1'
     const reqs: Promise<Response>[] = [
       fetch('/api/v1/apps', { cache: 'no-store' }),
-      fetch('/api/v1/apps/catalog', { cache: 'no-store' }),
+      fetch(catalogUrl, { cache: 'no-store' }),
     ]
     if (props.isAdmin) {
       reqs.push(fetch('/api/v1/apps/engine', { cache: 'no-store' }))
@@ -620,10 +700,11 @@ async function loadAll(quiet = false) {
         notify_email: Boolean(data.notify_email),
         notify_desktop: data.notify_desktop ?? true,
         show_beta_packages: Boolean(data.show_beta_packages),
+        developer_mode: Boolean(data.developer_mode),
         auto_update_enabled: Boolean(data.auto_update_enabled),
         auto_update_policy: data.auto_update_policy || 'important',
         package_auto_update: data.package_auto_update || {},
-        package_sources: data.package_sources || [],
+        package_sources: (data.package_sources || []).map((s) => ({ ...s, enabled: s.enabled !== false })),
       }
     }
     if (props.isAdmin && results[4]?.ok) {
@@ -644,6 +725,8 @@ async function loadAll(quiet = false) {
 function openCatalogInstallWizard(cat: CatalogAppInfo) {
   wizardError.value = null
   wizardSourceKind.value = 'catalog'
+  wizardSourceName.value = cat.source || 'PUQ Software Official'
+  wizardSourceType.value = cat.source_type || 'official'
   wizardFile.value = null
   wizardManifest.value = {
     id: cat.id,
@@ -665,11 +748,27 @@ function openCatalogInstallWizard(cat: CatalogAppInfo) {
   initWizardDefaults()
   wizardStep.value = 'confirm'
   wizardOpen.value = true
+  if (cat.license?.proprietary) {
+    void (async () => {
+      try {
+        const res = await fetch(`/api/v1/apps/catalog/${encodeURIComponent(cat.id)}/eula`, { cache: 'no-store' })
+        if (res.ok) {
+          const data = (await res.json()) as { eula_text?: string; accepted?: boolean }
+          wizardEulaText.value = data.eula_text || ''
+          wizardEulaAccepted.value = Boolean(data.accepted)
+        }
+      } catch {
+        // fallback to checkbox
+      }
+    })()
+  }
 }
 
 function openManualInstallWizard() {
   wizardError.value = null
   wizardSourceKind.value = 'manual'
+  wizardSourceName.value = 'Manual (.puqapp)'
+  wizardSourceType.value = 'manual'
   wizardFile.value = null
   wizardManifest.value = null
   wizardEulaText.value = ''
@@ -863,6 +962,7 @@ async function submitInstallWizard() {
       window_open_modes: wizardWindowModes.value,
       run_after_install: wizardRunAfter.value,
       confirm_password: wizardConfirmPassword.value || undefined,
+      accept_eula: wizardEulaAccepted.value,
     }
     if (wizardSourceKind.value === 'manual' && wizardFile.value) {
       const fd = new FormData()
@@ -891,7 +991,7 @@ async function submitInstallWizard() {
       const res = await fetch('/api/v1/apps/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ seed_id: appId, ...options }),
+        body: JSON.stringify({ catalog_id: appId, ...options }),
       })
       const data = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(data.error || `Install HTTP ${res.status}`)
@@ -1084,12 +1184,169 @@ function openSettingsDialog() {
     notify_email: settings.value.notify_email,
     notify_desktop: settings.value.notify_desktop,
     show_beta_packages: settings.value.show_beta_packages,
+    developer_mode: settings.value.developer_mode,
     auto_update_enabled: settings.value.auto_update_enabled,
     auto_update_policy: settings.value.auto_update_policy || 'important',
     package_auto_update: { ...(settings.value.package_auto_update || {}) },
-    package_sources: settings.value.package_sources.map((s) => ({ ...s })),
+    package_sources: settings.value.package_sources.map((s) => ({ ...s, enabled: s.enabled !== false })),
   }
+  devRowRevealed.value = settings.value.developer_mode
   showSettingsModal.value = true
+  void loadAcceptedLicenses()
+}
+
+async function loadAcceptedLicenses() {
+  licensesLoading.value = true
+  try {
+    const res = await fetch('/api/v1/apps/licenses', { cache: 'no-store' })
+    if (res.ok) {
+      const data = (await res.json()) as { licenses?: AcceptedLicenseRecord[] }
+      acceptedLicenses.value = data.licenses || []
+    }
+  } catch {
+    // ignore
+  } finally {
+    licensesLoading.value = false
+  }
+}
+
+async function openLicenseViewer(appId: string, fallbackName: string, fallbackVer: string, fallbackSpdx: string) {
+  licenseViewerModal.value = {
+    appName: fallbackName,
+    version: fallbackVer,
+    spdx: fallbackSpdx || 'Proprietary',
+    eulaText: 'Loading license text...',
+    accepted: false,
+  }
+  try {
+    const res = await fetch(`/api/v1/apps/catalog/${encodeURIComponent(appId)}/eula`, { cache: 'no-store' })
+    if (res.ok) {
+      const data = (await res.json()) as {
+        app_name?: string
+        version?: string
+        spdx?: string
+        eula_text?: string
+        accepted?: boolean
+      }
+      licenseViewerModal.value = {
+        appName: data.app_name || fallbackName,
+        version: data.version || fallbackVer,
+        spdx: data.spdx || fallbackSpdx || 'Proprietary',
+        eulaText: data.eula_text || 'No additional license text provided.',
+        accepted: Boolean(data.accepted),
+      }
+    }
+  } catch {
+    if (licenseViewerModal.value) {
+      licenseViewerModal.value.eulaText = 'Unable to load remote license text.'
+    }
+  }
+}
+
+async function updateSingleApp(pkg: CatalogAppInfo) {
+  if (!props.isAdmin || updatingAppIds.value.includes(pkg.id)) return
+  updateError.value = null
+  if (pkg.license?.proprietary && !pkg.license_accepted) {
+    try {
+      const res = await fetch(`/api/v1/apps/catalog/${encodeURIComponent(pkg.id)}/eula`, { cache: 'no-store' })
+      if (res.ok) {
+        const data = (await res.json()) as {
+          app_name?: string
+          version?: string
+          spdx?: string
+          eula_text?: string
+          accepted?: boolean
+        }
+        if (!data.accepted) {
+          updateEulaModal.value = {
+            appIds: [pkg.id],
+            appName: data.app_name || pkg.name,
+            version: data.version || pkg.version,
+            spdx: data.spdx || pkg.license?.spdx || 'Proprietary',
+            eulaText: data.eula_text || '',
+            accepted: false,
+          }
+          return
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  await executeAppUpdates([pkg.id], Boolean(pkg.license?.proprietary))
+}
+
+async function updateAllApps() {
+  if (!props.isAdmin || updatesAvailable.value.length === 0 || updatingAppIds.value.length > 0) return
+  updateError.value = null
+  const pendingEula = updatesAvailable.value.find((u) => u.license?.proprietary && !u.license_accepted)
+  if (pendingEula) {
+    try {
+      const res = await fetch(`/api/v1/apps/catalog/${encodeURIComponent(pendingEula.id)}/eula`, { cache: 'no-store' })
+      if (res.ok) {
+        const data = (await res.json()) as { eula_text?: string; accepted?: boolean; spdx?: string }
+        if (!data.accepted) {
+          updateEulaModal.value = {
+            appIds: updatesAvailable.value.map((u) => u.id),
+            appName: `${updatesAvailable.value.length} packages (includes ${pendingEula.name})`,
+            version: pendingEula.version,
+            spdx: data.spdx || pendingEula.license?.spdx || 'Proprietary',
+            eulaText: data.eula_text || '',
+            accepted: false,
+          }
+          return
+        }
+      }
+    } catch {
+      // continue
+    }
+  }
+  await executeAppUpdates(updatesAvailable.value.map((u) => u.id), false)
+}
+
+async function confirmUpdateEulaAndRun() {
+  if (!updateEulaModal.value || !updateEulaModal.value.accepted) return
+  const ids = [...updateEulaModal.value.appIds]
+  updateEulaModal.value = null
+  await executeAppUpdates(ids, true)
+}
+
+async function executeAppUpdates(appIds: string[], acceptEula: boolean) {
+  if (appIds.length === 0) return
+  updatingAppIds.value = [...appIds]
+  try {
+    for (const id of appIds) {
+      const stopPoll = startOperationPoll(id)
+      try {
+        const res = await fetch(`/api/v1/apps/${encodeURIComponent(id)}/update`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accept_eula: acceptEula }),
+        })
+        const data = (await res.json()) as { error?: string }
+        if (!res.ok) {
+          throw new Error(data.error || `Update HTTP ${res.status}`)
+        }
+      } finally {
+        stopPoll()
+        updatingAppIds.value = updatingAppIds.value.filter((x) => x !== id)
+      }
+    }
+    await loadAll(true)
+  } catch (err) {
+    updateError.value = err instanceof Error ? err.message : 'Application update failed'
+  } finally {
+    updatingAppIds.value = []
+  }
+}
+
+const devRowRevealed = ref(false)
+
+function toggleDraftDeveloperMode() {
+  draftSettings.value.developer_mode = !draftSettings.value.developer_mode
+  if (draftSettings.value.developer_mode) {
+    devRowRevealed.value = true
+  }
 }
 
 function setPackageAutoUpdate(appId: string, mode: 'all' | 'important') {
@@ -1102,20 +1359,29 @@ function setPackageAutoUpdate(appId: string, mode: 'all' | 'important') {
 }
 
 function openAddSource() {
+  settingsError.value = null
   sourceEditor.value = { mode: 'add', idx: -1, name: '', url: 'https://' }
 }
 
-function openEditSource() {
-  if (selectedSourceIdx.value === null) return
-  const s = draftSettings.value.package_sources[selectedSourceIdx.value]
+function openEditSourceAt(idx: number) {
+  const s = draftSettings.value.package_sources[idx]
   if (!s) return
-  sourceEditor.value = { mode: 'edit', idx: selectedSourceIdx.value, name: s.name, url: s.url }
+  settingsError.value = null
+  selectedSourceIdx.value = idx
+  sourceEditor.value = { mode: 'edit', idx, name: s.name, url: s.url }
 }
 
-function deleteSelectedSource() {
-  if (selectedSourceIdx.value === null) return
-  draftSettings.value.package_sources.splice(selectedSourceIdx.value, 1)
-  selectedSourceIdx.value = null
+function deleteSourceAt(idx: number) {
+  draftSettings.value.package_sources.splice(idx, 1)
+  if (selectedSourceIdx.value === idx) {
+    selectedSourceIdx.value = null
+  }
+}
+
+function toggleSourceEnabled(idx: number) {
+  const s = draftSettings.value.package_sources[idx]
+  if (!s) return
+  s.enabled = s.enabled === false
 }
 
 function saveSourceEditor() {
@@ -1123,12 +1389,24 @@ function saveSourceEditor() {
   const name = sourceEditor.value.name.trim()
   const url = sourceEditor.value.url.trim()
   if (!name || !url.startsWith('https://')) {
-    settingsError.value = 'Package source requires a name and an https:// URL.'
+    settingsError.value = 'Repository requires a name and an https:// URL.'
+    return
+  }
+  if (url.toLowerCase() === 'https://raw.githubusercontent.com/puqcloud/puq-nas-apps/dev/index.json') {
+    draftSettings.value.developer_mode = true
+    devRowRevealed.value = true
+    settingsError.value = null
+    sourceEditor.value = null
+    return
+  }
+  if (url.toLowerCase() === 'https://raw.githubusercontent.com/puqcloud/puq-nas-apps/main/index.json') {
+    settingsError.value = null
+    sourceEditor.value = null
     return
   }
   settingsError.value = null
   if (sourceEditor.value.mode === 'add') {
-    draftSettings.value.package_sources.push({ id: `src-${Date.now()}`, name, url })
+    draftSettings.value.package_sources.push({ id: `src-${Date.now()}`, name, url, enabled: true })
   } else if (sourceEditor.value.idx >= 0) {
     draftSettings.value.package_sources[sourceEditor.value.idx] = {
       ...draftSettings.value.package_sources[sourceEditor.value.idx],
@@ -1152,7 +1430,7 @@ async function saveSettingsDialog() {
     const data = (await res.json()) as { error?: string } & AppCenterSettings
     if (!res.ok) throw new Error(data.error || `Settings HTTP ${res.status}`)
     showSettingsModal.value = false
-    await loadAll(true)
+    await loadAll(false)
   } catch (err) {
     settingsError.value = err instanceof Error ? err.message : 'Failed to save settings'
   } finally {
@@ -1609,8 +1887,14 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="space-y-2 min-w-0 flex-1">
-                <div class="text-xs" style="color: var(--puq-text-muted);">
-                  {{ detailInstalled?.developer || detailCatalog?.developer }}
+                <div class="flex flex-wrap items-center gap-2 text-xs" style="color: var(--puq-text-muted);">
+                  <span>{{ detailInstalled?.developer || detailCatalog?.developer }}</span>
+                  <span
+                    class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                    :class="getRepoBadge(detailInstalled?.source_type || detailCatalog?.source_type, detailInstalled?.source || detailCatalog?.source).classes"
+                  >
+                    {{ getRepoBadge(detailInstalled?.source_type || detailCatalog?.source_type, detailInstalled?.source || detailCatalog?.source).fullName }}
+                  </span>
                 </div>
                 <h2 class="text-xl font-bold tracking-tight">
                   {{ detailInstalled?.name || detailCatalog?.name }}
@@ -1764,6 +2048,15 @@ onBeforeUnmount(() => {
                     @click="openCatalogInstallWizard(detailCatalog)"
                   >
                     Install
+                  </button>
+                  <button
+                    v-if="detailCatalog?.update_available && isAdmin"
+                    type="button"
+                    :disabled="updatingAppIds.includes(detailCatalog.id)"
+                    class="ml-2 rounded-full bg-emerald-600 px-5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
+                    @click="updateSingleApp(detailCatalog)"
+                  >
+                    {{ updatingAppIds.includes(detailCatalog.id) ? `Updating ${opProgressByApp[detailCatalog.id]?.percent ?? 0}%` : `Update to v${detailCatalog.version}` }}
                   </button>
                 </div>
               </div>
@@ -2000,6 +2293,15 @@ onBeforeUnmount(() => {
                     <div class="font-medium text-[#0077e6]">{{ detailInstalled?.developer || detailCatalog?.developer }}</div>
                   </div>
                   <div>
+                    <div style="color: var(--puq-text-muted);">Repository:</div>
+                    <span
+                      class="inline-flex items-center mt-0.5 rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                      :class="getRepoBadge(detailInstalled?.source_type || detailCatalog?.source_type, detailInstalled?.source || detailCatalog?.source).classes"
+                    >
+                      {{ getRepoBadge(detailInstalled?.source_type || detailCatalog?.source_type, detailInstalled?.source || detailCatalog?.source).fullName }}
+                    </span>
+                  </div>
+                  <div>
                     <div style="color: var(--puq-text-muted);">Installed version:</div>
                     <div class="font-medium">{{ detailInstalled?.version || 'Not installed' }}</div>
                   </div>
@@ -2022,6 +2324,26 @@ onBeforeUnmount(() => {
                   <div>
                     <div style="color: var(--puq-text-muted);">Execution mode:</div>
                     <div class="font-medium">{{ detailInstalled?.execution_mode || 'shared-personal' }}</div>
+                  </div>
+                  <div v-if="detailCatalog?.license || detailInstalled?.version">
+                    <div style="color: var(--puq-text-muted);">License:</div>
+                    <div class="flex flex-wrap items-center gap-1.5 font-medium">
+                      <span
+                        v-if="detailCatalog?.license?.proprietary"
+                        class="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300"
+                      >
+                        Proprietary ({{ detailCatalog.license.spdx || 'EULA' }})
+                      </span>
+                      <span v-else>{{ detailCatalog?.license?.spdx || 'Open Source' }}</span>
+                      <button
+                        v-if="detailCatalog?.license?.proprietary"
+                        type="button"
+                        class="text-[#0077e6] hover:underline cursor-pointer"
+                        @click="openLicenseViewer(detailCatalog.id, detailCatalog.name, detailCatalog.version, detailCatalog.license?.spdx || 'Proprietary')"
+                      >
+                        View License
+                      </button>
+                    </div>
                   </div>
                   <div v-if="detailInstalled">
                     <div style="color: var(--puq-text-muted);">GPU acceleration (shared CDI):</div>
@@ -2051,12 +2373,14 @@ onBeforeUnmount(() => {
               <button
                 v-if="isAdmin"
                 type="button"
-                class="text-xs font-semibold text-emerald-600 hover:underline cursor-pointer"
-                @click="openCatalogInstallWizard(updatesAvailable[0])"
+                :disabled="updatingAppIds.length > 0"
+                class="text-xs font-semibold text-emerald-600 hover:underline disabled:opacity-50 cursor-pointer"
+                @click="updateAllApps"
               >
-                Update All
+                {{ updatingAppIds.length > 0 ? 'Updating...' : 'Update All' }}
               </button>
             </div>
+            <InlineErrorAlert :message="updateError" />
             <div class="rounded-xl border divide-y overflow-hidden" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
               <div
                 v-for="u in updatesAvailable"
@@ -2070,19 +2394,25 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="w-44 shrink-0">
                   <div class="font-semibold text-sm">{{ u.name }}</div>
-                  <div class="text-[11px] font-medium text-emerald-600">Update Available</div>
+                  <div class="text-[11px] font-medium text-emerald-600">
+                    {{ updatingAppIds[0] === u.id ? `Updating (${opProgressByApp[u.id]?.percent ?? 0}%)...` : updatingAppIds.includes(u.id) ? 'Waiting...' : 'Update Available' }}
+                  </div>
                 </div>
                 <div class="flex-1 min-w-0 text-[11px]" style="color: var(--puq-text-muted);">
                   <div>Newest online version: {{ u.version }}</div>
-                  <div v-if="u.release_notes?.length" class="truncate">{{ u.release_notes[0] }}</div>
+                  <div v-if="updatingAppIds[0] === u.id" class="mt-1 h-1.5 w-48 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                    <div class="h-full rounded-full bg-emerald-600 transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[u.id]?.percent ?? 10)}%` }" />
+                  </div>
+                  <div v-else-if="u.release_notes?.length" class="truncate">{{ u.release_notes[0] }}</div>
                 </div>
                 <button
                   v-if="isAdmin"
                   type="button"
-                  class="shrink-0 rounded-full bg-emerald-600 px-4 py-1 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-                  @click.stop="openCatalogInstallWizard(u)"
+                  :disabled="updatingAppIds.includes(u.id)"
+                  class="shrink-0 rounded-full bg-emerald-600 px-4 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-55 cursor-pointer"
+                  @click.stop="updateSingleApp(u)"
                 >
-                  Update
+                  {{ updatingAppIds[0] === u.id ? `${opProgressByApp[u.id]?.percent ?? 0}%` : updatingAppIds.includes(u.id) ? 'Waiting...' : 'Update' }}
                 </button>
               </div>
             </div>
@@ -2111,7 +2441,16 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="min-w-0 flex-1 space-y-1.5">
                   <div class="font-semibold text-xs leading-snug line-clamp-2 break-words">{{ app.name }}</div>
-                  <div class="text-[11px]" style="color: var(--puq-text-muted);">{{ formatDateUS(app.installed_at) }}</div>
+                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]" style="color: var(--puq-text-muted);">
+                    <span>{{ formatDateUS(app.installed_at) }}</span>
+                    <span
+                      class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                      :class="getRepoBadge(app.source_type, app.source).classes"
+                      :title="getRepoBadge(app.source_type, app.source).fullName"
+                    >
+                      {{ getRepoBadge(app.source_type, app.source).label }}
+                    </span>
+                  </div>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button
                       v-if="app.repair_needed && isAdmin"
@@ -2391,7 +2730,7 @@ onBeforeUnmount(() => {
 
           <section class="space-y-2.5">
             <h3 class="text-xs font-medium" style="color: var(--puq-text-muted);">
-              {{ activeTab === 'community' ? 'Community Packages' : activeTab === 'beta' ? 'Beta Packages' : 'PUQcloud' }}
+              {{ activeTab === 'community' ? 'Community Repositories' : activeTab === 'beta' ? 'Beta Packages' : 'All Packages' }}
             </h3>
             <div
               v-if="filteredCatalog.length === 0"
@@ -2414,16 +2753,32 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="min-w-0 flex-1 space-y-1.5">
                   <div class="font-semibold text-xs leading-snug line-clamp-2 break-words">{{ pkg.name }}</div>
-                  <div class="truncate text-[11px]" style="color: var(--puq-text-muted);">{{ pkg.category }}</div>
+                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]" style="color: var(--puq-text-muted);">
+                    <span class="truncate">{{ pkg.category }}</span>
+                    <span
+                      class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none shrink-0"
+                      :class="getRepoBadge(pkg.source_type, pkg.source).classes"
+                      :title="getRepoBadge(pkg.source_type, pkg.source).fullName"
+                    >
+                      {{ getRepoBadge(pkg.source_type, pkg.source).label }}
+                    </span>
+                    <span
+                      v-if="pkg.license?.proprietary"
+                      class="inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-300 shrink-0"
+                    >
+                      EULA
+                    </span>
+                  </div>
                   <div>
                     <template v-if="pkg.installed">
                       <button
                         v-if="pkg.update_available && isAdmin"
                         type="button"
-                        class="rounded-full bg-emerald-600 px-3.5 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-                        @click.stop="openCatalogInstallWizard(pkg)"
+                        :disabled="updatingAppIds.includes(pkg.id)"
+                        class="rounded-full bg-emerald-600 px-3.5 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-55 cursor-pointer"
+                        @click.stop="updateSingleApp(pkg)"
                       >
-                        Update
+                        {{ updatingAppIds.includes(pkg.id) ? 'Updating...' : 'Update' }}
                       </button>
                       <button
                         v-else-if="installedApps.find((a) => a.id === pkg.id)?.status === 'running' && primaryWindow(installedApps.find((a) => a.id === pkg.id)!)"
@@ -2616,6 +2971,17 @@ onBeforeUnmount(() => {
                   <td class="px-3 py-2" style="color: var(--puq-text-muted);">Developer</td>
                   <td class="px-3 py-2">{{ wizardManifest?.developer }}</td>
                 </tr>
+                <tr>
+                  <td class="px-3 py-2" style="color: var(--puq-text-muted);">Repository</td>
+                  <td class="px-3 py-2">
+                    <span
+                      class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                      :class="getRepoBadge(wizardSourceType, wizardSourceName).classes"
+                    >
+                      {{ getRepoBadge(wizardSourceType, wizardSourceName).fullName }}
+                    </span>
+                  </td>
+                </tr>
                 <tr v-for="slot in wizardManifest?.storage_slots || []" :key="slot.id">
                   <td class="px-3 py-2" style="color: var(--puq-text-muted);">{{ slot.label }}</td>
                   <td class="px-3 py-2">
@@ -2715,7 +3081,7 @@ onBeforeUnmount(() => {
 
     <!-- SETTINGS MODAL (3 Tabs: ref-192b, ref-193, ref-194) -->
     <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-xl rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between px-5 pt-4 pb-2">
           <h3 class="text-sm font-semibold">Settings</h3>
           <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="showSettingsModal = false">
@@ -2748,6 +3114,14 @@ onBeforeUnmount(() => {
             @click="settingsTab = 'sources'"
           >
             Package Sources
+          </button>
+          <button
+            type="button"
+            class="pb-2 text-xs font-medium border-b-2 transition cursor-pointer"
+            :class="settingsTab === 'licenses' ? 'border-[#0077e6] text-[#0077e6]' : 'border-transparent hover:text-[#0077e6]'"
+            @click="settingsTab = 'licenses'; loadAcceptedLicenses()"
+          >
+            Licenses
           </button>
         </div>
 
@@ -2797,6 +3171,17 @@ onBeforeUnmount(() => {
               <div class="text-[11px]" style="color: var(--puq-text-muted);">
                 <span class="text-[#0077e6] font-medium">Note:</span> This option does not uninstall or hide the installed Beta packages.
               </div>
+            </div>
+
+            <div class="space-y-2 border-t pt-3" style="border-color: var(--puq-border);">
+              <div class="font-semibold text-[#0077e6]">Developer Options</div>
+              <div style="color: var(--puq-text-muted);">
+                Exposes reference example applications and internal development builds from the PUQ Software Dev repository. Hidden by default on production appliances.
+              </div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input v-model="draftSettings.developer_mode" type="checkbox" class="accent-[#0077e6]" />
+                <span>Enable PUQ Software Developer Repository</span>
+              </label>
             </div>
           </template>
 
@@ -2860,49 +3245,239 @@ onBeforeUnmount(() => {
           </template>
 
           <!-- Tab 3: Package Sources (ref-194) -->
-          <template v-else>
-            <div class="flex items-center gap-2">
-              <button type="button" class="rounded border px-3 py-1 text-xs hover:bg-black/5 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="openAddSource">Add</button>
-              <button type="button" :disabled="selectedSourceIdx === null" class="rounded border px-3 py-1 text-xs hover:bg-black/5 disabled:opacity-40 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="openEditSource">Edit</button>
-              <button type="button" :disabled="selectedSourceIdx === null" class="rounded border px-3 py-1 text-xs hover:bg-black/5 disabled:opacity-40 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="deleteSelectedSource">Delete</button>
-            </div>
+          <template v-else-if="settingsTab === 'sources'">
+            <div class="space-y-4">
+              <!-- Built-in System Repositories -->
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="font-semibold text-[#0077e6]">Built-in System Repositories</div>
+                    <div class="text-[11px]" style="color: var(--puq-text-muted);">Protected &middot; Cannot be deleted</div>
+                  </div>
+                  <label class="flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer hover:bg-black/5" style="border-color: var(--puq-border-strong);">
+                    <input
+                      type="checkbox"
+                      :checked="draftSettings.developer_mode"
+                      class="accent-[#0077e6]"
+                      @change="toggleDraftDeveloperMode"
+                    />
+                    <span class="font-medium">Developer Mode</span>
+                  </label>
+                </div>
 
-            <div v-if="sourceEditor" class="rounded-lg border p-3 space-y-2.5" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-panel);">
-              <div class="font-semibold">{{ sourceEditor.mode === 'add' ? 'Add Package Source' : 'Edit Package Source' }}</div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input v-model="sourceEditor.name" type="text" placeholder="Name" class="rounded border bg-transparent px-2.5 py-1 text-xs" style="border-color: var(--puq-border-strong);" />
-                <input v-model="sourceEditor.url" type="url" placeholder="https://packages.example.com" class="rounded border bg-transparent px-2.5 py-1 text-xs" style="border-color: var(--puq-border-strong);" />
-              </div>
-              <div class="flex justify-end gap-2">
-                <button type="button" class="rounded border px-2.5 py-1 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="sourceEditor = null">Cancel</button>
-                <button type="button" class="rounded bg-[#0077e6] px-3 py-1 text-xs font-semibold text-white cursor-pointer" @click="saveSourceEditor">Apply</button>
-              </div>
-            </div>
+                <div class="space-y-2">
+                  <div class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <Lock class="h-3.5 w-3.5 shrink-0 text-[#0077e6]" />
+                        <span class="font-semibold">PUQ Software Official</span>
+                        <span class="inline-flex items-center rounded-full border border-sky-500/35 bg-sky-500/12 px-2 py-0.5 text-[10px] font-medium text-[#0077e6]">
+                          Official
+                        </span>
+                      </div>
+                      <div class="truncate font-mono text-[11px]" style="color: var(--puq-text-muted);" title="https://raw.githubusercontent.com/puqcloud/puq-nas-apps/main/index.json">
+                        https://raw.githubusercontent.com/puqcloud/puq-nas-apps/main/index.json
+                      </div>
+                    </div>
+                    <span class="shrink-0 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      Active
+                    </span>
+                  </div>
 
-            <div class="rounded border overflow-hidden" style="border-color: var(--puq-border);">
-              <table class="w-full text-left text-xs">
-                <thead class="border-b" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel); color: var(--puq-text-muted);">
-                  <tr>
-                    <th class="px-3 py-2 font-medium">Name</th>
-                    <th class="px-3 py-2 font-medium">Location</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y" style="border-color: var(--puq-border);">
-                  <tr
+                  <div
+                    v-if="draftSettings.developer_mode || devRowRevealed"
+                    class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition"
+                    :class="{ 'opacity-60': !draftSettings.developer_mode }"
+                    style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
+                  >
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <Lock class="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span class="font-semibold">PUQ Software Dev</span>
+                        <span class="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          Dev
+                        </span>
+                        <span
+                          v-if="!draftSettings.developer_mode"
+                          class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px]"
+                          style="border-color: var(--puq-border); color: var(--puq-text-muted);"
+                        >
+                          Disabled
+                        </span>
+                      </div>
+                      <div class="truncate font-mono text-[11px]" style="color: var(--puq-text-muted);" title="https://raw.githubusercontent.com/puqcloud/puq-nas-apps/dev/index.json">
+                        https://raw.githubusercontent.com/puqcloud/puq-nas-apps/dev/index.json
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      title="Toggle Developer Repository"
+                      class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition cursor-pointer"
+                      :class="draftSettings.developer_mode ? 'bg-[#0077e6] justify-end' : 'bg-slate-400/50 justify-start'"
+                      @click="toggleDraftDeveloperMode"
+                    >
+                      <span class="h-4 w-4 rounded-full bg-white shadow" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Custom Repositories -->
+              <div class="space-y-2.5 border-t pt-3" style="border-color: var(--puq-border);">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <div class="font-semibold text-[#0077e6]">Custom Repositories</div>
+                    <div class="text-[11px]" style="color: var(--puq-text-muted);">
+                      Add third-party HTTPS <code>index.json</code> package repositories.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer shrink-0"
+                    @click="openAddSource"
+                  >
+                    <Plus class="h-3.5 w-3.5" />
+                    Add Repository
+                  </button>
+                </div>
+
+                <div v-if="sourceEditor" class="rounded-xl border p-3.5 space-y-2.5" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-panel);">
+                  <div class="font-semibold">{{ sourceEditor.mode === 'add' ? 'Add Custom Repository' : 'Edit Custom Repository' }}</div>
+                  <div class="space-y-2">
+                    <div>
+                      <label class="block mb-1 text-[11px]" style="color: var(--puq-text-muted);">Repository Name</label>
+                      <input
+                        v-model="sourceEditor.name"
+                        type="text"
+                        placeholder="e.g. Community Apps"
+                        class="w-full rounded-lg border bg-transparent px-3 py-1.5 text-xs"
+                        style="border-color: var(--puq-border-strong);"
+                      />
+                    </div>
+                    <div>
+                      <label class="block mb-1 text-[11px]" style="color: var(--puq-text-muted);">Index URL (HTTPS)</label>
+                      <input
+                        v-model="sourceEditor.url"
+                        type="url"
+                        placeholder="https://example.com/puq-nas-apps/index.json"
+                        class="w-full rounded-lg border bg-transparent px-3 py-1.5 text-xs font-mono"
+                        style="border-color: var(--puq-border-strong);"
+                      />
+                    </div>
+                  </div>
+                  <div class="flex justify-end gap-2 pt-1">
+                    <button type="button" class="rounded-lg border px-3 py-1 text-xs hover:bg-black/5 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="sourceEditor = null">Cancel</button>
+                    <button type="button" class="rounded-lg bg-[#0077e6] px-3.5 py-1 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="saveSourceEditor">Apply</button>
+                  </div>
+                </div>
+
+                <div class="space-y-2">
+                  <div
                     v-for="(src, idx) in draftSettings.package_sources"
                     :key="src.id"
-                    class="cursor-pointer"
-                    :class="selectedSourceIdx === idx ? 'bg-[#0077e6]/12' : 'hover:bg-black/5'"
-                    @click="selectedSourceIdx = idx"
+                    class="flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
+                    style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
                   >
-                    <td class="px-3 py-2 font-medium">{{ src.name }}</td>
-                    <td class="px-3 py-2 font-mono text-[11px]" style="color: var(--puq-text-muted);">{{ src.url }}</td>
-                  </tr>
-                  <tr v-if="draftSettings.package_sources.length === 0">
-                    <td colspan="2" class="px-3 py-6 text-center" style="color: var(--puq-text-muted);">No third-party package sources configured.</td>
-                  </tr>
-                </tbody>
-              </table>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <Globe class="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                        <span class="font-semibold truncate">{{ src.name }}</span>
+                        <span class="inline-flex items-center rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                          Custom
+                        </span>
+                      </div>
+                      <div class="truncate font-mono text-[11px]" style="color: var(--puq-text-muted);" :title="src.url">{{ src.url }}</div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        :title="src.enabled !== false ? 'Enabled (click to disable)' : 'Disabled (click to enable)'"
+                        class="inline-flex h-5 w-9 items-center rounded-full p-0.5 transition cursor-pointer"
+                        :class="src.enabled !== false ? 'bg-[#0077e6] justify-end' : 'bg-slate-400/50 justify-start'"
+                        @click="toggleSourceEnabled(idx)"
+                      >
+                        <span class="h-4 w-4 rounded-full bg-white shadow" />
+                      </button>
+                      <button
+                        type="button"
+                        title="Edit repository"
+                        class="rounded-lg border p-1.5 hover:bg-black/5 cursor-pointer"
+                        style="border-color: var(--puq-border-strong);"
+                        @click="openEditSourceAt(idx)"
+                      >
+                        <Pencil class="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title="Delete repository"
+                        class="rounded-lg border p-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                        style="border-color: var(--puq-border-strong);"
+                        @click="deleteSourceAt(idx)"
+                      >
+                        <Trash2 class="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div
+                    v-if="draftSettings.package_sources.length === 0"
+                    class="rounded-xl border border-dashed px-4 py-5 text-center text-xs"
+                    style="border-color: var(--puq-border); color: var(--puq-text-muted);"
+                  >
+                    No custom third-party repositories configured.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Tab 4: Accepted Licenses Audit Log (TASK-040 Stage 2) -->
+          <template v-else-if="settingsTab === 'licenses'">
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="font-semibold text-[#0077e6]">Accepted Licenses Audit Log</div>
+                  <div class="text-[11px]" style="color: var(--puq-text-muted);">
+                    Shared vault.luks audit trail of proprietary software and hardware driver EULA acceptances.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="rounded border px-2.5 py-1 text-[11px] hover:bg-black/5 cursor-pointer"
+                  style="border-color: var(--puq-border-strong);"
+                  @click="loadAcceptedLicenses"
+                >
+                  Refresh
+                </button>
+              </div>
+              <div class="max-h-64 overflow-auto rounded-lg border" style="border-color: var(--puq-border);">
+                <table class="w-full text-left text-[11px]">
+                  <thead class="border-b" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel); color: var(--puq-text-muted);">
+                    <tr>
+                      <th class="px-3 py-1.5 font-medium">Package</th>
+                      <th class="px-3 py-1.5 font-medium">Version</th>
+                      <th class="px-3 py-1.5 font-medium">License</th>
+                      <th class="px-3 py-1.5 font-medium">Accepted By</th>
+                      <th class="px-3 py-1.5 font-medium">Date</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y" style="border-color: var(--puq-border);">
+                    <tr v-if="licensesLoading">
+                      <td colspan="5" class="px-3 py-4 text-center" style="color: var(--puq-text-muted);">Loading license records...</td>
+                    </tr>
+                    <tr v-else-if="acceptedLicenses.length === 0">
+                      <td colspan="5" class="px-3 py-4 text-center" style="color: var(--puq-text-muted);">No proprietary EULA acceptances recorded yet.</td>
+                    </tr>
+                    <tr v-for="lic in acceptedLicenses" v-else :key="lic.id">
+                      <td class="px-3 py-1.5 font-medium">{{ lic.package_name || lic.package_id }}</td>
+                      <td class="px-3 py-1.5 font-mono">{{ lic.version }}</td>
+                      <td class="px-3 py-1.5">{{ lic.spdx_license }}</td>
+                      <td class="px-3 py-1.5">{{ lic.username }}</td>
+                      <td class="px-3 py-1.5 font-mono">{{ formatDateUS(lic.accepted_at) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </template>
         </div>
@@ -3062,6 +3637,52 @@ onBeforeUnmount(() => {
             <Loader2 v-if="uninstalling" class="h-3.5 w-3.5 animate-spin" />
             <span>{{ uninstalling ? 'Uninstalling...' : 'Uninstall' }}</span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Update EULA Confirmation Modal -->
+    <div v-if="updateEulaModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="flex items-center justify-between font-semibold text-sm">
+          <span>License Agreement &mdash; {{ updateEulaModal.appName }}</span>
+          <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="updateEulaModal = null"><X class="h-4 w-4" /></button>
+        </div>
+        <div style="color: var(--puq-text-muted);">
+          Version {{ updateEulaModal.version }} ({{ updateEulaModal.spdx }}) requires acceptance of its license terms before updating.
+        </div>
+        <pre v-if="updateEulaModal.eulaText" class="max-h-44 overflow-auto rounded-lg border p-3 text-[11px] whitespace-pre-wrap" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">{{ updateEulaModal.eulaText }}</pre>
+        <label class="flex items-center gap-2 cursor-pointer font-medium">
+          <input v-model="updateEulaModal.accepted" type="checkbox" class="accent-[#0077e6]" />
+          <span>I accept the license agreement</span>
+        </label>
+        <div class="flex justify-end gap-2">
+          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="updateEulaModal = null">Cancel</button>
+          <button
+            type="button"
+            :disabled="!updateEulaModal.accepted"
+            class="rounded-full bg-emerald-600 px-5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+            @click="confirmUpdateEulaAndRun"
+          >
+            Accept &amp; Update
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- License Viewer Modal -->
+    <div v-if="licenseViewerModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="flex items-center justify-between font-semibold text-sm">
+          <span>{{ licenseViewerModal.appName }} v{{ licenseViewerModal.version }} &mdash; {{ licenseViewerModal.spdx }}</span>
+          <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="licenseViewerModal = null"><X class="h-4 w-4" /></button>
+        </div>
+        <pre class="max-h-64 overflow-auto rounded-lg border p-3 text-[11px] whitespace-pre-wrap" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">{{ licenseViewerModal.eulaText }}</pre>
+        <div class="flex items-center justify-between">
+          <span class="text-[11px]" :class="licenseViewerModal.accepted ? 'text-emerald-600' : 'text-amber-600'">
+            {{ licenseViewerModal.accepted ? 'Accepted in vault.luks audit log' : 'Not yet accepted' }}
+          </span>
+          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white cursor-pointer" @click="licenseViewerModal = null">Close</button>
         </div>
       </div>
     </div>

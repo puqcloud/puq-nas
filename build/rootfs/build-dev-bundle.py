@@ -254,6 +254,7 @@ def main():
     puqnas_apps_bin = os.path.join(repo_root, "bin", "puqnas-apps")
     puqnas_hello_app_bin = os.path.join(repo_root, "bin", "puqnas-hello-app")
     puqnas_usb_bin = os.path.join(repo_root, "bin", "puqnas-usb")
+    puqctl_bin = os.path.join(repo_root, "bin", "puqctl")
     required_bins = [
         puqnasd_bin,
         puqnas_system_bin,
@@ -264,6 +265,7 @@ def main():
         puqnas_apps_bin,
         puqnas_hello_app_bin,
         puqnas_usb_bin,
+        puqctl_bin,
     ]
     if any(not os.path.isfile(b) for b in required_bins):
         raise RuntimeError("Missing PUQ-NAS binaries in bin/; run make build-go first")
@@ -287,12 +289,12 @@ def main():
         "acl", "libtirpc-common", "netbase",
         "iproute2", "ethtool", "nftables", "snmpd", "sudo", "bash", "ncurses-base", "libpam-modules", "libpam-modules-bin",
         "htop", "nano", "atop", "mc", "mc-data", "screen",
-        "pci.ids", "usb.ids", "pciutils", "usbutils", "ca-certificates",
+        "pci.ids", "usb.ids", "pciutils", "usbutils", "ca-certificates", "tzdata",
         "vainfo", "clinfo", "ocl-icd-libopencl1", "i965-va-driver", "intel-media-va-driver", "intel-gpu-tools",
         "containerd", "runc", "tini", "docker.io", "docker-cli", "docker-compose", "iptables",
     ]
     lib_pkgs = ub.resolve_lib_packages(pkgs, tool_pkgs)
-    for extra_pkg in ["libtirpc-common", "netbase", "ncurses-base", "mc-data", "pci.ids", "usb.ids", "ca-certificates"]:
+    for extra_pkg in ["libtirpc-common", "netbase", "ncurses-base", "mc-data", "pci.ids", "usb.ids", "ca-certificates", "tzdata"]:
         if extra_pkg in pkgs and extra_pkg not in lib_pkgs:
             lib_pkgs.append(extra_pkg)
     needed_pkgs = [kernel_pkg_name, "busybox-static"] + [
@@ -507,7 +509,7 @@ exec switch_root /newroot /sbin/init
             "usr/share/puqnas/seed-apps/puq-cloud-workspace/locales", "usr/share/puqnas/seed-apps/puq-cloud-workspace/assets",
             "usr/share/puqnas/seed-apps/puq-notes-stack/locales", "usr/share/puqnas/seed-apps/puq-notes-stack/assets",
             "usr/share/puqnas/seed-apps/puq-port-probe/locales", "usr/share/puqnas/seed-apps/puq-port-probe/assets",
-            "etc", "etc/lvm", "etc/samba", "etc/security", "etc/sudoers.d", "etc/pam.d", "etc/puqnas/services.d", "export",
+            "etc", "etc/lvm", "etc/samba", "etc/security", "etc/sudoers.d", "etc/pam.d", "etc/puqnas/services.d", "etc/bash_completion.d", "export",
             "proc", "sys", "dev", "run", "run/sshd", "run/rpcbind", "run/puqnas/sockets", "run/puqnas/ssh", "run/puqnas/snmp", "run/puqnas/apps", "run/puqnas/docker", "tmp", "var/log", "var/log/puqnas", "var/log/puqnas/apps", "var/lib/snmp",
             "var/lib/nfs/v4recovery", "var/lib/nfs/sm", "var/lib/nfs/sm.bak",
             "mnt/md0", "mnt/vault", "mnt/volumes", "mnt/foreign", "mnt/external",
@@ -541,6 +543,13 @@ exec switch_root /newroot /sbin/init
             dst = os.path.join(root_dir, "usr/libexec/puqnas", name)
             shutil.copy2(src, dst)
             os.chmod(dst, 0o755)
+        for alias in ("puqnas-storage-maint", "puqnas-files", "puqnas-logs"):
+            os.symlink("puqnas-storage", os.path.join(root_dir, "usr/libexec/puqnas", alias))
+        shutil.copy2(puqctl_bin, os.path.join(root_dir, "usr/local/bin/puqctl"))
+        os.chmod(os.path.join(root_dir, "usr/local/bin/puqctl"), 0o755)
+        comp_out = subprocess.check_output([puqctl_bin, "completion", "bash"], text=True)
+        with open(os.path.join(root_dir, "etc/bash_completion.d/puqctl"), "w", encoding="utf-8") as cf:
+            cf.write(comp_out)
         seed_bin_dst = os.path.join(root_dir, "usr/libexec/puqnas/puqnas-seed-app")
         shutil.copy2(puqnas_hello_app_bin, seed_bin_dst)
         os.chmod(seed_bin_dst, 0o755)
@@ -563,12 +572,17 @@ exec switch_root /newroot /sbin/init
                     "description": "Stage 1/2 LUKS2 vault unlock, auth sessions, A/B updates, and host power",
                     "binary": "/usr/libexec/puqnas/puqnas-system",
                     "stage": 1,
+                    "startup_priority": 10,
                     "critical": True,
                     "depends_on": [],
                     "socket_path": "/run/puqnas/sockets/system.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": -5,
+                    "io_class": "best-effort",
+                    "io_priority": 1,
+                    "oom_score_adj": -700,
                 },
             ),
             (
@@ -576,31 +590,64 @@ exec switch_root /newroot /sbin/init
                 {
                     "id": "gateway",
                     "name": "Web Gateway & Event Hub",
-                    "description": "Public HTTPS ingress, Vue SPA assets, service control API, and SSE event hub",
+                    "description": "Public HTTPS ingress, CLI SO_PEERCRED socket, Vue SPA assets, and SSE event hub",
                     "binary": "/usr/libexec/puqnas/puqnas-gateway",
                     "stage": 1,
+                    "startup_priority": 20,
                     "critical": True,
                     "depends_on": ["system"],
                     "socket_path": "/run/puqnas/sockets/gateway.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": -2,
+                    "io_class": "best-effort",
+                    "io_priority": 2,
+                    "oom_score_adj": -500,
                 },
             ),
             (
                 "03-storage.json",
                 {
                     "id": "storage",
-                    "name": "Storage Engine",
-                    "description": "Stage 2 disk, RAID, LVM/LUKS2/Btrfs pools, SSD cache, hot spares, and alerts",
+                    "name": "Storage Core",
+                    "description": "Stage 2 disk, RAID, LVM/LUKS2/Btrfs pools, SSD cache, hot spares, shared folders, and SMB/NFS/SFTP",
                     "binary": "/usr/libexec/puqnas/puqnas-storage",
+                    "args": ["-role", "core"],
                     "stage": 2,
-                    "critical": False,
+                    "startup_priority": 10,
+                    "critical": True,
                     "depends_on": ["system", "gateway"],
                     "socket_path": "/run/puqnas/sockets/storage.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": -5,
+                    "io_class": "best-effort",
+                    "io_priority": 0,
+                    "oom_score_adj": -500,
+                },
+            ),
+            (
+                "09-logs.json",
+                {
+                    "id": "logs",
+                    "name": "Log Center",
+                    "description": "Autonomous OS, file services, applications, and Docker log ingestion and rotation",
+                    "binary": "/usr/libexec/puqnas/puqnas-logs",
+                    "args": ["-role", "logs"],
+                    "stage": 2,
+                    "startup_priority": 20,
+                    "critical": False,
+                    "depends_on": ["system", "gateway", "storage"],
+                    "socket_path": "/run/puqnas/sockets/logs.sock",
+                    "health_url": "http://unix/healthz",
+                    "restart_policy": "always",
+                    "enabled": True,
+                    "nice": 0,
+                    "io_class": "best-effort",
+                    "io_priority": 4,
+                    "oom_score_adj": -200,
                 },
             ),
             (
@@ -608,15 +655,20 @@ exec switch_root /newroot /sbin/init
                 {
                     "id": "jobs",
                     "name": "Job Queue Service",
-                    "description": "Prioritized background task queue, per-target locking, progress, and cancellation",
+                    "description": "Prioritized background task queue, Task Scheduler, per-target locking, progress, and cancellation",
                     "binary": "/usr/libexec/puqnas/puqnas-jobs",
                     "stage": 2,
+                    "startup_priority": 30,
                     "critical": False,
                     "depends_on": ["system", "gateway", "storage"],
                     "socket_path": "/run/puqnas/sockets/jobs.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": 0,
+                    "io_class": "best-effort",
+                    "io_priority": 4,
+                    "oom_score_adj": 0,
                 },
             ),
             (
@@ -627,12 +679,39 @@ exec switch_root /newroot /sbin/init
                     "description": "Periodic storage reconciliation, health alerts, and debounced auto-replacement triggers",
                     "binary": "/usr/libexec/puqnas/puqnas-monitor",
                     "stage": 2,
+                    "startup_priority": 35,
                     "critical": False,
                     "depends_on": ["system", "gateway", "storage", "jobs"],
                     "socket_path": "/run/puqnas/sockets/monitor.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": 2,
+                    "io_class": "best-effort",
+                    "io_priority": 5,
+                    "oom_score_adj": 0,
+                },
+            ),
+            (
+                "08-files.json",
+                {
+                    "id": "files",
+                    "name": "Files & Discovery",
+                    "description": "File Manager, embedded FTP/FTPS server, mDNS, WS-Discovery, and external USB drives",
+                    "binary": "/usr/libexec/puqnas/puqnas-files",
+                    "args": ["-role", "files"],
+                    "stage": 2,
+                    "startup_priority": 40,
+                    "critical": False,
+                    "depends_on": ["system", "gateway", "storage"],
+                    "socket_path": "/run/puqnas/sockets/files.sock",
+                    "health_url": "http://unix/healthz",
+                    "restart_policy": "always",
+                    "enabled": True,
+                    "nice": 5,
+                    "io_class": "best-effort",
+                    "io_priority": 5,
+                    "oom_score_adj": 100,
                 },
             ),
             (
@@ -643,12 +722,39 @@ exec switch_root /newroot /sbin/init
                     "description": "Stage 2 docker.io engine, PUQ Apps runtime, UDS IPC, and reverse proxy",
                     "binary": "/usr/libexec/puqnas/puqnas-apps",
                     "stage": 2,
+                    "startup_priority": 45,
                     "critical": False,
                     "depends_on": ["system", "gateway", "storage", "jobs"],
                     "socket_path": "/run/puqnas/sockets/apps.sock",
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
+                    "nice": 5,
+                    "io_class": "best-effort",
+                    "io_priority": 5,
+                    "oom_score_adj": 200,
+                },
+            ),
+            (
+                "07-storage-maint.json",
+                {
+                    "id": "storage-maint",
+                    "name": "Storage Maintenance",
+                    "description": "Low-priority scrub, defrag, balance, dedup/wipe child workers, benchmarks, and storage locations",
+                    "binary": "/usr/libexec/puqnas/puqnas-storage-maint",
+                    "args": ["-role", "maint"],
+                    "stage": 2,
+                    "startup_priority": 90,
+                    "critical": False,
+                    "depends_on": ["system", "gateway", "storage"],
+                    "socket_path": "/run/puqnas/sockets/storage-maint.sock",
+                    "health_url": "http://unix/healthz",
+                    "restart_policy": "always",
+                    "enabled": True,
+                    "nice": 10,
+                    "io_class": "idle",
+                    "io_priority": 7,
+                    "oom_score_adj": 500,
                 },
             ),
         ]
@@ -715,6 +821,16 @@ exec switch_root /newroot /sbin/init
             lib_ti = os.path.join(root_dir, "lib", "terminfo")
             if not os.path.exists(lib_ti) and not os.path.islink(lib_ti):
                 os.symlink("/usr/share/terminfo", lib_ti)
+        zoneinfo_src = os.path.join(extracted.get("tzdata", ""), "usr", "share", "zoneinfo")
+        if os.path.isdir(zoneinfo_src):
+            shutil.copytree(zoneinfo_src, os.path.join(root_dir, "usr", "share", "zoneinfo"), symlinks=True, dirs_exist_ok=True)
+        localtime_dst = os.path.join(root_dir, "etc", "localtime")
+        if not os.path.exists(localtime_dst) and not os.path.islink(localtime_dst):
+            os.symlink("/usr/share/zoneinfo/Etc/UTC", localtime_dst)
+        tz_dst = os.path.join(root_dir, "etc", "timezone")
+        if not os.path.exists(tz_dst):
+            with open(tz_dst, "w", encoding="utf-8") as f:
+                f.write("UTC\n")
 
         usr_runtime_tools = [
             ("samba", ["smbd"], "usr/sbin/smbd"),
@@ -793,14 +909,14 @@ exec switch_root /newroot /sbin/init
                     shutil.copy2(cand, os.path.join(root_dir, "usr/share/misc", ids_name))
                     break
         with open(os.path.join(root_dir, "etc/sudoers"), "w", encoding="utf-8") as sf:
-            sf.write("Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%administrators ALL=(ALL:ALL) ALL\n#includedir /etc/sudoers.d\n")
+            sf.write("Defaults env_reset\nroot ALL=(ALL:ALL) ALL\n%administrators ALL=(ALL:ALL) NOPASSWD: ALL\n#includedir /etc/sudoers.d\n")
         os.chmod(os.path.join(root_dir, "etc/sudoers"), 0o440)
         mtab_link = os.path.join(root_dir, "etc/mtab")
         if os.path.lexists(mtab_link):
             os.unlink(mtab_link)
         os.symlink("/proc/self/mounts", mtab_link)
         with open(os.path.join(root_dir, "etc/sudoers.d/puqnas-admins"), "w", encoding="utf-8") as sf:
-            sf.write("%administrators ALL=(ALL:ALL) ALL\n")
+            sf.write("%administrators ALL=(ALL:ALL) NOPASSWD: ALL\n")
         os.chmod(os.path.join(root_dir, "etc/sudoers.d/puqnas-admins"), 0o440)
         sudo_libexec = os.path.join(extracted["sudo"], "usr/libexec/sudo")
         if os.path.isdir(sudo_libexec):

@@ -588,7 +588,7 @@ onBeforeUnmount(() => {
           </div>
           <div>
             <h1 class="text-xl font-semibold tracking-tight">PUQ-NAS Network Installer</h1>
-            <p class="text-sm text-slate-400">PUQcloud Storage Appliance &middot; Read-Only Boot USB Environment</p>
+            <p class="text-sm text-slate-400">PUQ Software Storage Appliance &middot; Read-Only Boot USB Environment</p>
           </div>
         </div>
         <div class="flex items-center gap-3">
@@ -976,7 +976,7 @@ onBeforeUnmount(() => {
                 Ed25519 Signed &middot; {{ onlineManifest.manifest.os_bundle ? formatSize(onlineManifest.manifest.os_bundle.size_bytes) : 'N/A' }}
               </span>
             </div>
-            <p v-if="onlineManifest.manifest.changelog" class="text-[11px] text-emerald-100/80 whitespace-pre-line">
+            <p v-if="onlineManifest.manifest.changelog" class="max-h-40 overflow-y-auto text-[11px] text-emerald-100/80 whitespace-pre-line">
               {{ onlineManifest.manifest.changelog }}
             </p>
           </div>
@@ -995,7 +995,7 @@ onBeforeUnmount(() => {
             v-model="customURL"
             type="url"
             :disabled="isLocked"
-            placeholder="http://192.168.1.10/puqnas-0.1.0-dev-amd64.puqos"
+            placeholder="http://192.168.1.10/puq-nas-os-latest-amd64.puqos"
             class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
           />
         </div>

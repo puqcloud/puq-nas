@@ -16,6 +16,7 @@ const downloads = ref<ClientDownloadItem[]>([])
 const tasks = ref<FileTask[]>([])
 const monitorOpen = ref(false)
 const monitorTab = ref<'upload' | 'download' | 'background'>('background')
+const focusSeq = ref(0)
 const lastChange = reactive<FileTaskChangeEvent>({
   seq: 0,
   kind: 'task',
@@ -426,6 +427,7 @@ async function triggerDownload(paths: string[], label?: string, sizeHint = 0) {
     item.error = err?.message || 'Download failed.'
     monitorTab.value = 'download'
     monitorOpen.value = true
+    focusSeq.value++
   }
 }
 
@@ -440,6 +442,7 @@ function clearDownloads() {
 function openMonitor(tab?: 'upload' | 'download' | 'background') {
   if (tab) monitorTab.value = tab
   monitorOpen.value = true
+  focusSeq.value++
 }
 
 function closeMonitor() {
@@ -473,6 +476,7 @@ export function useFileTaskStore() {
     tasks,
     monitorOpen,
     monitorTab,
+    focusSeq,
     lastChange,
     activeUploads,
     activeDownloads,

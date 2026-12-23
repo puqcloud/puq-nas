@@ -31,14 +31,18 @@ import (
 type GatewayConfig struct {
 	Addr           string
 	StaticFS       fs.FS
-	SystemSock     string
-	StorageSock    string
-	CoreSock       string
+	SystemSock       string
+	StorageSock      string
+	StorageMaintSock string
+	FilesSock        string
+	LogsSock         string
+	CoreSock         string
 	JobsSock       string
 	MonitorSock    string
 	AppsSock       string
 	SupervisorSock string
 	GatewaySock    string
+	CLISock        string
 }
 
 // Gateway serves the Vue SPA, public HTTPS API reverse proxy, service controls, and shared SSE Event Hub.
@@ -53,7 +57,9 @@ type Gateway struct {
 	coreHTTP       *http.Client
 	publicServer   *http.Server
 	internalServer *http.Server
+	cliServer      *http.Server
 	tlsMux         *httpTLSMux
+	connGuard      *sessionConnGuard
 }
 
 // NewGateway constructs a configured Gateway routing traffic to system, storage, jobs, monitor, and supervisor sockets.
@@ -73,6 +79,15 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 	if cfg.CoreSock == "" {
 		cfg.CoreSock = cfg.StorageSock
 	}
+	if cfg.StorageMaintSock == "" {
+		cfg.StorageMaintSock = cfg.StorageSock
+	}
+	if cfg.FilesSock == "" {
+		cfg.FilesSock = cfg.StorageSock
+	}
+	if cfg.LogsSock == "" {
+		cfg.LogsSock = cfg.StorageSock
+	}
 	if cfg.JobsSock == "" {
 		cfg.JobsSock = "/run/puqnas/sockets/jobs.sock"
 	}
@@ -85,6 +100,9 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 	if cfg.GatewaySock == "" {
 		cfg.GatewaySock = "/run/puqnas/sockets/gateway.sock"
 	}
+	if cfg.CLISock == "" {
+		cfg.CLISock = "/run/puqnas/puqctl.sock"
+	}
 
 	g := &Gateway{
 		cfg:          cfg,
@@ -94,6 +112,7 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 		systemClient: runtime.NewSystemClient(cfg.SystemSock),
 		systemHTTP:   svc.NewUnixHTTPClient(cfg.SystemSock, 3*time.Second),
 		coreHTTP:     svc.NewUnixHTTPClient(cfg.StorageSock, 5*time.Second),
+		connGuard:    newSessionConnGuard(),
 	}
 	if cfg.SupervisorSock != "" {
 		g.supervisor = supervisor.NewClient(cfg.SupervisorSock)
@@ -129,6 +148,9 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	systemProxy := newUnixReverseProxy(g.cfg.SystemSock, "System service is currently unavailable")
 	storageProxy := newUnixReverseProxy(g.cfg.StorageSock, "Storage service is currently unavailable")
+	maintProxy := newUnixReverseProxy(g.cfg.StorageMaintSock, "Storage Maintenance service is currently unavailable")
+	filesProxy := newUnixReverseProxy(g.cfg.FilesSock, "Files service is currently unavailable")
+	logsProxy := newUnixReverseProxy(g.cfg.LogsSock, "Log Center service is currently unavailable")
 	jobsProxy := newUnixReverseProxy(g.cfg.JobsSock, "Jobs service is currently unavailable")
 	monitorProxy := newUnixReverseProxy(g.cfg.MonitorSock, "Monitor service is currently unavailable")
 	appsProxy := newUnixReverseProxy(g.cfg.AppsSock, "Apps service is currently unavailable")
@@ -140,6 +162,7 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 
 	mux.HandleFunc("GET /healthz", g.handlePublicHealthz)
 	mux.HandleFunc("GET /api/v1/events", g.handlePublicEvents)
+	mux.HandleFunc("GET /api/v1/auth/whoami", g.handleAuthWhoami)
 
 	mux.HandleFunc("GET /api/v1/services", g.handleServicesList)
 	mux.HandleFunc("GET /api/v1/services/{id}", g.handleServiceGet)
@@ -149,10 +172,10 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/services/{id}/logs", g.handleServiceLogs)
 	mux.HandleFunc("GET /api/v1/services/{id}/logs/stream", g.handleServiceLogsStream)
 
-	mux.Handle("/api/v1/storage/", g.withProxyIdentity(storageProxy))
+	mux.Handle("/api/v1/storage/", g.withProxyIdentity(routeStorageRequest(storageProxy, maintProxy, filesProxy)))
 	mux.Handle("/api/v1/drivers", g.withProxyIdentity(storageProxy))
 	mux.Handle("/api/v1/drivers/", g.withProxyIdentity(storageProxy))
-	mux.Handle("/api/v1/logs/", g.withProxyIdentity(storageProxy))
+	mux.Handle("/api/v1/logs/", g.withProxyIdentity(logsProxy))
 	mux.Handle("/api/v1/notifications", g.withProxyIdentity(storageProxy))
 	mux.Handle("/api/v1/notifications/", g.withProxyIdentity(storageProxy))
 	mux.Handle("/api/v1/jobs", g.withProxyIdentity(jobsProxy))
@@ -160,10 +183,22 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.Handle("/api/v1/monitor/", g.withProxyIdentity(monitorProxy))
 	mux.Handle("/api/v1/apps", g.withProxyIdentity(appsProxy))
 	mux.Handle("/api/v1/apps/", g.withProxyIdentity(appsProxy))
+	mux.Handle("/api/v1/docker", g.withProxyIdentity(appsProxy))
+	mux.Handle("/api/v1/docker/", g.withWebSocketSessionGuard(runtime.AppContainerManager, g.withProxyIdentity(appsProxy)))
+	mux.Handle("/api/v1/desktop/tray", g.withProxyIdentity(appsProxy))
+	mux.Handle("/api/v1/desktop/tray/", g.withProxyIdentity(appsProxy))
 	mux.HandleFunc("/app/", g.handlePublicAppProxy(appsProxy))
 
+	mux.HandleFunc("GET /api/v1/system/terminal", g.handleHostTerminalWS)
 	mux.Handle("/api/v1/system/", g.withProxyIdentity(systemProxy))
 	mux.Handle("/api/v1/stage1/", g.withProxyIdentity(systemProxy))
+	mux.HandleFunc("POST /api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		tok := readSessionToken(r)
+		g.withProxyIdentity(systemProxy).ServeHTTP(w, r)
+		if tok != "" && g.connGuard != nil {
+			g.connGuard.RevokeToken(tok)
+		}
+	})
 	mux.Handle("/api/v1/auth/", g.withProxyIdentity(systemProxy))
 	mux.Handle("/api/v1/user/", g.withProxyIdentity(systemProxy))
 	mux.Handle("/api/v1/users", g.withProxyIdentity(systemProxy))
@@ -179,6 +214,34 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 		mux.Handle("/", http.FileServer(http.FS(g.cfg.StaticFS)))
 	}
 	return mux
+}
+
+func routeStorageRequest(storageProxy, maintProxy, filesProxy *httputil.ReverseProxy) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case strings.HasPrefix(p, "/api/v1/storage/files/") || strings.HasPrefix(p, "/api/v1/storage/external/"):
+			filesProxy.ServeHTTP(w, r)
+		case p == "/api/v1/storage/locations" ||
+			strings.HasPrefix(p, "/api/v1/storage/locations/") ||
+			strings.HasPrefix(p, "/api/v1/storage/migrations/") ||
+			strings.HasPrefix(p, "/api/v1/storage/wipe/") ||
+			p == "/api/v1/storage/benchmarks" ||
+			p == "/api/v1/storage/volume-benchmarks":
+			maintProxy.ServeHTTP(w, r)
+		case strings.HasSuffix(p, "/scrub") ||
+			strings.HasSuffix(p, "/defrag") ||
+			strings.HasSuffix(p, "/balance") ||
+			strings.HasSuffix(p, "/dedup") ||
+			strings.HasSuffix(p, "/dedup/cancel") ||
+			strings.HasSuffix(p, "/smart") ||
+			strings.HasSuffix(p, "/benchmark") ||
+			strings.HasSuffix(p, "/secure-erase"):
+			maintProxy.ServeHTTP(w, r)
+		default:
+			storageProxy.ServeHTTP(w, r)
+		}
+	})
 }
 
 func newUnixReverseProxy(socketPath, unavailableMsg string) *httputil.ReverseProxy {
@@ -250,11 +313,18 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 	}
 	errPub := g.publicServer.Shutdown(ctx)
 	errInt := g.internalServer.Shutdown(ctx)
+	var errCLI error
+	if g.cliServer != nil {
+		errCLI = g.cliServer.Shutdown(ctx)
+	}
 	if errMux != nil {
 		return errMux
 	}
 	if errPub != nil {
 		return errPub
+	}
+	if errCLI != nil {
+		return errCLI
 	}
 	return errInt
 }
@@ -328,27 +398,40 @@ func (g *Gateway) withProxyIdentity(next http.Handler) http.Handler {
 		}
 		snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
 		clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
+		if clientIP == "" && isCLIPeerRequest(r) {
+			clientIP = "127.0.0.1"
+		}
 		if clientIP != "" {
 			r.Header.Set("X-PUQ-Client-IP", clientIP)
 			r.Header.Set("X-Forwarded-For", clientIP)
 		}
-		if g.systemClient != nil {
-			if tok := readSessionToken(r); tok != "" {
-				if vs := g.systemClient.ValidateSessionInfoWithIP(tok, clientIP); vs.Authenticated {
-					r.Header.Set("X-PUQ-User", vs.Username)
-					if vs.UID > 0 {
-						r.Header.Set("X-PUQ-UID", strconv.Itoa(vs.UID))
-					}
-					r.Header.Set("X-PUQ-Role", vs.Role)
-					if vs.IsAdmin {
-						r.Header.Set("X-PUQ-Is-Admin", "true")
-					} else {
-						r.Header.Set("X-PUQ-Is-Admin", "false")
-					}
-					if len(vs.Groups) > 0 {
-						r.Header.Set("X-PUQ-Groups", strings.Join(vs.Groups, ","))
-					}
-				}
+		var vs runtime.ValidatedSession
+		isPeerAuth := false
+		if tok := readSessionToken(r); tok != "" && g.systemClient != nil {
+			vs = g.systemClient.ValidateSessionInfoWithIP(tok, clientIP)
+		} else if peerVS, ok := cliPeerSessionFromContext(r.Context()); ok {
+			vs = peerVS
+			isPeerAuth = true
+		}
+		if vs.Authenticated {
+			if isPeerAuth {
+				r.Header.Set("X-PUQ-Auth-Source", "so_peercred")
+			}
+			r.Header.Set("X-PUQ-User", vs.Username)
+			if vs.UID > 0 {
+				r.Header.Set("X-PUQ-UID", strconv.Itoa(vs.UID))
+			}
+			r.Header.Set("X-PUQ-Role", vs.Role)
+			if vs.IsAdmin {
+				r.Header.Set("X-PUQ-Is-Admin", "true")
+			} else {
+				r.Header.Set("X-PUQ-Is-Admin", "false")
+			}
+			if len(vs.Groups) > 0 {
+				r.Header.Set("X-PUQ-Groups", strings.Join(vs.Groups, ","))
+			}
+			if len(vs.AllowedApps) > 0 {
+				r.Header.Set("X-PUQ-Allowed-Apps", strings.Join(vs.AllowedApps, ","))
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -357,9 +440,14 @@ func (g *Gateway) withProxyIdentity(next http.Handler) http.Handler {
 
 func (g *Gateway) requireSessionInfo(w http.ResponseWriter, r *http.Request, requirePasswordChanged bool) (runtime.ValidatedSession, bool) {
 	tok := readSessionToken(r)
-	snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
-	clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
-	vs := g.systemClient.ValidateSessionInfoWithIP(tok, clientIP)
+	var vs runtime.ValidatedSession
+	if tok != "" {
+		snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
+		clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
+		vs = g.systemClient.ValidateSessionInfoWithIP(tok, clientIP)
+	} else if peerVS, ok := cliPeerSessionFromContext(r.Context()); ok {
+		vs = peerVS
+	}
 	if !vs.Authenticated {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return runtime.ValidatedSession{}, false
@@ -396,10 +484,18 @@ func (g *Gateway) requireAnyAppAccess(w http.ResponseWriter, r *http.Request, ap
 }
 
 func (g *Gateway) handlePublicEvents(w http.ResponseWriter, r *http.Request) {
-	if _, ok := g.requireSessionInfo(w, r, false); !ok {
+	vs, ok := g.requireSessionInfo(w, r, false)
+	if !ok {
 		return
 	}
-	g.events.ServeSSE(w, r)
+	tok := readSessionToken(r)
+	snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
+	clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := g.startSessionWatchdog(tok, vs.Username, clientIP, "", cancel)
+	defer stop()
+	g.events.ServeSSE(w, r.WithContext(ctx))
 }
 
 func (g *Gateway) fetchCorePowerPreflight() storage.PowerPreflight {
@@ -575,8 +671,20 @@ func (g *Gateway) handlePublicAppProxy(appsProxy *httputil.ReverseProxy) http.Ha
 }
 
 func (g *Gateway) handleServiceLogsStream(w http.ResponseWriter, r *http.Request) {
-	if !g.requireAnyAppAccess(w, r, runtime.AppControlPanel, runtime.AppLogCenter) {
+	vs, ok := g.requireSessionInfo(w, r, false)
+	if !ok {
 		return
 	}
-	serveServiceLogsStream(w, r, g.supervisor)
+	if !vs.HasAnyApp(runtime.AppControlPanel, runtime.AppLogCenter) {
+		writeError(w, http.StatusForbidden, "insufficient application permissions")
+		return
+	}
+	tok := readSessionToken(r)
+	snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
+	clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := g.startSessionWatchdog(tok, vs.Username, clientIP, "", cancel)
+	defer stop()
+	serveServiceLogsStream(w, r.WithContext(ctx), g.supervisor)
 }

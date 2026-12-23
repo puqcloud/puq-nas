@@ -282,3 +282,22 @@ func TestManagerLifecycleHealthLogsAndCrashLoop(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateAndSortStartupPriorityOrder(t *testing.T) {
+	sorted, err := ValidateAndSort([]Manifest{
+		{ID: "storage-maint", Binary: "/bin/true", Stage: 2, StartupPriority: 90, Nice: 10, IOClass: "idle", IOPriority: 7, OOMScoreAdj: 500},
+		{ID: "files", Binary: "/bin/true", Stage: 2, StartupPriority: 40, Nice: 5, IOClass: "best-effort", IOPriority: 5, OOMScoreAdj: 100},
+		{ID: "logs", Binary: "/bin/true", Stage: 2, StartupPriority: 20, OOMScoreAdj: -200},
+		{ID: "storage", Binary: "/bin/true", Stage: 2, StartupPriority: 10, Critical: true, Nice: -5, IOClass: "best-effort", IOPriority: 0, OOMScoreAdj: -500},
+		{ID: "system", Binary: "/bin/true", Stage: 1, StartupPriority: 10, Critical: true},
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndSort: %v", err)
+	}
+	want := []string{"system", "storage", "logs", "files", "storage-maint"}
+	for i, id := range want {
+		if sorted[i].ID != id {
+			t.Fatalf("expected index %d to be %s, got %s", i, id, sorted[i].ID)
+		}
+	}
+}

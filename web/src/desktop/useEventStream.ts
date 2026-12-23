@@ -28,8 +28,10 @@ function ensureEventSource() {
     'sessions.changed',
     'user.preferences',
     'system.power',
+    'system.update',
     'apps.changed',
     'apps.progress',
+    'apps.tray.updated',
   ]) {
     es.addEventListener(evtType, (raw: MessageEvent) => {
       let parsed: unknown = null

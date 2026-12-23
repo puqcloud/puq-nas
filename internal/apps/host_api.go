@@ -119,6 +119,7 @@ func (s *HostAPIServer) withAuth(requiredPerm string, next http.HandlerFunc) htt
 }
 
 func (s *HostAPIServer) handleTrayInvalidate(w http.ResponseWriter, _ *http.Request) {
+	s.mgr.InvalidateTrayCache(s.appID)
 	s.mgr.PublishEvent("apps.tray.updated", map[string]string{"app_id": s.appID})
 	writeAppJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

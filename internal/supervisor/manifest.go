@@ -34,6 +34,13 @@ type Manifest struct {
 	RestartPolicy    string            `json:"restart_policy"`
 	Enabled          *bool             `json:"enabled,omitempty"`
 	MemlockUnlimited bool              `json:"memlock_unlimited,omitempty"`
+	StartupPriority  int               `json:"startup_priority,omitempty"`
+	Nice             int               `json:"nice,omitempty"`
+	IOClass          string            `json:"io_class,omitempty"`
+	IOPriority       int               `json:"io_priority,omitempty"`
+	OOMScoreAdj      int               `json:"oom_score_adj,omitempty"`
+	GOMEMLIMIT       string            `json:"gomemlimit,omitempty"`
+	MemoryLimitPct   int               `json:"memory_limit_pct,omitempty"`
 }
 
 // IsEnabled reports whether the manifest is enabled (defaults to true when omitted).
@@ -113,6 +120,21 @@ func ValidateAndSort(manifests []Manifest) ([]Manifest, error) {
 			enabled := true
 			m.Enabled = &enabled
 		}
+		if m.Nice < -20 || m.Nice > 19 {
+			return nil, fmt.Errorf("manifest %q has invalid nice %d (want -20..19)", m.ID, m.Nice)
+		}
+		m.IOClass = strings.ToLower(strings.TrimSpace(m.IOClass))
+		switch m.IOClass {
+		case "", "realtime", "best-effort", "idle":
+		default:
+			return nil, fmt.Errorf("manifest %q has invalid io_class %q", m.ID, m.IOClass)
+		}
+		if m.IOPriority < 0 || m.IOPriority > 7 {
+			return nil, fmt.Errorf("manifest %q has invalid io_priority %d (want 0..7)", m.ID, m.IOPriority)
+		}
+		if m.OOMScoreAdj < -1000 || m.OOMScoreAdj > 1000 {
+			return nil, fmt.Errorf("manifest %q has invalid oom_score_adj %d (want -1000..1000)", m.ID, m.OOMScoreAdj)
+		}
 		if _, dup := byID[m.ID]; dup {
 			return nil, fmt.Errorf("duplicate service manifest id %q", m.ID)
 		}
@@ -120,8 +142,14 @@ func ValidateAndSort(manifests []Manifest) ([]Manifest, error) {
 		inputOrder = append(inputOrder, m.ID)
 	}
 
+	inDegree := make(map[string]int, len(byID))
+	dependents := make(map[string][]string, len(byID))
+	for _, id := range inputOrder {
+		inDegree[id] = 0
+	}
 	for _, id := range inputOrder {
 		m := byID[id]
+		seenDep := make(map[string]bool, len(m.DependsOn))
 		for _, dep := range m.DependsOn {
 			if dep == id {
 				return nil, fmt.Errorf("service %q cannot depend on itself", id)
@@ -129,36 +157,53 @@ func ValidateAndSort(manifests []Manifest) ([]Manifest, error) {
 			if _, ok := byID[dep]; !ok {
 				return nil, fmt.Errorf("service %q depends on unknown service %q", id, dep)
 			}
-		}
-	}
-
-	state := make(map[string]int, len(byID)) // 0=unvisited, 1=visiting, 2=visited
-	ordered := make([]Manifest, 0, len(manifests))
-
-	var visit func(id string) error
-	visit = func(id string) error {
-		switch state[id] {
-		case 1:
-			return fmt.Errorf("dependency cycle involving service %q", id)
-		case 2:
-			return nil
-		}
-		state[id] = 1
-		m := byID[id]
-		for _, dep := range m.DependsOn {
-			if err := visit(dep); err != nil {
-				return err
+			if !seenDep[dep] {
+				seenDep[dep] = true
+				inDegree[id]++
+				dependents[dep] = append(dependents[dep], id)
 			}
 		}
-		state[id] = 2
-		ordered = append(ordered, m)
-		return nil
 	}
 
+	var ready []string
 	for _, id := range inputOrder {
-		if err := visit(id); err != nil {
-			return nil, err
+		if inDegree[id] == 0 {
+			ready = append(ready, id)
 		}
+	}
+	sortReady := func() {
+		sort.Slice(ready, func(i, j int) bool {
+			mi, mj := byID[ready[i]], byID[ready[j]]
+			if mi.Stage != mj.Stage {
+				return mi.Stage < mj.Stage
+			}
+			if mi.StartupPriority != mj.StartupPriority {
+				return mi.StartupPriority < mj.StartupPriority
+			}
+			return mi.ID < mj.ID
+		})
+	}
+
+	ordered := make([]Manifest, 0, len(manifests))
+	for len(ready) > 0 {
+		sortReady()
+		cur := ready[0]
+		ready = ready[1:]
+		ordered = append(ordered, byID[cur])
+		for _, nextID := range dependents[cur] {
+			inDegree[nextID]--
+			if inDegree[nextID] == 0 {
+				ready = append(ready, nextID)
+			}
+		}
+	}
+	if len(ordered) != len(manifests) {
+		for _, id := range inputOrder {
+			if inDegree[id] > 0 {
+				return nil, fmt.Errorf("dependency cycle involving service %q", id)
+			}
+		}
+		return nil, fmt.Errorf("dependency cycle detected")
 	}
 	return ordered, nil
 }

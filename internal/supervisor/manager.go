@@ -53,9 +53,14 @@ type ServiceStatus struct {
 	DependsOn    []string `json:"depends_on,omitempty"`
 	LastError    string   `json:"last_error,omitempty"`
 	HealthDetail string   `json:"health_detail,omitempty"`
-	RSSBytes     int64    `json:"rss_bytes"`
-	StartedAt    string   `json:"started_at,omitempty"`
-	UpdatedAt    string   `json:"updated_at"`
+	RSSBytes        int64    `json:"rss_bytes"`
+	StartupPriority int      `json:"startup_priority,omitempty"`
+	Nice            int      `json:"nice,omitempty"`
+	IOClass         string   `json:"io_class,omitempty"`
+	IOPriority      int      `json:"io_priority,omitempty"`
+	OOMScoreAdj     int      `json:"oom_score_adj,omitempty"`
+	StartedAt       string   `json:"started_at,omitempty"`
+	UpdatedAt       string   `json:"updated_at"`
 }
 
 type managedService struct {
@@ -329,11 +334,16 @@ func (m *Manager) snapshotLocked(ms *managedService) ServiceStatus {
 		UptimeSec:    uptime,
 		RestartCount: ms.restartCount,
 		DependsOn:    deps,
-		LastError:    ms.lastError,
-		HealthDetail: ms.healthDetail,
-		RSSBytes:     rss,
-		StartedAt:    startedAt,
-		UpdatedAt:    ms.updatedAt.UTC().Format(time.RFC3339),
+		LastError:       ms.lastError,
+		HealthDetail:    ms.healthDetail,
+		RSSBytes:        rss,
+		StartupPriority: ms.manifest.StartupPriority,
+		Nice:            ms.manifest.Nice,
+		IOClass:         ms.manifest.IOClass,
+		IOPriority:      ms.manifest.IOPriority,
+		OOMScoreAdj:     ms.manifest.OOMScoreAdj,
+		StartedAt:       startedAt,
+		UpdatedAt:       ms.updatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -384,13 +394,17 @@ func (m *Manager) superviseLoop(ms *managedService, stopCh <-chan struct{}, done
 		}
 
 		cmd := exec.Command(manifest.Binary, manifest.Args...)
-		if len(manifest.Env) > 0 || manifest.MemlockUnlimited {
+		gomemlimit := ResolveGOMEMLIMIT(manifest.GOMEMLIMIT, manifest.MemoryLimitPct)
+		if len(manifest.Env) > 0 || manifest.MemlockUnlimited || gomemlimit != "" {
 			env := os.Environ()
 			for k, v := range manifest.Env {
 				env = append(env, k+"="+v)
 			}
 			if manifest.MemlockUnlimited {
 				env = append(env, "PUQNAS_MEMLOCK_UNLIMITED=1")
+			}
+			if gomemlimit != "" {
+				env = append(env, "GOMEMLIMIT="+gomemlimit)
 			}
 			cmd.Env = env
 		}
@@ -418,6 +432,7 @@ func (m *Manager) superviseLoop(ms *managedService, stopCh <-chan struct{}, done
 		}
 
 		pid := cmd.Process.Pid
+		ApplyProcessPriority(pid, manifest.Nice, manifest.IOClass, manifest.IOPriority, manifest.OOMScoreAdj)
 		startedAt := time.Now().UTC()
 		ms.logs.Append("stdout", fmt.Sprintf("INFO supervisor started %s (pid=%d)", manifest.ID, pid))
 

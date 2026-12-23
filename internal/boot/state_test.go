@@ -37,11 +37,20 @@ func TestNextBootDecisionAndRollback(t *testing.T) {
 	}
 
 	// CommitHealthyBoot promotes slot-b when running on slot-b.
-	pending := StagePendingSlot(BootState{ActiveSlot: "slot-a"}, "slot-b", "0.2.0", "0.1.0-dev")
+	pending := StagePendingSlot(BootState{ActiveSlot: "slot-a", OSVersion: "0.1.0"}, "slot-b", "0.2.0", "0.1.0-dev")
+	if pending.OSVersion != "0.1.0" || pending.PendingVersion != "0.2.0" {
+		t.Fatalf("StagePendingSlot should preserve active OSVersion and set PendingVersion, got %+v", pending)
+	}
 	pending.BootAttempts = 1
 	committed, changed := CommitHealthyBoot(pending, "slot-b")
-	if !changed || committed.ActiveSlot != "slot-b" || committed.PendingSlot != "" || committed.BootAttempts != 0 {
+	if !changed || committed.ActiveSlot != "slot-b" || committed.PendingSlot != "" || committed.PendingVersion != "" || committed.OSVersion != "0.2.0" || committed.BootAttempts != 0 {
 		t.Fatalf("expected commit to slot-b: changed=%v committed=%+v", changed, committed)
+	}
+
+	// ClearPendingSlot discards staged update cleanly.
+	cleared := ClearPendingSlot(pending)
+	if cleared.PendingSlot != "" || cleared.PendingVersion != "" || cleared.BootAttempts != 0 || cleared.OSVersion != "0.1.0" {
+		t.Fatalf("unexpected ClearPendingSlot result: %+v", cleared)
 	}
 }
 

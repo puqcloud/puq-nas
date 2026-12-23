@@ -51,6 +51,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/apps/seeds", s.handleSeedsList)
 	s.mux.HandleFunc("GET /api/v1/apps/catalog", s.handleCatalogList)
 	s.mux.HandleFunc("GET /api/v1/apps/catalog/{id}/icon", s.handleCatalogIcon)
+	s.mux.HandleFunc("GET /api/v1/apps/catalog/{id}/eula", s.handleCatalogEULA)
+	s.mux.HandleFunc("GET /api/v1/apps/licenses", s.handleLicensesList)
+	s.mux.HandleFunc("POST /api/v1/apps/licenses/accept", s.handleLicenseAccept)
 	s.mux.HandleFunc("GET /api/v1/apps/settings", s.handleSettingsGet)
 	s.mux.HandleFunc("PUT /api/v1/apps/settings", s.handleSettingsPut)
 	s.mux.HandleFunc("GET /api/v1/apps/images", s.handleImagesList)
@@ -61,13 +64,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/apps/operations", s.handleAppOperationsList)
 	s.mux.HandleFunc("GET /api/v1/apps", s.handleAppsList)
 	s.mux.HandleFunc("POST /api/v1/apps/install", s.handleAppInstall)
+	s.mux.HandleFunc("POST /api/v1/apps/update-all", s.handleAppsUpdateAll)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/operation", s.handleAppOperationGet)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/icon", s.handleAppIcon)
+	s.mux.HandleFunc("GET /api/v1/apps/{id}/tray-icon", s.handleAppTrayIcon)
+	s.mux.HandleFunc("GET /api/v1/desktop/tray", s.handleDesktopTrayGet)
+	s.mux.HandleFunc("POST /api/v1/desktop/tray/{id}/action", s.handleDesktopTrayAction)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/preferences", s.handleAppPreferences)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/start", s.handleAppStart)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/stop", s.handleAppStop)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/restart", s.handleAppRestart)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/repair", s.handleAppRepair)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/update", s.handleAppUpdate)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/ports", s.handleAppPorts)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/gpus", s.handleAppGPUsPut)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/instances", s.handleAppInstancesList)
@@ -83,10 +91,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /internal/v1/engine/reconcile", s.handleInternalEngineReconcile)
 	s.mux.HandleFunc("GET /internal/v1/engine/startup-status", s.handleInternalStartupStatus)
 	s.mux.HandleFunc("POST /internal/v1/apps/images/prune", s.handleInternalImagesPrune)
+	s.mux.HandleFunc("POST /internal/v1/docker/images/prune", s.handleInternalDockerImagesPrune)
+	s.mux.HandleFunc("POST /internal/v1/docker/volumes/quota/trim", s.handleInternalDockerQuotaVolumesTrim)
+	s.mux.HandleFunc("POST /internal/v1/apps/auto-update", s.handleInternalAutoUpdate)
 	s.mux.HandleFunc("DELETE /internal/v1/apps/users/{username}", s.handleInternalUserDelete)
 
 	s.mux.HandleFunc("/app/{id}", s.handleAppProxy)
 	s.mux.HandleFunc("/app/{id}/", s.handleAppProxy)
+	s.registerContainerManagerRoutes()
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -138,14 +150,16 @@ func (s *Server) handleCatalogList(w http.ResponseWriter, r *http.Request) {
 	if !requireAppCenterOrAdmin(w, r) {
 		return
 	}
-	writeAppJSON(w, http.StatusOK, map[string]any{"packages": s.mgr.ListCatalog(r.Context())})
+	q := r.URL.Query().Get("refresh")
+	force := q == "1" || strings.EqualFold(q, "true")
+	writeAppJSON(w, http.StatusOK, map[string]any{"packages": s.mgr.ListCatalogWithRefresh(r.Context(), force)})
 }
 
 func (s *Server) handleCatalogIcon(w http.ResponseWriter, r *http.Request) {
 	if !requireAppCenterOrAdmin(w, r) {
 		return
 	}
-	data, mediaType, err := s.mgr.GetCatalogIcon(r.PathValue("id"), r.URL.Query().Get("window"))
+	data, mediaType, err := s.mgr.GetCatalogIcon(r.Context(), r.PathValue("id"), r.URL.Query().Get("window"))
 	if err != nil {
 		writeAppError(w, http.StatusNotFound, "icon not found")
 		return
@@ -163,6 +177,73 @@ func (s *Server) handleAppIcon(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeIconResponse(w, data, mediaType)
+}
+
+func (s *Server) handleAppTrayIcon(w http.ResponseWriter, r *http.Request) {
+	if !requireAppCenterOrAdmin(w, r) {
+		return
+	}
+	iconID := strings.TrimSpace(r.URL.Query().Get("icon"))
+	data, mediaType, err := s.mgr.GetAppTrayIcon(r.PathValue("id"), iconID)
+	if err != nil {
+		writeAppError(w, http.StatusNotFound, "tray icon not found")
+		return
+	}
+	writeIconResponse(w, data, mediaType)
+}
+
+func (s *Server) trayUserFromRequest(r *http.Request) trayUserContext {
+	username := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
+	role := strings.TrimSpace(r.Header.Get("X-PUQ-Role"))
+	if role == "" {
+		if r.Header.Get("X-PUQ-Is-Admin") == "true" {
+			role = "admin"
+		} else {
+			role = "user"
+		}
+	}
+	return trayUserContext{
+		Username:     username,
+		UID:          strings.TrimSpace(r.Header.Get("X-PUQ-UID")),
+		GID:          strings.TrimSpace(r.Header.Get("X-PUQ-GID")),
+		Groups:       strings.TrimSpace(r.Header.Get("X-PUQ-Groups")),
+		Role:         role,
+		IsAdmin:      r.Header.Get("X-PUQ-Is-Admin") == "true",
+		AppEndpoints: strings.TrimSpace(r.Header.Get("X-PUQ-App-Endpoints")),
+		LegacyUser:   r.Header.Get("X-PUQ-App-Legacy-User") == "true",
+		Theme:        s.mgr.ResolveUserTheme(username),
+		Language:     s.mgr.ResolveUserLanguage(username),
+	}
+}
+
+func (s *Server) handleDesktopTrayGet(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
+		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	items := s.mgr.GetDesktopTray(r.Context(), s.trayUserFromRequest(r))
+	writeAppJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleDesktopTrayAction(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
+		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var body struct {
+		ActionID string         `json:"action_id"`
+		Payload  map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil || strings.TrimSpace(body.ActionID) == "" {
+		writeAppError(w, http.StatusBadRequest, "action_id is required")
+		return
+	}
+	res, err := s.mgr.InvokeDesktopTrayAction(r.Context(), r.PathValue("id"), strings.TrimSpace(body.ActionID), body.Payload, s.trayUserFromRequest(r))
+	if err != nil {
+		writeAppServiceError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, res)
 }
 
 func writeIconResponse(w http.ResponseWriter, data []byte, mediaType string) {
@@ -317,6 +398,33 @@ func (s *Server) handleImagesPrune(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInternalImagesPrune(w http.ResponseWriter, r *http.Request) {
 	res, err := s.mgr.PruneUnusedAppImages(r.Context())
+	if err != nil {
+		writeAppError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleInternalDockerImagesPrune(w http.ResponseWriter, r *http.Request) {
+	res, err := s.mgr.PruneUserImages(r.Context(), "scheduler")
+	if err != nil {
+		writeAppError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{
+		"deleted_count":   len(res.ImagesDeleted),
+		"reclaimed_bytes": res.SpaceReclaimed,
+	})
+}
+
+func (s *Server) handleInternalDockerQuotaVolumesTrim(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TargetID string `json:"target_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&body)
+	}
+	res, err := s.mgr.TrimQuotaVolumesBatch(r.Context(), body.TargetID, "scheduler", nil)
 	if err != nil {
 		writeAppError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -497,6 +605,7 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		if meta := r.FormValue("options"); meta != "" {
 			_ = json.Unmarshal([]byte(meta), &req)
 		}
+		req.ClientIP = strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
 		app, err := s.mgr.InstallArchive(r.Context(), archiveBytes, actor, req)
 		if err != nil {
 			writeAppError(w, http.StatusBadRequest, err.Error())
@@ -511,11 +620,16 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, http.StatusBadRequest, "invalid install request")
 		return
 	}
-	if strings.TrimSpace(req.SeedID) == "" {
-		writeAppError(w, http.StatusBadRequest, "seed_id or multipart package is required")
+	req.ClientIP = strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
+	targetID := strings.TrimSpace(req.CatalogID)
+	if targetID == "" {
+		targetID = strings.TrimSpace(req.SeedID)
+	}
+	if targetID == "" {
+		writeAppError(w, http.StatusBadRequest, "catalog_id or multipart package is required")
 		return
 	}
-	app, err := s.mgr.InstallSeedApp(r.Context(), req.SeedID, actor, req)
+	app, err := s.mgr.InstallCatalogApp(r.Context(), targetID, actor, req)
 	if err != nil {
 		writeAppError(w, http.StatusBadRequest, err.Error())
 		return
@@ -557,6 +671,104 @@ func (s *Server) handleAppRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAppJSON(w, http.StatusOK, app)
+}
+
+func (s *Server) handleCatalogEULA(w http.ResponseWriter, r *http.Request) {
+	if !requireAppCenterOrAdmin(w, r) {
+		return
+	}
+	res, err := s.mgr.GetCatalogEULA(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeAppServiceError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleLicensesList(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	list, err := s.mgr.ListAcceptedLicenses()
+	if err != nil {
+		writeAppError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"licenses": list})
+}
+
+func (s *Server) handleLicenseAccept(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body struct {
+		PackageID   string `json:"package_id"`
+		PackageName string `json:"package_name"`
+		Version     string `json:"version"`
+		SPDX        string `json:"spdx"`
+		EULAText    string `json:"eula_text"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid license acceptance payload")
+		return
+	}
+	actor := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
+	clientIP := strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
+	rec, err := s.mgr.AcceptAppLicense(body.PackageID, body.PackageName, body.Version, body.SPDX, body.EULAText, actor, clientIP)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body struct {
+		AcceptEULA bool `json:"accept_eula"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body)
+	actor := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
+	clientIP := strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
+	app, err := s.mgr.UpdateApp(r.Context(), r.PathValue("id"), actor, clientIP, body.AcceptEULA, false)
+	if err != nil {
+		writeAppServiceError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, app)
+}
+
+func (s *Server) handleAppsUpdateAll(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body struct {
+		AppIDs     []string `json:"app_ids"`
+		AcceptEULA bool     `json:"accept_eula"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body)
+	actor := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
+	clientIP := strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
+	updated, err := s.mgr.UpdateAllApps(r.Context(), body.AppIDs, actor, clientIP, body.AcceptEULA)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"updated": updated})
+}
+
+func (s *Server) handleInternalAutoUpdate(w http.ResponseWriter, r *http.Request) {
+	summary, err := s.mgr.RunScheduledAutoUpdate(r.Context())
+	if err != nil {
+		writeAppJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":   err.Error(),
+			"summary": summary,
+		})
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]string{"summary": summary})
 }
 
 func (s *Server) handleAppRepair(w http.ResponseWriter, r *http.Request) {

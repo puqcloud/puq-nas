@@ -28,6 +28,9 @@ func main() {
 	sock := flag.String("sock", jobs.DefaultJobsSocket, "Unix domain socket path for jobs service")
 	systemSock := flag.String("system-sock", runtime.DefaultSystemSocket, "System service Unix socket path")
 	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage service Unix socket path")
+	storageMaintSock := flag.String("storage-maint-sock", "/run/puqnas/sockets/storage-maint.sock", "Storage Maintenance service Unix socket path")
+	filesSock := flag.String("files-sock", "/run/puqnas/sockets/files.sock", "Files & Discovery service Unix socket path")
+	logsSock := flag.String("logs-sock", "/run/puqnas/sockets/logs.sock", "Log Center service Unix socket path")
 	appsSock := flag.String("apps-sock", "/run/puqnas/sockets/apps.sock", "Apps service Unix socket path")
 	gatewaySock := flag.String("gateway-sock", "/run/puqnas/sockets/gateway.sock", "Gateway Unix socket path for SSE events")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
@@ -45,6 +48,9 @@ func main() {
 		gwClient = svc.NewUnixHTTPClient(*gatewaySock, 2*time.Second)
 	}
 	storageClient := svc.NewUnixHTTPClient(*storageSock, 30*time.Minute)
+	maintClient := svc.NewUnixHTTPClient(*storageMaintSock, 30*time.Minute)
+	filesClient := svc.NewUnixHTTPClient(*filesSock, 30*time.Minute)
+	logsClient := svc.NewUnixHTTPClient(*logsSock, 30*time.Minute)
 	appsClient := svc.NewUnixHTTPClient(*appsSock, 5*time.Minute)
 
 	runner := func(ctx context.Context, job jobs.Job, update jobs.ProgressFunc) error {
@@ -55,8 +61,7 @@ func main() {
 			return nil
 		case "auto_replace":
 			return callStorageInternal(ctx, storageClient, "/internal/v1/storage/auto-replace", nil)
-		case "pool_scrub", "volume_scrub", "volume_defrag", "pool_repair", "cache_repair",
-			"recycle_bin_cleanup", "file_service_control", "log_rotation", "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim":
+		case "pool_repair", "cache_repair", "file_service_control":
 			payload := map[string]any{
 				"job_id":  job.ID,
 				"type":    job.Type,
@@ -64,6 +69,30 @@ func main() {
 				"payload": job.Payload,
 			}
 			return callStorageInternal(ctx, storageClient, "/internal/v1/storage/jobs/run", payload)
+		case "pool_scrub", "volume_scrub", "volume_defrag", "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim":
+			payload := map[string]any{
+				"job_id":  job.ID,
+				"type":    job.Type,
+				"target":  job.Target,
+				"payload": job.Payload,
+			}
+			return callStorageInternal(ctx, maintClient, "/internal/v1/storage/jobs/run", payload)
+		case "recycle_bin_cleanup":
+			payload := map[string]any{
+				"job_id":  job.ID,
+				"type":    job.Type,
+				"target":  job.Target,
+				"payload": job.Payload,
+			}
+			return callStorageInternal(ctx, filesClient, "/internal/v1/storage/jobs/run", payload)
+		case "log_rotation":
+			payload := map[string]any{
+				"job_id":  job.ID,
+				"type":    job.Type,
+				"target":  job.Target,
+				"payload": job.Payload,
+			}
+			return callStorageInternal(ctx, logsClient, "/internal/v1/storage/jobs/run", payload)
 		default:
 			return fmt.Errorf("unsupported job type %q", job.Type)
 		}
@@ -99,7 +128,7 @@ func main() {
 		sysVault = runtime.NewSystemClient(*systemSock)
 		systemClient = svc.NewUnixHTTPClient(*systemSock, 2*time.Minute)
 	}
-	scheduler := jobs.NewScheduler(sysVault, jobs.NewHTTPStorageBridge(storageClient), onEvent)
+	scheduler := jobs.NewScheduler(sysVault, jobs.NewMultiStorageBridge(storageClient, maintClient, filesClient, logsClient), onEvent)
 	scheduler.SetAppsBridge(jobs.NewHTTPAppsBridge(appsClient))
 	if systemClient != nil {
 		scheduler.SetSystemBridge(jobs.NewHTTPSystemBridge(systemClient))

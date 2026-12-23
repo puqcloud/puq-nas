@@ -4374,7 +4374,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="flex flex-wrap gap-4 font-mono text-[11px] text-slate-400">
               <span>Speed: {{ wj.speed_mbps.toFixed(1) }} MB/s</span>
-              <span v-if="wj.status === 'running' && wj.eta_sec > 0">ETA: {{ Math.floor(wj.eta_sec / 60) }}m {{ wj.eta_sec % 60 }}s</span>
+              <span v-if="wj.status === 'running' && wj.eta_sec > 0">ETA: {{ Math.floor(Math.max(0, Math.floor(wj.eta_sec)) / 60) }}m {{ Math.max(0, Math.floor(wj.eta_sec)) % 60 }}s</span>
               <span v-if="wj.verified" class="text-emerald-300">Verified</span>
               <span v-if="wj.error" class="text-rose-300">{{ wj.error }}</span>
             </div>

@@ -496,7 +496,7 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 		}
 
-		isAppIconRoute := strings.HasPrefix(r.URL.Path, "/api/v1/apps/") && strings.HasSuffix(r.URL.Path, "/icon")
+		isAppIconRoute := strings.HasPrefix(r.URL.Path, "/api/v1/apps/") && (strings.HasSuffix(r.URL.Path, "/icon") || strings.HasSuffix(r.URL.Path, "/tray-icon") || strings.Contains(r.URL.Path, "/tray-icon/"))
 		if snap.EnableCSPHeader && !isAppIconRoute {
 			csp := fmt.Sprintf(
 				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors %s",

@@ -76,7 +76,25 @@ const onlineChecking = ref(false)
 const onlineError = ref<string | null>(null)
 const showReleaseNotes = ref(false)
 const confirmOnlineOS = ref(false)
+const confirmClearPending = ref(false)
+const clearingPending = ref(false)
+const clearPendingMsg = ref<string | null>(null)
 let unsubUpdateEvent: (() => void) | null = null
+let onlinePollTimer: number | null = null
+
+function startOnlinePolling() {
+  if (onlinePollTimer !== null) return
+  onlinePollTimer = window.setInterval(() => {
+    void fetchOnlineUpdate(true)
+  }, 1000)
+}
+
+function stopOnlinePolling() {
+  if (onlinePollTimer !== null) {
+    window.clearInterval(onlinePollTimer)
+    onlinePollTimer = null
+  }
+}
 
 const storageDisks = ref<StorageDiskView[]>([])
 const storageOverview = ref<StorageOverview | null>(null)
@@ -181,6 +199,7 @@ interface ServiceLogEntry {
 
 const servicesMode = ref<'supervised' | 'standalone'>('standalone')
 const servicesList = ref<SupervisedServiceStatus[]>([])
+const servicesFetchedAtMs = ref(Date.now())
 const servicesLoading = ref(false)
 const servicesErr = ref<string | null>(null)
 const servicesNotice = ref<string | null>(null)
@@ -297,6 +316,7 @@ async function fetchServices(quiet = false) {
     }
     servicesMode.value = (payload as { mode?: 'supervised' | 'standalone' }).mode || 'standalone'
     servicesList.value = (payload as { services?: SupervisedServiceStatus[] }).services || []
+    servicesFetchedAtMs.value = Date.now()
   } catch (err) {
     servicesErr.value = err instanceof Error ? err.message : 'Failed to load services'
   } finally {
@@ -489,6 +509,12 @@ function formatUptime(secs: number): string {
   return `${m}m ${s % 60}s`
 }
 
+function liveServiceUptimeSec(svc: SupervisedServiceStatus): number {
+  if (!svc.pid || svc.state !== 'running') return Math.max(0, svc.uptime_sec || 0)
+  const delta = Math.max(0, Math.floor((liveTickNowMs.value - servicesFetchedAtMs.value) / 1000))
+  return Math.max(0, (svc.uptime_sec || 0) + delta)
+}
+
 function formatSize(bytes: number): string {
   const gib = 1024 * 1024 * 1024
   if (bytes < gib) return `${Math.round(bytes / (1024 * 1024))} MiB`
@@ -523,16 +549,27 @@ async function applyBootUSBUpdate() {
   }
 }
 
-async function fetchOnlineUpdate() {
-  onlineLoading.value = true
+async function fetchOnlineUpdate(silent = false) {
+  if (!silent) onlineLoading.value = true
   try {
     const res = await fetch('/api/v1/system/update/online')
     if (!res.ok) return
-    onlineUpdate.value = (await res.json()) as OnlineUpdateStatus
+    const st = (await res.json()) as OnlineUpdateStatus
+    const prevState = onlineUpdate.value?.download?.state
+    onlineUpdate.value = st
+    const dlState = st.download?.state
+    if (dlState === 'downloading' || dlState === 'verifying' || dlState === 'staging') {
+      startOnlinePolling()
+    } else {
+      stopOnlinePolling()
+      if (prevState && prevState !== 'completed' && dlState === 'completed') {
+        emit('refresh')
+      }
+    }
   } catch {
     // Ignore transient failure.
   } finally {
-    onlineLoading.value = false
+    if (!silent) onlineLoading.value = false
   }
 }
 
@@ -574,11 +611,13 @@ async function checkOnlineUpdateNow() {
 async function downloadAndStageOS() {
   onlineError.value = null
   confirmOnlineOS.value = false
+  clearPendingMsg.value = null
   try {
     const res = await fetch('/api/v1/system/update/online/download-os', { method: 'POST' })
     const payload = await res.json()
     if (!res.ok) throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
     onlineUpdate.value = payload as OnlineUpdateStatus
+    startOnlinePolling()
   } catch (err) {
     onlineError.value = err instanceof Error ? err.message : 'Failed to start OS download'
   }
@@ -591,8 +630,28 @@ async function downloadAndFlashBootUSB() {
     const payload = await res.json()
     if (!res.ok) throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
     onlineUpdate.value = payload as OnlineUpdateStatus
+    startOnlinePolling()
   } catch (err) {
     onlineError.value = err instanceof Error ? err.message : 'Failed to start Boot USB download'
+  }
+}
+
+async function clearPendingSlot() {
+  clearingPending.value = true
+  onlineError.value = null
+  clearPendingMsg.value = null
+  try {
+    const res = await fetch('/api/v1/system/update/pending', { method: 'DELETE' })
+    const payload = (await res.json()) as { error?: string; online?: OnlineUpdateStatus }
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    if (payload.online) onlineUpdate.value = payload.online
+    confirmClearPending.value = false
+    clearPendingMsg.value = 'Pending slot cleared. No update will be applied on reboot.'
+    emit('refresh')
+  } catch (err) {
+    onlineError.value = err instanceof Error ? err.message : 'Failed to clear pending slot'
+  } finally {
+    clearingPending.value = false
   }
 }
 
@@ -639,6 +698,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopServicesPolling()
   stopInfoPolling()
+  stopOnlinePolling()
   if (unsubUpdateEvent) {
     unsubUpdateEvent()
     unsubUpdateEvent = null
@@ -981,7 +1041,44 @@ onBeforeUnmount(() => {
             </div>
             <div class="flex justify-between"><span class="text-slate-400">Running Slot</span><span class="font-mono text-sky-300">{{ state.running_slot }}</span></div>
             <div class="flex justify-between"><span class="text-slate-400">Active Slot</span><span class="font-mono">{{ state.active_slot }}</span></div>
-            <div class="flex justify-between"><span class="text-slate-400">Pending Slot</span><span class="font-mono text-amber-300">{{ state.pending_slot || 'none' }}</span></div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">Pending Slot</span>
+              <div class="flex items-center gap-2">
+                <span v-if="state.pending_slot" class="font-mono text-amber-300">
+                  {{ state.pending_slot }}<template v-if="state.pending_version || onlineUpdate?.pending_version"> (v{{ state.pending_version || onlineUpdate?.pending_version }})</template>
+                </span>
+                <span v-else class="font-mono text-slate-500">none</span>
+                <template v-if="state.pending_slot">
+                  <button
+                    v-if="!confirmClearPending"
+                    type="button"
+                    class="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/20"
+                    @click="confirmClearPending = true"
+                  >
+                    Clear Pending
+                  </button>
+                  <template v-else>
+                    <button
+                      type="button"
+                      :disabled="clearingPending"
+                      class="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                      @click="clearPendingSlot"
+                    >
+                      {{ clearingPending ? 'Clearing...' : 'Confirm' }}
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="clearingPending"
+                      class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                      @click="confirmClearPending = false"
+                    >
+                      Cancel
+                    </button>
+                  </template>
+                </template>
+              </div>
+            </div>
+            <div v-if="clearPendingMsg" class="text-[11px] text-emerald-300 pt-1">{{ clearPendingMsg }}</div>
           </div>
           <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-1.5">
             <div class="font-semibold text-slate-200">Installed Versions</div>
@@ -1069,7 +1166,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <pre v-if="showReleaseNotes && onlineUpdate.latest.changelog" class="rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-300 whitespace-pre-wrap font-sans">{{ onlineUpdate.latest.changelog }}</pre>
+            <pre v-if="showReleaseNotes && onlineUpdate.latest.changelog" class="max-h-64 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-300 whitespace-pre-wrap font-sans">{{ onlineUpdate.latest.changelog }}</pre>
 
             <div
               v-if="onlineUpdate.download && (onlineUpdate.download.state === 'downloading' || onlineUpdate.download.state === 'verifying' || onlineUpdate.download.state === 'staging')"
@@ -1083,7 +1180,10 @@ onBeforeUnmount(() => {
                   <span class="font-mono text-slate-300">
                     {{ onlineUpdate.download.percent }}% &middot; {{ (onlineUpdate.download.downloaded_bytes / (1024 * 1024)).toFixed(1) }} / {{ (onlineUpdate.download.total_bytes / (1024 * 1024)).toFixed(1) }} MiB
                     <template v-if="onlineUpdate.download.speed_bps > 0">
-                      &middot; {{ (onlineUpdate.download.speed_bps / (1024 * 1024)).toFixed(1) }} MB/s
+                      &middot; {{ (onlineUpdate.download.speed_bps / (1024 * 1024)).toFixed(2) }} MB/s
+                    </template>
+                    <template v-if="onlineUpdate.download.eta_sec > 0">
+                      &middot; ETA {{ Math.floor(Math.max(0, Math.floor(onlineUpdate.download.eta_sec)) / 60) }}m {{ Math.max(0, Math.floor(onlineUpdate.download.eta_sec)) % 60 }}s
                     </template>
                   </span>
                   <button type="button" class="text-rose-300 hover:text-rose-200" title="Cancel download" @click="cancelOnlineDownload">
@@ -1322,7 +1422,7 @@ onBeforeUnmount(() => {
 
             <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-slate-800/70 pt-1 text-[11px] text-slate-400">
               <span>PID: <span class="font-mono text-slate-200">{{ svc.pid || '-' }}</span></span>
-              <span>Uptime: <span class="font-mono text-slate-200">{{ svc.pid ? formatUptime(svc.uptime_sec) : '-' }}</span></span>
+              <span>Uptime: <span class="font-mono text-slate-200">{{ svc.pid ? formatUptime(liveServiceUptimeSec(svc)) : '-' }}</span></span>
               <span>Memory: <span class="font-mono text-slate-200">{{ svc.rss_bytes > 0 ? formatSize(svc.rss_bytes) : '-' }}</span></span>
               <span>Restarts: <span class="font-mono text-slate-200">{{ svc.restart_count }}</span></span>
               <span>Version: <span class="font-mono text-sky-300">{{ svc.version || state.os_version }}</span></span>

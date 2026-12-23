@@ -39,9 +39,14 @@ const (
 
 // PackageSource configures an external HTTPS package repository in App Center Settings.
 type PackageSource struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Enabled *bool  `json:"enabled,omitempty"`
+}
+
+func isPackageSourceEnabled(src PackageSource) bool {
+	return src.Enabled == nil || *src.Enabled
 }
 
 // AppsConfig stores Docker engine volume selection and App Center settings in vault.luks.
@@ -54,6 +59,7 @@ type AppsConfig struct {
 	NotifyEmail            bool              `json:"notify_email"`
 	NotifyDesktop          bool              `json:"notify_desktop"`
 	ShowBetaPackages       bool              `json:"show_beta_packages"`
+	DeveloperMode          bool              `json:"developer_mode"`
 	AutoUpdateEnabled      bool              `json:"auto_update_enabled"`
 	AutoUpdatePolicy       string            `json:"auto_update_policy,omitempty"` // "important" | "all" | "selected"
 	PackageAutoUpdate      map[string]string `json:"package_auto_update,omitempty"`
@@ -86,6 +92,7 @@ type InstalledApp struct {
 	IdleSleepMinutes *int                         `json:"idle_sleep_minutes,omitempty"`
 	SeededWindowIDs  []string                     `json:"seeded_window_ids,omitempty"`
 	Source           string                       `json:"source,omitempty"`
+	SourceType       string                       `json:"source_type,omitempty"`
 	InstalledAt     string                       `json:"installed_at"`
 	UpdatedAt       string                       `json:"updated_at"`
 	LastError       string                       `json:"last_error,omitempty"`
@@ -118,6 +125,7 @@ type PublicAppView struct {
 	ReleaseNotes    []string                `json:"release_notes,omitempty"`
 	Beta            bool                    `json:"beta,omitempty"`
 	Source          string                  `json:"source,omitempty"`
+	SourceType      string                  `json:"source_type,omitempty"`
 	InstalledAt     string                  `json:"installed_at"`
 	LastError       string                  `json:"last_error,omitempty"`
 	DataMissing     bool                    `json:"data_missing"`
@@ -137,30 +145,37 @@ type SeedAppInfo struct {
 
 // CatalogAppInfo describes an available package in App Center catalogs (official/beta/community).
 type CatalogAppInfo struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Version          string            `json:"version"`
-	Category         string            `json:"category"`
-	Developer        string            `json:"developer"`
-	Description      string            `json:"description"`
-	Source           string            `json:"source"`
-	Beta             bool              `json:"beta"`
-	ReleaseNotes     []string          `json:"release_notes,omitempty"`
-	HasIcon          bool              `json:"has_icon"`
-	IconURL          string            `json:"icon_url,omitempty"`
-	Installed        bool              `json:"installed"`
-	InstalledVersion string            `json:"installed_version,omitempty"`
-	UpdateAvailable  bool              `json:"update_available"`
-	DockerAccess     string            `json:"docker_access"`
-	Windows          []WindowSpec      `json:"windows"`
-	StorageSlots     []StorageSlotSpec `json:"storage_slots,omitempty"`
-	Ports            []PortSpec        `json:"ports,omitempty"`
-	ConfigSchema     []ConfigFieldSpec `json:"config_schema,omitempty"`
-	License          *LicenseSpec      `json:"license,omitempty"`
+	ID                       string            `json:"id"`
+	Name                     string            `json:"name"`
+	Version                  string            `json:"version"`
+	Category                 string            `json:"category"`
+	Developer                string            `json:"developer"`
+	Description              string            `json:"description"`
+	Source                   string            `json:"source"`
+	SourceType               string            `json:"source_type,omitempty"`
+	RepositoryChannel        string            `json:"repository_channel,omitempty"`
+	Beta                     bool              `json:"beta"`
+	ImportantUpdate          bool              `json:"important_update,omitempty"`
+	ReleaseNotes             []string          `json:"release_notes,omitempty"`
+	HasIcon                  bool              `json:"has_icon"`
+	IconURL                  string            `json:"icon_url,omitempty"`
+	Installed                bool              `json:"installed"`
+	InstalledVersion         string            `json:"installed_version,omitempty"`
+	UpdateAvailable          bool              `json:"update_available"`
+	ImportantUpdateAvailable bool              `json:"important_update_available,omitempty"`
+	DockerAccess             string            `json:"docker_access"`
+	Windows                  []WindowSpec      `json:"windows"`
+	StorageSlots             []StorageSlotSpec `json:"storage_slots,omitempty"`
+	Ports                    []PortSpec        `json:"ports,omitempty"`
+	ConfigSchema             []ConfigFieldSpec `json:"config_schema,omitempty"`
+	License                  *LicenseSpec      `json:"license,omitempty"`
+	EULASHA256               string            `json:"eula_sha256,omitempty"`
+	LicenseAccepted          bool              `json:"license_accepted,omitempty"`
 }
 
-// InstallRequest configures installation of a seed or uploaded .puqapp.
+// InstallRequest configures installation of a catalog, seed, or uploaded .puqapp.
 type InstallRequest struct {
+	CatalogID       string            `json:"catalog_id,omitempty"`
 	SeedID          string            `json:"seed_id,omitempty"`
 	SlotVolumeIDs   map[string]string `json:"slot_volume_ids,omitempty"`
 	Ports           map[string]int    `json:"ports,omitempty"`
@@ -169,6 +184,8 @@ type InstallRequest struct {
 	WindowOpenModes map[string]string `json:"window_open_modes,omitempty"`
 	RunAfterInstall *bool             `json:"run_after_install,omitempty"`
 	ConfirmPassword string            `json:"confirm_password,omitempty"`
+	AcceptEULA      bool              `json:"accept_eula,omitempty"`
+	ClientIP        string            `json:"-"`
 }
 
 type activeAppRuntime struct {
@@ -195,10 +212,33 @@ type Manager struct {
 	userInstances map[string]*userInstanceRuntime
 	instLockMu    sync.Mutex
 	instLocks     map[string]*sync.Mutex
-	opsMu         sync.RWMutex
-	ops           map[string]AppOperationProgress
-	opsLastEmit   map[string]time.Time
-	reaperStop    chan struct{}
+	opsMu              sync.RWMutex
+	ops                map[string]AppOperationProgress
+	opsLastEmit        map[string]time.Time
+	catalogMu          sync.RWMutex
+	catalogHTTP        *http.Client
+	officialCatalogURL string
+	devCatalogURL      string
+	catalogCache       map[string]cachedCatalogSource
+	catalogIconCache   map[string]AppIconAsset
+	trayCacheMu        sync.RWMutex
+	trayCache          map[string]cachedTrayEntry
+	licenseMu          sync.Mutex
+	reaperStop         chan struct{}
+
+	cmMu         sync.RWMutex
+	cmLoaded     bool
+	cmProjects   map[string]*CMProject
+	cmRegistries []CMRegistry
+	cmVDisks     map[string]*CMQuotaVolume
+	cmSettings   CMSettings
+	cmLogs       []CMLogEntry
+
+	cmOpsMu sync.RWMutex
+	cmOps   map[string]*cmOperationState
+
+	cmStatsCacheMu sync.Mutex
+	cmStatsCache   map[string]cachedCMStats
 }
 
 // NewManager creates an apps Manager.
@@ -239,8 +279,11 @@ func NewManager(systemSock, storageSock, gatewaySock, runBaseDir, seedDir string
 		runtimes:      make(map[string]*activeAppRuntime),
 		userInstances: make(map[string]*userInstanceRuntime),
 		instLocks:     make(map[string]*sync.Mutex),
-		ops:           make(map[string]AppOperationProgress),
-		opsLastEmit:   make(map[string]time.Time),
+		ops:              make(map[string]AppOperationProgress),
+		opsLastEmit:      make(map[string]time.Time),
+		catalogCache:     make(map[string]cachedCatalogSource),
+		catalogIconCache: make(map[string]AppIconAsset),
+		trayCache:        make(map[string]cachedTrayEntry),
 	}
 }
 
@@ -321,6 +364,7 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 	if mpath == "" {
 		return errors.New("no mounted storage volume available for Docker engine")
 	}
+	m.MountAllQuotaVolumes(ctx)
 	if err := m.daemon.EnsureRunning(ctx, vid, vname, mpath); err != nil {
 		log.Printf("puqnas-apps: dockerd startup deferred/failed: %v", err)
 		m.appendAppLog("app-center", "ERROR", "Docker engine startup failed on volume %s: %v", vname, err)
@@ -334,6 +378,7 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 
 // QuiesceEngine stops all running app stacks and stops dockerd so @puq-docker can be migrated or detached.
 func (m *Manager) QuiesceEngine(ctx context.Context) error {
+	m.StopAllUserProjects(ctx)
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.installed))
 	for id, app := range m.installed {
@@ -351,6 +396,7 @@ func (m *Manager) QuiesceEngine(ctx context.Context) error {
 		}
 		m.stopAppRuntime(ctx, id)
 	}
+	m.UnmountAllQuotaVolumes(ctx)
 	return m.daemon.Stop(ctx)
 }
 
@@ -393,6 +439,7 @@ func (m *Manager) ReconcileEngineFromLocations(ctx context.Context, volumeID str
 	m.mu.Unlock()
 	m.saveConfigToVault()
 
+	m.MountAllQuotaVolumes(ctx)
 	if err := m.daemon.EnsureRunning(ctx, chosen.VolumeID, chosen.Name, chosen.MountPath); err != nil {
 		m.appendAppLog("app-center", "ERROR", "Docker engine reconcile failed on volume %s: %v", chosen.Name, err)
 		return err
@@ -492,6 +539,7 @@ func (m *Manager) ConfigureEngineVolume(ctx context.Context, volumeID string) (d
 	m.saveConfigToVault()
 	_ = m.registerDockerEngineLocation(ctx, chosen.VolumeID)
 
+	m.MountAllQuotaVolumes(ctx)
 	if err := m.daemon.EnsureRunning(ctx, chosen.VolumeID, chosen.Name, chosen.MountPath); err != nil {
 		m.appendAppLog("app-center", "ERROR", "Configure Docker engine volume %s failed: %v", chosen.Name, err)
 		return m.daemon.Status(ctx), err
@@ -536,69 +584,6 @@ func (m *Manager) ListSeeds() []SeedAppInfo {
 	return out
 }
 
-// ListCatalog scans seedDir for local catalog packages and annotates installed status.
-func (m *Manager) ListCatalog(_ context.Context) []CatalogAppInfo {
-	entries, err := os.ReadDir(m.seedDir)
-	if err != nil {
-		return []CatalogAppInfo{}
-	}
-	out := make([]CatalogAppInfo, 0, len(entries))
-	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
-		dir := filepath.Join(m.seedDir, ent.Name())
-		raw, err := os.ReadFile(filepath.Join(dir, "puq-app.json"))
-		if err != nil {
-			continue
-		}
-		var mf AppManifest
-		if json.Unmarshal(raw, &mf) != nil {
-			continue
-		}
-		NormalizeManifestWindows(&mf)
-		iconData, _ := readSeedIcon(dir, mf.Icon)
-		hasIcon := len(iconData) > 0
-		iconURL := ""
-		if hasIcon {
-			iconURL = "/api/v1/apps/catalog/" + mf.ID + "/icon"
-		}
-		m.mu.RLock()
-		inst, isInst := m.installed[mf.ID]
-		m.mu.RUnlock()
-		instVer := ""
-		updateAvail := false
-		if isInst && inst != nil {
-			instVer = inst.Version
-			updateAvail = inst.Version != mf.Version
-		}
-		out = append(out, CatalogAppInfo{
-			ID:               mf.ID,
-			Name:             mf.Name,
-			Version:          mf.Version,
-			Category:         mf.Category,
-			Developer:        mf.Developer,
-			Description:      mf.Description,
-			Source:           "official",
-			Beta:             mf.Beta,
-			ReleaseNotes:     mf.ReleaseNotes,
-			HasIcon:          hasIcon,
-			IconURL:          iconURL,
-			Installed:        isInst,
-			InstalledVersion: instVer,
-			UpdateAvailable:  updateAvail,
-			DockerAccess:     mf.DockerAccess,
-			Windows:          mf.Windows,
-			StorageSlots:     mf.StorageSlots,
-			Ports:            mf.Ports,
-			ConfigSchema:     mf.ConfigSchema,
-			License:          mf.License,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
 // GetAppIcon returns the icon bytes and MIME type for an installed app (optional per-window icon, falling back to package icon).
 func (m *Manager) GetAppIcon(appID, windowID string) ([]byte, string, error) {
 	m.mu.RLock()
@@ -630,36 +615,7 @@ func (m *Manager) GetAppIcon(appID, windowID string) ([]byte, string, error) {
 		}
 		return data, mediaType, nil
 	}
-	return m.GetCatalogIcon(appID, windowID)
-}
-
-// GetCatalogIcon returns the icon bytes and MIME type for a catalog/seed package (or specific window).
-func (m *Manager) GetCatalogIcon(appID, windowID string) ([]byte, string, error) {
-	if !validAppIDRe.MatchString(appID) {
-		return nil, "", fmt.Errorf("invalid app id %q", appID)
-	}
-	dir := filepath.Join(m.seedDir, appID)
-	var manifestIcon string
-	if raw, err := os.ReadFile(filepath.Join(dir, "puq-app.json")); err == nil {
-		var mf AppManifest
-		if json.Unmarshal(raw, &mf) == nil {
-			manifestIcon = mf.Icon
-			if windowID != "" {
-				for _, w := range mf.Windows {
-					if w.ID == windowID && w.Icon != "" {
-						if wd, wt := readSeedIcon(dir, w.Icon); len(wd) > 0 {
-							return wd, wt, nil
-						}
-					}
-				}
-			}
-		}
-	}
-	data, mediaType := readSeedIcon(dir, manifestIcon)
-	if len(data) == 0 {
-		return nil, "", os.ErrNotExist
-	}
-	return data, mediaType, nil
+	return m.GetCatalogIcon(context.Background(), appID, windowID)
 }
 
 // InspectArchive parses and validates a .puqapp package without installing it.
@@ -687,6 +643,7 @@ func (m *Manager) GetSettings() AppsConfig {
 
 // UpdateSettings validates and persists App Center settings into vault.luks.
 func (m *Manager) UpdateSettings(in AppsConfig) (AppsConfig, error) {
+	in = migrateLegacyBuiltInSources(in)
 	policy := strings.TrimSpace(in.AutoUpdatePolicy)
 	if policy == "" {
 		policy = "important"
@@ -720,7 +677,8 @@ func (m *Manager) UpdateSettings(in AppsConfig) (AppsConfig, error) {
 		if id == "" {
 			id = fmt.Sprintf("src-%d", i+1)
 		}
-		sources = append(sources, PackageSource{ID: id, Name: name, URL: rawURL})
+		enabled := isPackageSourceEnabled(src)
+		sources = append(sources, PackageSource{ID: id, Name: name, URL: rawURL, Enabled: &enabled})
 	}
 
 	m.mu.Lock()
@@ -728,6 +686,7 @@ func (m *Manager) UpdateSettings(in AppsConfig) (AppsConfig, error) {
 	m.cfg.NotifyEmail = in.NotifyEmail
 	m.cfg.NotifyDesktop = in.NotifyDesktop
 	m.cfg.ShowBetaPackages = in.ShowBetaPackages
+	m.cfg.DeveloperMode = in.DeveloperMode
 	m.cfg.AutoUpdateEnabled = in.AutoUpdateEnabled
 	m.cfg.AutoUpdatePolicy = policy
 	m.cfg.PackageAutoUpdate = pkgAU
@@ -737,6 +696,7 @@ func (m *Manager) UpdateSettings(in AppsConfig) (AppsConfig, error) {
 	m.mu.Unlock()
 
 	m.saveConfigToVault()
+	m.InvalidateCatalogCache()
 	m.PublishEvent("apps.changed", map[string]string{"action": "settings_updated"})
 	return updated, nil
 }
@@ -904,6 +864,9 @@ func (m *Manager) loadSeedImagesForApp(ctx context.Context, seedDir string, mf A
 	}
 	for idx, svcName := range svcNames {
 		svc := comp.Services[svcName]
+		if m.engine != nil && m.engine.ImageExists(ctx, svc.Image) {
+			continue
+		}
 		role := "worker"
 		if svcName == mf.PrimaryService {
 			role = "primary"
@@ -1007,6 +970,10 @@ func (m *Manager) InstallArchive(ctx context.Context, archiveBytes []byte, actor
 }
 
 func (m *Manager) ensurePackageImagesAvailable(ctx context.Context, appID string, comp ComposeDefinition, basePct, endPct, stepIdx, stepTotal int) error {
+	return m.ensurePackageImagesAvailableWithForce(ctx, appID, comp, basePct, endPct, stepIdx, stepTotal, false)
+}
+
+func (m *Manager) ensurePackageImagesAvailableWithForce(ctx context.Context, appID string, comp ComposeDefinition, basePct, endPct, stepIdx, stepTotal int, forcePull bool) error {
 	if m.engine == nil {
 		return nil
 	}
@@ -1026,7 +993,8 @@ func (m *Manager) ensurePackageImagesAvailable(ctx context.Context, appID string
 	for idx, ref := range images {
 		sliceStart := basePct + ((idx * (endPct - basePct)) / len(images))
 		sliceEnd := basePct + (((idx + 1) * (endPct - basePct)) / len(images))
-		if m.engine.ImageExists(ctx, ref) {
+		alwaysPull := forcePull || strings.HasSuffix(ref, ":dev") || strings.HasSuffix(ref, ":latest")
+		if !alwaysPull && m.engine.ImageExists(ctx, ref) {
 			m.updateOpProgress(
 				appID,
 				"pulling_images",
@@ -1073,6 +1041,25 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 		err := fmt.Errorf("application %q is already installed", mf.ID)
 		m.failOpProgress(mf.ID, err)
 		return PublicAppView{}, err
+	}
+	if mf.License != nil && mf.License.Proprietary {
+		eulaText := pkg.EULAText
+		if strings.TrimSpace(eulaText) == "" {
+			eulaText = synthesizeProprietaryEULA(mf)
+		}
+		eulaHash := ComputeEULASHA256(eulaText)
+		if !m.HasAcceptedAppLicense(mf.ID, mf.Version, eulaHash) {
+			if !req.AcceptEULA {
+				err := errors.New("license agreement acceptance is required before installing proprietary application")
+				m.failOpProgress(mf.ID, err)
+				return PublicAppView{}, err
+			}
+			if _, err := m.AcceptAppLicense(mf.ID, mf.Name, mf.Version, mf.License.SPDX, eulaText, actorUsername, req.ClientIP); err != nil {
+				m.failOpProgress(mf.ID, err)
+				return PublicAppView{}, err
+			}
+			m.appendAppLog("app-center", "INFO", "Accepted EULA for %s v%s (%s) by %s", mf.ID, mf.Version, mf.License.SPDX, actorUsername)
+		}
 	}
 	if mf.DockerAccess == docker.AccessRaw {
 		if m.systemClient == nil || req.ConfirmPassword == "" || !m.systemClient.VerifyPassword(actorUsername, req.ConfirmPassword) {
@@ -1150,7 +1137,8 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 		AssignedGPUs:    validatedGPUs,
 		ConfigValues:    req.ConfigValues,
 		WindowOpenModes: winModes,
-		Source:          "official",
+		Source:          "Manual (.puqapp)",
+		SourceType:      "manual",
 		InstalledAt:     now,
 		UpdatedAt:       now,
 	}
@@ -1663,14 +1651,6 @@ func (m *Manager) reconcileInstalled(ctx context.Context) {
 	m.mu.RUnlock()
 	sort.Strings(ids)
 	for _, id := range ids {
-		if app, ok := m.GetInstalled(id); ok {
-			seedDir := filepath.Join(m.seedDir, id)
-			if _, err := os.Stat(filepath.Join(seedDir, "puq-app.json")); err == nil {
-				if err := m.loadSeedImagesForApp(ctx, seedDir, app.Manifest, app.Compose, 0, 0, 0, 0); err != nil {
-					log.Printf("puqnas-apps: refresh seed images for %s: %v", id, err)
-				}
-			}
-		}
 		if _, err := m.StartApp(ctx, id); err != nil {
 			log.Printf("puqnas-apps: failed to reconcile app %s: %v", id, err)
 		}
@@ -1678,6 +1658,9 @@ func (m *Manager) reconcileInstalled(ctx context.Context) {
 }
 
 func (m *Manager) ensureDockerReady(ctx context.Context) error {
+	if m.daemon == nil && m.engine == nil {
+		return nil
+	}
 	if m.daemon.Status(ctx).State == "running" {
 		return nil
 	}
@@ -1935,6 +1918,7 @@ func (m *Manager) loadFromVault() {
 	if raw, err := m.systemClient.ReadVaultFile(appsConfigVaultFile); err == nil {
 		var cfg AppsConfig
 		if json.Unmarshal(raw, &cfg) == nil {
+			cfg = migrateLegacyBuiltInSources(cfg)
 			m.mu.Lock()
 			m.cfg = cfg
 			m.mu.Unlock()
@@ -2048,7 +2032,7 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 	services := make([]ServiceContainerView, 0, len(app.Compose.Services))
 	if len(app.Compose.Services) > 0 {
 		ctrBySvc := make(map[string]docker.ContainerSummary)
-		if app.Manifest.ExecutionMode != "per-user-instance" && m.daemon.Status(ctx).State == "running" {
+		if app.Manifest.ExecutionMode != "per-user-instance" && m.daemon != nil && m.engine != nil && m.daemon.Status(ctx).State == "running" {
 			if ctrs, err := m.engine.ListContainers(ctx, true, "puqnas.app_id="+app.ID); err == nil {
 				for _, ctr := range ctrs {
 					if svcLabel := ctr.Labels["com.docker.compose.service"]; svcLabel != "" {
@@ -2152,12 +2136,50 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 		ReleaseNotes:     app.Manifest.ReleaseNotes,
 		Beta:             app.Manifest.Beta,
 		Source:           src,
+		SourceType:       inferInstalledSourceType(app.SourceType, src),
 		InstalledAt:      app.InstalledAt,
 		LastError:        app.LastError,
 		DataMissing:      dataMissing,
 		RepairNeeded:     repairNeeded,
 		RepairReason:     repairReason,
 	}
+}
+
+func inferInstalledSourceType(storedType, sourceName string) string {
+	if storedType != "" {
+		return storedType
+	}
+	lower := strings.ToLower(strings.TrimSpace(sourceName))
+	switch {
+	case lower == "" || lower == "official" || lower == "puq software official":
+		return "official"
+	case lower == "puq-nas dev" || lower == "puq software dev" || strings.Contains(lower, "dev"):
+		return "dev"
+	case strings.Contains(lower, "manual"):
+		return "manual"
+	default:
+		return "custom"
+	}
+}
+
+func migrateLegacyBuiltInSources(cfg AppsConfig) AppsConfig {
+	if len(cfg.PackageSources) == 0 {
+		return cfg
+	}
+	filtered := make([]PackageSource, 0, len(cfg.PackageSources))
+	for _, src := range cfg.PackageSources {
+		trimmed := strings.TrimSpace(src.URL)
+		if strings.EqualFold(trimmed, DefaultDevCatalogURL) {
+			cfg.DeveloperMode = true
+			continue
+		}
+		if strings.EqualFold(trimmed, DefaultOfficialCatalogURL) {
+			continue
+		}
+		filtered = append(filtered, src)
+	}
+	cfg.PackageSources = filtered
+	return cfg
 }
 
 func normalizeAppsSettings(cfg AppsConfig) AppsConfig {

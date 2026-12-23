@@ -3,7 +3,6 @@
 package docker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -52,13 +51,18 @@ type SystemInfo struct {
 
 // ContainerSummary represents a Docker container from /containers/json.
 type ContainerSummary struct {
-	ID      string            `json:"Id"`
-	Names   []string          `json:"Names"`
-	Image   string            `json:"Image"`
-	ImageID string            `json:"ImageID"`
-	State   string            `json:"State"`
-	Status  string            `json:"Status"`
-	Labels  map[string]string `json:"Labels"`
+	ID              string            `json:"Id"`
+	Names           []string          `json:"Names"`
+	Image           string            `json:"Image"`
+	ImageID         string            `json:"ImageID"`
+	State           string            `json:"State"`
+	Status          string            `json:"Status"`
+	Labels          map[string]string `json:"Labels"`
+	NetworkSettings struct {
+		Networks map[string]struct {
+			NetworkID string `json:"NetworkID"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 // ImageSummary represents a Docker image from /images/json.
@@ -158,158 +162,7 @@ func (c *EngineClient) ImageExists(ctx context.Context, imageRef string) bool {
 // PullImageWithProgress pulls imageRef from a registry via POST /images/create
 // and invokes onProgress with aggregated byte/layer progress across all layers.
 func (c *EngineClient) PullImageWithProgress(ctx context.Context, imageRef string, onProgress func(PullProgress)) error {
-	fromImage, tag := splitImageRef(imageRef)
-	if fromImage == "" {
-		return errors.New("image reference is required")
-	}
-	q := url.Values{}
-	q.Set("fromImage", fromImage)
-	if tag != "" {
-		q.Set("tag", tag)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/images/create?"+q.Encode(), nil)
-	if err != nil {
-		return err
-	}
-	// Use a dedicated client with zero total timeout so large multi-minute downloads
-	// do not time out mid-stream while still respecting ctx cancellation.
-	streamClient := &http.Client{
-		Transport: c.httpClient.Transport,
-	}
-	if streamClient.Transport == nil {
-		streamClient.Transport = NewUnixClient(c.socketPath, 0).Transport
-	}
-	res, err := streamClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("docker pull %s: %w", imageRef, err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode >= 400 {
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 16*1024))
-		return fmt.Errorf("docker pull %s failed (%d): %s", imageRef, res.StatusCode, strings.TrimSpace(string(raw)))
-	}
-
-	type layerState struct {
-		current int64
-		total   int64
-		done    bool
-	}
-	layers := make(map[string]*layerState)
-	var maxDownloaded, maxTotal int64
-
-	scanner := bufio.NewScanner(res.Body)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var frame struct {
-			ID          string `json:"id"`
-			Status      string `json:"status"`
-			Error       string `json:"error"`
-			ErrorDetail struct {
-				Message string `json:"message"`
-			} `json:"errorDetail"`
-			ProgressDetail struct {
-				Current int64 `json:"current"`
-				Total   int64 `json:"total"`
-			} `json:"progressDetail"`
-		}
-		if err := json.Unmarshal([]byte(line), &frame); err != nil {
-			continue
-		}
-		if frame.Error != "" {
-			return fmt.Errorf("docker pull %s: %s", imageRef, frame.Error)
-		}
-		if frame.ErrorDetail.Message != "" {
-			return fmt.Errorf("docker pull %s: %s", imageRef, frame.ErrorDetail.Message)
-		}
-
-		if frame.ID != "" && frame.Status != "" {
-			ls, exists := layers[frame.ID]
-			if !exists {
-				ls = &layerState{}
-				layers[frame.ID] = ls
-			}
-			if frame.ProgressDetail.Total > ls.total {
-				ls.total = frame.ProgressDetail.Total
-			}
-			if frame.ProgressDetail.Current > ls.current {
-				ls.current = frame.ProgressDetail.Current
-			}
-			lowerStatus := strings.ToLower(frame.Status)
-			if strings.Contains(lowerStatus, "pull complete") ||
-				strings.Contains(lowerStatus, "already exists") ||
-				strings.Contains(lowerStatus, "download complete") {
-				ls.done = true
-				if ls.total > 0 && ls.current < ls.total {
-					ls.current = ls.total
-				}
-			}
-		}
-
-		var sumCur, sumTotal int64
-		var doneCount int
-		for _, ls := range layers {
-			if ls.total > 0 {
-				sumTotal += ls.total
-				cur := ls.current
-				if cur > ls.total {
-					cur = ls.total
-				}
-				sumCur += cur
-			}
-			if ls.done {
-				doneCount++
-			}
-		}
-		if sumCur > maxDownloaded {
-			maxDownloaded = sumCur
-		}
-		if sumTotal > maxTotal {
-			maxTotal = sumTotal
-		}
-		pct := 0
-		if maxTotal > 0 {
-			pct = int((maxDownloaded * 100) / maxTotal)
-		} else if len(layers) > 0 {
-			pct = (doneCount * 100) / len(layers)
-		}
-		if pct > 100 {
-			pct = 100
-		}
-		if onProgress != nil {
-			statusText := strings.TrimSpace(frame.Status)
-			if statusText == "" {
-				statusText = "Pulling image"
-			}
-			onProgress(PullProgress{
-				Image:           imageRef,
-				Status:          statusText,
-				DownloadedBytes: maxDownloaded,
-				TotalBytes:      maxTotal,
-				LayersDone:      doneCount,
-				LayersTotal:     len(layers),
-				Percent:         pct,
-			})
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("docker pull %s stream: %w", imageRef, err)
-	}
-	if onProgress != nil {
-		onProgress(PullProgress{
-			Image:           imageRef,
-			Status:          "Pull complete",
-			DownloadedBytes: maxDownloaded,
-			TotalBytes:      maxTotal,
-			LayersDone:      len(layers),
-			LayersTotal:     len(layers),
-			Percent:         100,
-		})
-	}
-	return nil
+	return c.PullImageWithAuthProgress(ctx, imageRef, "", onProgress)
 }
 
 func splitImageRef(imageRef string) (string, string) {

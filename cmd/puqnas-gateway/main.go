@@ -30,11 +30,15 @@ func main() {
 	sock := flag.String("sock", "/run/puqnas/sockets/gateway.sock", "Gateway internal Unix socket path")
 	systemSock := flag.String("system-sock", runtime.DefaultSystemSocket, "System service Unix socket path")
 	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage service Unix socket path")
+	storageMaintSock := flag.String("storage-maint-sock", "/run/puqnas/sockets/storage-maint.sock", "Storage Maintenance service Unix socket path")
+	filesSock := flag.String("files-sock", "/run/puqnas/sockets/files.sock", "Files & Discovery service Unix socket path")
+	logsSock := flag.String("logs-sock", "/run/puqnas/sockets/logs.sock", "Log Center service Unix socket path")
 	coreSock := flag.String("core-sock", "", "Deprecated alias for -storage-sock")
 	jobsSock := flag.String("jobs-sock", "/run/puqnas/sockets/jobs.sock", "Jobs service Unix socket path")
 	monitorSock := flag.String("monitor-sock", "/run/puqnas/sockets/monitor.sock", "Monitor service Unix socket path")
 	appsSock := flag.String("apps-sock", "/run/puqnas/sockets/apps.sock", "Apps service Unix socket path")
 	supervisorSock := flag.String("supervisor-sock", supervisor.DefaultSupervisorSocket, "Supervisor Unix socket path")
+	cliSock := flag.String("cli-sock", "/run/puqnas/puqctl.sock", "Local CLI Unix socket path (SO_PEERCRED)")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
 
@@ -58,14 +62,31 @@ func main() {
 	gw := api.NewGateway(api.GatewayConfig{
 		Addr:           *addr,
 		StaticFS:       staticFS,
-		SystemSock:     *systemSock,
-		StorageSock:    resolvedStorageSock,
-		JobsSock:       *jobsSock,
+		SystemSock:       *systemSock,
+		StorageSock:      resolvedStorageSock,
+		StorageMaintSock: *storageMaintSock,
+		FilesSock:        *filesSock,
+		LogsSock:         *logsSock,
+		JobsSock:         *jobsSock,
 		MonitorSock:    *monitorSock,
 		AppsSock:       *appsSock,
 		SupervisorSock: *supervisorSock,
 		GatewaySock:    *sock,
+		CLISock:        *cliSock,
 	})
+
+	if *cliSock != "" {
+		cliLn, err := svc.ListenUnix(*cliSock, 0o666)
+		if err != nil {
+			log.Fatalf("puqnas-gateway failed to listen on CLI UDS %s: %v", *cliSock, err)
+		}
+		_ = os.Chmod(filepath.Dir(*cliSock), 0o755)
+		go func() {
+			if err := gw.ServeCLI(cliLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("puqnas-gateway CLI UDS stopped: %v", err)
+			}
+		}()
+	}
 
 	if *sock != "" {
 		ln, err := svc.ListenUnix(*sock, 0o660)
