@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -312,5 +313,149 @@ func TestLogCenterAppsAndDockerSync(t *testing.T) {
 	docQR, err := m.QueryLogs(LogQueryRequest{Category: LogCategoryDocker, Limit: 20})
 	if err != nil || docQR.Total < 2 {
 		t.Fatalf("expected >=2 docker log entries, got total=%d err=%v", docQR.Total, err)
+	}
+}
+
+func TestLogCenterEmptyEntriesNonNullAndArchivedToggle(t *testing.T) {
+	m, logRoot, _ := newTestLogManager(t)
+	if err := os.WriteFile(filepath.Join(logRoot, LogCategoryServices, "api.log"), []byte("2026-12-23T08:00:00Z [INFO] token=secret123 normal line\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte("2026-12-22T08:00:00Z [WARN] ArchivedMarkerOnlyInGz\n"))
+	_ = gzw.Close()
+	if err := os.WriteFile(filepath.Join(logRoot, LogCategoryServices, "api.log.20261222.gz"), gzBuf.Bytes(), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyQR, err := m.QueryLogs(LogQueryRequest{Query: "definitely-no-match-xyz", Limit: 10})
+	if err != nil {
+		t.Fatalf("QueryLogs empty: %v", err)
+	}
+	raw, err := json.Marshal(emptyQR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"entries":[]`) {
+		t.Fatalf("expected non-null entries:[], got %s", string(raw))
+	}
+
+	// Secret oracle protection: searching raw secret123 should not match redacted line.
+	secretQR, err := m.QueryLogs(LogQueryRequest{Query: "secret123", Limit: 10})
+	if err != nil || secretQR.Total != 0 {
+		t.Fatalf("expected redacted secret not searchable, got total=%d err=%v", secretQR.Total, err)
+	}
+
+	// .gz archive must be excluded when IncludeArchived=false, included case-insensitively when true.
+	noArch, err := m.QueryLogs(LogQueryRequest{Query: "archivedmarkeroNLYingz", IncludeArchived: false, Limit: 10})
+	if err != nil || noArch.Total != 0 {
+		t.Fatalf("expected 0 matches without IncludeArchived, got total=%d err=%v", noArch.Total, err)
+	}
+	withArch, err := m.QueryLogs(LogQueryRequest{Query: "archivedmarkeroNLYingz", IncludeArchived: true, Limit: 10})
+	if err != nil || withArch.Total != 1 || len(withArch.Entries) != 1 {
+		t.Fatalf("expected 1 match with IncludeArchived=true, got total=%d len=%d err=%v", withArch.Total, len(withArch.Entries), err)
+	}
+}
+
+func TestLogCenterIncrementalCacheAndNoiseControls(t *testing.T) {
+	m, logRoot, _ := newTestLogManager(t)
+
+	sysPath := filepath.Join(logRoot, LogCategorySystem, "kernel.log")
+	if err := os.WriteFile(sysPath, []byte("2026-12-23T09:00:00Z [INFO] kernel boot 1\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	svcPath := filepath.Join(logRoot, LogCategoryServices, "puqnasd.log")
+	if err := os.WriteFile(svcPath, []byte("2026-12-23T09:00:01Z [INFO] svc line 1\n2026-12-23T09:00:02Z [WARN] svc line 2\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	allQR, err := m.QueryLogs(LogQueryRequest{Limit: 5})
+	if err != nil || allQR.Total != 3 {
+		t.Fatalf("expected total=3 across all categories, got total=%d err=%v", allQR.Total, err)
+	}
+	sysQR, err := m.QueryLogs(LogQueryRequest{Category: LogCategorySystem, Limit: 20})
+	if err != nil || sysQR.Total != 1 || sysQR.Total > allQR.Total {
+		t.Fatalf("expected system total=1 <= all total=3, got sys=%d all=%d err=%v", sysQR.Total, allQR.Total, err)
+	}
+
+	// Append line and verify incremental cache picks it up.
+	f, err := os.OpenFile(sysPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("2026-12-23T09:01:00Z [ERROR] kernel appended error\n")
+	_ = f.Close()
+	m.invalidateLogDiscoveryOnly()
+	sysQR2, err := m.QueryLogs(LogQueryRequest{Category: LogCategorySystem, Limit: 20})
+	if err != nil || sysQR2.Total != 2 || len(sysQR2.Entries) != 2 {
+		t.Fatalf("expected incremental append total=2, got total=%d len=%d err=%v", sysQR2.Total, len(sysQR2.Entries), err)
+	}
+
+	// Verify MaxArchives pruning per source.
+	cfg := defaultLogSettings()
+	cfg.MaxArchives = 2
+	if _, err := m.SaveLogSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for i, stamp := range []string{"20261220", "20261221", "20261222", "20261223"} {
+		arch := filepath.Join(logRoot, LogCategoryDocker, "chatty.log."+stamp+".gz")
+		if err := os.WriteFile(arch, []byte("gz"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(-time.Duration(4-i) * time.Hour)
+		_ = os.Chtimes(arch, ts, ts)
+	}
+	res, err := m.RotateAndPruneLogs()
+	if err != nil || res.PrunedCount != 2 {
+		t.Fatalf("expected 2 excess archives pruned (keeping MaxArchives=2), got %+v err=%v", res, err)
+	}
+
+	// Verify Docker noise control (DockerMinLevel=WARN, RateLimitPerMin, MutedSources).
+	containersDir := t.TempDir()
+	for _, item := range []struct {
+		cid  string
+		name string
+		logs string
+	}{
+		{
+			cid:  "noisy11111111111",
+			name: "/noisy-c",
+			logs: `{"log":"debug chatter\n","stream":"stdout","time":"2026-12-23T10:00:00Z"}` + "\n" +
+				`{"log":"[WARN] warn1\n","stream":"stdout","time":"2026-12-23T10:00:01Z"}` + "\n" +
+				`{"log":"[WARN] warn2\n","stream":"stdout","time":"2026-12-23T10:00:02Z"}` + "\n" +
+				`{"log":"[WARN] warn3\n","stream":"stdout","time":"2026-12-23T10:00:03Z"}` + "\n",
+		},
+		{
+			cid:  "muted22222222222",
+			name: "/muted-c",
+			logs: `{"log":"[ERROR] muted error\n","stream":"stderr","time":"2026-12-23T10:00:04Z"}` + "\n",
+		},
+	} {
+		cDir := filepath.Join(containersDir, item.cid)
+		_ = os.MkdirAll(cDir, 0o750)
+		_ = os.WriteFile(filepath.Join(cDir, "config.v2.json"), []byte(`{"Name":"`+item.name+`"}`), 0o640)
+		_ = os.WriteFile(filepath.Join(cDir, item.cid+"-json.log"), []byte(item.logs), 0o640)
+	}
+	m.dockerContainersDirHook = func() string { return containersDir }
+	cfg.DockerMinLevel = "WARN"
+	cfg.RateLimitPerMin = 2
+	cfg.MutedSources = []string{"muted-c"}
+	if _, err := m.SaveLogSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncSystemLogs()
+
+	if _, err := os.Stat(filepath.Join(logRoot, LogCategoryDocker, "muted-c.log")); !os.IsNotExist(err) {
+		t.Fatalf("expected muted-c.log not created, err=%v", err)
+	}
+	noisyBytes, err := os.ReadFile(filepath.Join(logRoot, LogCategoryDocker, "noisy-c.log"))
+	if err != nil {
+		t.Fatalf("read noisy-c.log: %v", err)
+	}
+	noisyText := string(noisyBytes)
+	if strings.Contains(noisyText, "debug chatter") || strings.Contains(noisyText, "warn3") || !strings.Contains(noisyText, "warn1") {
+		t.Fatalf("unexpected docker noise filter output: %q", noisyText)
 	}
 }

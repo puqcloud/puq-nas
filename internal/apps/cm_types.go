@@ -75,12 +75,13 @@ type CMVisualDependsOn struct {
 
 // CMVisualHealthcheck describes container healthcheck settings.
 type CMVisualHealthcheck struct {
-	Disable     bool   `json:"disable,omitempty"`
-	Test        string `json:"test,omitempty"`
-	Interval    string `json:"interval,omitempty"`
-	Timeout     string `json:"timeout,omitempty"`
-	Retries     int    `json:"retries,omitempty"`
-	StartPeriod string `json:"start_period,omitempty"`
+	Disable       bool   `json:"disable,omitempty"`
+	Test          string `json:"test,omitempty"`
+	Interval      string `json:"interval,omitempty"`
+	Timeout       string `json:"timeout,omitempty"`
+	Retries       int    `json:"retries,omitempty"`
+	StartPeriod   string `json:"start_period,omitempty"`
+	StartInterval string `json:"start_interval,omitempty"`
 }
 
 // CMVisualBlkioDevice describes per-device block I/O throttling.
@@ -143,26 +144,127 @@ type CMVisualService struct {
 	ExtraYAMLPreserved map[string]any        `json:"extra_yaml_preserved,omitempty"`
 }
 
+// CMHealthLogEntry is one Docker healthcheck probe result exposed to the UI.
+type CMHealthLogEntry struct {
+	Start    string `json:"start"`
+	End      string `json:"end"`
+	ExitCode int    `json:"exit_code"`
+	Output   string `json:"output"`
+}
+
 // CMContainerRow summarizes a user-scoped Docker container.
 type CMContainerRow struct {
-	ID         string            `json:"id"`
-	ShortID    string            `json:"short_id"`
-	Name       string            `json:"name"`
-	Image      string            `json:"image"`
-	ProjectID  string            `json:"project_id,omitempty"`
-	Project    string            `json:"project,omitempty"`
-	Service    string            `json:"service,omitempty"`
-	State      string            `json:"state"`
-	Status     string            `json:"status"`
-	Health     string            `json:"health,omitempty"`
-	CPUPercent float64           `json:"cpu_percent"`
-	MemoryUsed uint64            `json:"memory_used"`
-	MemoryLim  uint64            `json:"memory_limit"`
-	NetRxBytes uint64            `json:"net_rx_bytes"`
-	NetTxBytes uint64            `json:"net_tx_bytes"`
-	Ports      []CMVisualPort    `json:"ports,omitempty"`
-	Networks   []string          `json:"networks,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
+	ID                  string             `json:"id"`
+	ShortID             string             `json:"short_id"`
+	Name                string             `json:"name"`
+	Image               string             `json:"image"`
+	ImageID             string             `json:"image_id,omitempty"`
+	ProjectID           string             `json:"project_id,omitempty"`
+	Project             string             `json:"project,omitempty"`
+	Service             string             `json:"service,omitempty"`
+	State               string             `json:"state"`
+	Status              string             `json:"status"`
+	Health              string             `json:"health,omitempty"`
+	EffectiveStatus     string             `json:"effective_status,omitempty"`
+	Restarting          bool               `json:"restarting,omitempty"`
+	Paused              bool               `json:"paused,omitempty"`
+	Dead                bool               `json:"dead,omitempty"`
+	RestartCount        int                `json:"restart_count"`
+	ExitCode            int                `json:"exit_code"`
+	StartedAt           string             `json:"started_at,omitempty"`
+	FinishedAt          string             `json:"finished_at,omitempty"`
+	Created             string             `json:"created,omitempty"`
+	HealthFailingStreak int                `json:"health_failing_streak,omitempty"`
+	HealthLog           []CMHealthLogEntry `json:"health_log,omitempty"`
+	HasHealthcheck      bool               `json:"has_healthcheck,omitempty"`
+	CPUPercent          float64            `json:"cpu_percent"`
+	MemoryUsed          uint64             `json:"memory_used"`
+	MemoryLim           uint64             `json:"memory_limit"`
+	MemoryPercent       float64            `json:"memory_percent"`
+	NetRxBytes          uint64             `json:"net_rx_bytes"`
+	NetTxBytes          uint64             `json:"net_tx_bytes"`
+	NetRxBps            float64            `json:"net_rx_bps"`
+	NetTxBps            float64            `json:"net_tx_bps"`
+	BlockRead           uint64             `json:"block_read"`
+	BlockWrite          uint64             `json:"block_write"`
+	BlockReadBps        float64            `json:"block_read_bps"`
+	BlockWriteBps       float64            `json:"block_write_bps"`
+	PIDs                uint64             `json:"pids"`
+	Ports               []CMVisualPort     `json:"ports,omitempty"`
+	Networks            []string           `json:"networks,omitempty"`
+	Labels              map[string]string  `json:"labels,omitempty"`
+}
+
+// CMContainerLiveStats is a lightweight live-metrics row returned by the batch stats endpoint.
+type CMContainerLiveStats struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Project         string  `json:"project,omitempty"`
+	Service         string  `json:"service,omitempty"`
+	State           string  `json:"state"`
+	EffectiveStatus string  `json:"effective_status,omitempty"`
+	Health          string  `json:"health,omitempty"`
+	Restarting      bool    `json:"restarting,omitempty"`
+	RestartCount    int     `json:"restart_count,omitempty"`
+	ExitCode        int     `json:"exit_code,omitempty"`
+	HasHealthcheck  bool    `json:"has_healthcheck,omitempty"`
+	Running         bool    `json:"running"`
+	CPUPercent      float64 `json:"cpu_percent"`
+	MemoryUsed      uint64  `json:"memory_used"`
+	MemoryLimit     uint64  `json:"memory_limit"`
+	MemoryPercent   float64 `json:"memory_percent"`
+	NetRxBytes      uint64  `json:"net_rx_bytes"`
+	NetTxBytes      uint64  `json:"net_tx_bytes"`
+	NetRxBps        float64 `json:"net_rx_bps"`
+	NetTxBps        float64 `json:"net_tx_bps"`
+	BlockRead       uint64  `json:"block_read"`
+	BlockWrite      uint64  `json:"block_write"`
+	BlockReadBps    float64 `json:"block_read_bps"`
+	BlockWriteBps   float64 `json:"block_write_bps"`
+	PIDs            uint64  `json:"pids"`
+}
+
+// CMImportRequest describes a project import source and destination options.
+type CMImportRequest struct {
+	Name           string `json:"name"`
+	ComposeYAML    string `json:"compose_yaml,omitempty"`
+	EnvText        string `json:"env_text,omitempty"`
+	ArchiveName    string `json:"archive_name,omitempty"`
+	ArchiveData    []byte `json:"-"`
+	SourcePath     string `json:"path,omitempty"`
+	PathMode       string `json:"path_mode,omitempty"`
+	CustomPath     string `json:"custom_path,omitempty"`
+	AutoCreateDirs bool   `json:"auto_create_dirs"`
+	StartNow       bool   `json:"start_now,omitempty"`
+}
+
+// CMImportPreview describes the result of inspecting an import source before creation.
+type CMImportPreview struct {
+	Source       string        `json:"source"`
+	DetectedName string        `json:"detected_name"`
+	ComposeFile  string        `json:"compose_file,omitempty"`
+	ComposeYAML  string        `json:"compose_yaml"`
+	EnvText      string        `json:"env_text"`
+	HasEnv       bool          `json:"has_env"`
+	Visual       CMVisualModel `json:"visual"`
+	Warnings     []string      `json:"warnings,omitempty"`
+}
+
+// CMServiceMigrationError describes a project that could not be migrated.
+type CMServiceMigrationError struct {
+	ProjectID   string `json:"project_id"`
+	ProjectName string `json:"project_name"`
+	Error       string `json:"error"`
+}
+
+// CMServiceMigrationStatus reports the one-time service-name migration state.
+type CMServiceMigrationStatus struct {
+	Status           string                    `json:"status"` // "" | "running" | "completed" | "failed"
+	MigratedProjects int                       `json:"migrated_projects"`
+	MigratedServices int                       `json:"migrated_services"`
+	Errors           []CMServiceMigrationError `json:"errors"`
+	StartedAt        string                    `json:"started_at,omitempty"`
+	FinishedAt       string                    `json:"finished_at,omitempty"`
 }
 
 // CMImageRow summarizes a Docker image visible to Container Manager.

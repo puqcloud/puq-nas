@@ -2,8 +2,9 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.13.0-beta
-BOOT_VERSION ?= 0.1.0-beta
+VERSION ?= 0.14.0-beta
+BOOT_VERSION ?= 0.2.0
+MIN_BOOT_VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -15,6 +16,7 @@ USB ?=
 LDFLAGS := -s -w \
 	-X github.com/puqcloud/puq-nas/internal/version.OSVersion=$(VERSION) \
 	-X github.com/puqcloud/puq-nas/internal/version.BootVersion=$(BOOT_VERSION) \
+	-X github.com/puqcloud/puq-nas/internal/version.MinBootVersion=$(MIN_BOOT_VERSION) \
 	-X github.com/puqcloud/puq-nas/internal/version.Commit=$(COMMIT) \
 	-X github.com/puqcloud/puq-nas/internal/version.BuildDate=$(BUILD_DATE)
 
@@ -63,7 +65,7 @@ build-go:
 
 build-dev-bundle: build-web build-go
 	@mkdir -p $(DIST_DIR)
-	python3 ./build/rootfs/build-dev-bundle.py --version $(VERSION) --min-boot-version $(BOOT_VERSION) --output $(DIST_DIR)/puqnas-$(VERSION)-amd64.puqos
+	python3 ./build/rootfs/build-dev-bundle.py --version $(VERSION) --min-boot-version $(MIN_BOOT_VERSION) --output $(DIST_DIR)/puqnas-$(VERSION)-amd64.puqos
 
 build-boot-usb: build-web
 	@mkdir -p $(DIST_DIR)

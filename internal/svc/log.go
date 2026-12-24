@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"strings"
 )
 
 var (
@@ -28,7 +29,16 @@ func NewLogger(serviceName string, w io.Writer) *slog.Logger {
 
 // Redact masks secret values for known sensitive keys in log lines.
 func Redact(s string) string {
-	if s == "" {
+	if s == "" || !strings.ContainsAny(s, ":=") {
+		return s
+	}
+	low := strings.ToLower(s)
+	if !strings.Contains(low, "pass") &&
+		!strings.Contains(low, "token") &&
+		!strings.Contains(low, "secret") &&
+		!strings.Contains(low, "authorization") &&
+		!strings.Contains(low, "master_key") &&
+		!strings.Contains(low, "puqnas_session") {
 		return s
 	}
 	out := jsonSecretPattern.ReplaceAllString(s, "${1}[REDACTED]${3}")

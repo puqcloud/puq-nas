@@ -148,6 +148,8 @@ type IdentityUser struct {
 	DeactivateAfter        string                    `json:"deactivate_after,omitempty"`
 	TwoFAEnabled           bool                      `json:"two_fa_enabled"`
 	TwoFASecret            string                    `json:"two_fa_secret,omitempty"`
+	TwoFALastUsedStep      int64                     `json:"two_fa_last_used_step,omitempty"`
+	Trusted2FAGen          int64                     `json:"trusted_2fa_gen,omitempty"`
 	IsSystem               bool                      `json:"is_system,omitempty"`
 	Groups                 []string                  `json:"groups"`
 	FolderPerms            map[string]string         `json:"folder_perms,omitempty"`
@@ -187,6 +189,8 @@ type IdentityUserView struct {
 	Status                 string                    `json:"status"` // "Normal" | "Deactivated"
 	TwoFAEnabled           bool                      `json:"two_fa_enabled"`
 	TwoFASecret            string                    `json:"two_fa_secret,omitempty"`
+	TwoFALastUsedStep      int64                     `json:"two_fa_last_used_step,omitempty"`
+	Trusted2FAGen          int64                     `json:"trusted_2fa_gen,omitempty"`
 	IsSystem               bool                      `json:"is_system,omitempty"`
 	Groups                 []string                  `json:"groups"`
 	FolderPerms            map[string]string         `json:"folder_perms"`
@@ -835,6 +839,7 @@ func (m *Manager) ConfigureMemoryAuth(adminHash string, readHook func(relPath st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.locked = false
+	m.terminalUnlockApplied.Store(true)
 	m.identityLoaded = false
 	m.authCfg = AuthConfig{
 		Users: []UserRecord{{
@@ -1164,15 +1169,16 @@ func (m *Manager) UpdateUser(username string, req UpdateUserRequest) (IdentityUs
 	if err := m.persistIdentityState(usersNext, groupsNext, authNext); err != nil {
 		return IdentityUserView{}, err
 	}
-	if updatedSnap.Deactivated {
-		m.RevokeUserSessions(username)
-	}
-
 	m.mu.Lock()
 	groupsResolved := m.groupsForUserLocked(username)
 	uCopy := append([]IdentityUser(nil), m.usersCfg.Users...)
 	gCopy := append([]IdentityGroup(nil), m.groupsCfg.Groups...)
 	m.mu.Unlock()
+
+	isAdminAfter := updatedSnap.Username == "admin" || strings.EqualFold(updatedSnap.Role, "admin") || slices.Contains(updatedSnap.Groups, GroupAdministrators)
+	if updatedSnap.Deactivated || (!isAdminAfter && ResolveAppPermission(updatedSnap, groupsResolved, AppWebUI) != AppPermAllow) {
+		m.RevokeUserSessions(username)
+	}
 
 	m.syncOSIdentity(uCopy, gCopy)
 	return projectUserView(updatedSnap, groupsResolved, nil, nil, time.Now().UTC()), nil
@@ -1302,6 +1308,8 @@ func (m *Manager) AdminResetUserPassword(username, newPass string) error {
 	u.ShadowHash = shadowHash
 	u.PasswordChangedAt = time.Now().UTC().Format(time.RFC3339)
 	u.PasswordHistory = appendPasswordHistory(u.PasswordHistory, hash, maxPasswordHistoryKeep)
+	u.TwoFALastUsedStep = 0
+	u.Trusted2FAGen++
 	if policy.PasswordSettings.ForceChangeAfterAdminReset {
 		u.MustChangePassword = true
 	}
@@ -1388,6 +1396,20 @@ func (m *Manager) RevokeUserSessions(username string) int {
 	removed := 0
 	for tok, sess := range m.sessions {
 		if sess.Username == username {
+			delete(m.sessions, tok)
+			removed++
+		}
+	}
+	return removed
+}
+
+// RevokeOtherUserSessions disconnects all active Web UI sessions belonging to username except keepToken.
+func (m *Manager) RevokeOtherUserSessions(username, keepToken string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	for tok, sess := range m.sessions {
+		if sess.Username == username && tok != keepToken {
 			delete(m.sessions, tok)
 			removed++
 		}
@@ -1506,7 +1528,17 @@ func (m *Manager) CreateGroup(req CreateGroupRequest) (IdentityGroup, error) {
 	uCopy := append([]IdentityUser(nil), m.usersCfg.Users...)
 	gCopy := append([]IdentityGroup(nil), m.groupsCfg.Groups...)
 	saved := *m.findGroupLocked(name)
+	var revokeUsers []string
+	for _, u := range m.usersCfg.Users {
+		isAdm := u.Username == "admin" || strings.EqualFold(u.Role, "admin") || slices.Contains(u.Groups, GroupAdministrators)
+		if !isAdm && ResolveAppPermission(u, m.groupsForUserLocked(u.Username), AppWebUI) != AppPermAllow {
+			revokeUsers = append(revokeUsers, u.Username)
+		}
+	}
 	m.mu.Unlock()
+	for _, uname := range revokeUsers {
+		m.RevokeUserSessions(uname)
+	}
 	m.syncOSIdentity(uCopy, gCopy)
 	return saved, nil
 }
@@ -1585,7 +1617,17 @@ func (m *Manager) UpdateGroup(name string, req UpdateGroupRequest) (IdentityGrou
 	uCopy := append([]IdentityUser(nil), m.usersCfg.Users...)
 	gCopy := append([]IdentityGroup(nil), m.groupsCfg.Groups...)
 	saved := *m.findGroupLocked(name)
+	var revokeUsers []string
+	for _, u := range m.usersCfg.Users {
+		isAdm := u.Username == "admin" || strings.EqualFold(u.Role, "admin") || slices.Contains(u.Groups, GroupAdministrators)
+		if !isAdm && ResolveAppPermission(u, m.groupsForUserLocked(u.Username), AppWebUI) != AppPermAllow {
+			revokeUsers = append(revokeUsers, u.Username)
+		}
+	}
 	m.mu.Unlock()
+	for _, uname := range revokeUsers {
+		m.RevokeUserSessions(uname)
+	}
 	m.syncOSIdentity(uCopy, gCopy)
 	return saved, nil
 }
@@ -1760,6 +1802,14 @@ func (m *Manager) SetFolderPermissionsBatch(folderID string, userPerms, groupPer
 }
 
 func (m *Manager) syncOSIdentity(users []IdentityUser, groups []IdentityGroup) {
+	m.syncOSIdentityInternal(users, groups, true)
+}
+
+func (m *Manager) syncOSIdentityOnUnlock(users []IdentityUser, groups []IdentityGroup) {
+	m.syncOSIdentityInternal(users, groups, false)
+}
+
+func (m *Manager) syncOSIdentityInternal(users []IdentityUser, groups []IdentityGroup, reconcileTerminal bool) {
 	m.mu.Lock()
 	hook := m.osSyncHook
 	m.mu.Unlock()
@@ -1768,7 +1818,9 @@ func (m *Manager) syncOSIdentity(users []IdentityUser, groups []IdentityGroup) {
 		return
 	}
 	SyncPasswdShadowFiles(users, groups)
-	m.ReconcileTerminalSNMPIfEnabled()
+	if reconcileTerminal {
+		m.ReconcileTerminalSNMPIfEnabled()
+	}
 	if os.Geteuid() != 0 {
 		return
 	}

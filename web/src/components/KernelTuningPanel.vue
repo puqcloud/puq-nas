@@ -14,17 +14,36 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2 shrink-0">
-        <ActionButton size="sm" :loading="loading" :disabled="saving" @click="loadReport">
+        <ActionButton size="sm" :loading="loading" :disabled="saving || reapplying" @click="loadReport">
           <RefreshCw class="h-3.5 w-3.5" />
           Refresh
         </ActionButton>
-        <ActionButton size="sm" variant="primary" :loading="saving" :disabled="loading" @click="saveAndApply">
+        <ActionButton size="sm" :loading="reapplying" :disabled="loading || saving" @click="reapplyProfile">
+          Reapply
+        </ActionButton>
+        <ActionButton size="sm" variant="primary" :loading="saving" :disabled="loading || reapplying" @click="saveAndApply">
           Save &amp; Apply
         </ActionButton>
       </div>
     </div>
 
     <InlineErrorAlert :message="errorMsg" />
+    <div v-if="report && report.mismatch_count > 0" class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-100 space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="font-semibold text-amber-300">
+          Detected {{ report.mismatch_count }} kernel parameter mismatch(es) overwritten after tuning
+        </div>
+        <ActionButton size="xs" :loading="reapplying" :disabled="saving" @click="reapplyProfile">
+          Reapply Now
+        </ActionButton>
+      </div>
+      <div v-for="m in mismatchedParams" :key="m.path" class="font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/20 pt-1.5">
+        <span>{{ m.path }}: desired={{ m.desired }}, actual={{ m.actual }}</span>
+        <span class="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-200">
+          Source: {{ m.overwrite_source || m.note || 'external runtime change' }}
+        </span>
+      </div>
+    </div>
     <div v-if="successMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-center gap-2">
       <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-400" />
       <span>{{ successMsg }}</span>
@@ -232,7 +251,13 @@
         >
           <span class="truncate">{{ param.path }}</span>
           <div class="flex items-center gap-3 shrink-0">
-            <span style="color: var(--puq-text-muted);">{{ param.actual || '-' }}</span>
+            <span v-if="param.status === 'mismatch' && param.overwrite_source" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+              {{ param.overwrite_source }}
+            </span>
+            <span style="color: var(--puq-text-muted);">
+              <template v-if="param.status === 'mismatch'">{{ param.desired }} &rarr; {{ param.actual || '-' }}</template>
+              <template v-else>{{ param.actual || '-' }}</template>
+            </span>
             <span
               class="rounded px-1.5 py-0.5 text-[10px] uppercase"
               :class="param.status === 'applied' || param.status === 'verified'
@@ -252,7 +277,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { CheckCircle2, RefreshCw } from 'lucide-vue-next'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
@@ -264,6 +289,8 @@ interface TunedParamResult {
   desired: string
   actual: string
   status: string
+  note?: string
+  overwrite_source?: string
 }
 
 interface TunedNICDevice {
@@ -332,21 +359,21 @@ const PROFILES = [
     title: 'Compact NAS',
     ramTag: '<= 8 GiB RAM',
     description: 'Conservative dirty-writeback limits prevent OOM stalls and keep low-RAM appliances responsive under heavy writes.',
-    specs: 'dirty_bytes=256 MiB · min_free=64 MiB · tcp_max=16 MiB · conntrack=131k',
+    specs: 'dirty_bytes=256 MiB · min_free=64 MiB · max_map_count=1.04M · conntrack=131k',
   },
   {
     id: 'standard',
     title: 'Standard NAS',
     ramTag: '8–32 GiB RAM',
     description: 'Balanced buffers for multi-user SMB/NFS file sharing, Btrfs scrubs, and Docker application stacks.',
-    specs: 'dirty_bytes=512 MiB · min_free=128 MiB · tcp_max=32 MiB · conntrack=524k',
+    specs: 'dirty_bytes=512 MiB · min_free=128 MiB · max_map_count=1.04M · conntrack=524k',
   },
   {
     id: 'high_performance',
     title: 'High-Performance & Virtualization',
     ramTag: '32+ GiB RAM',
     description: 'Maximizes file descriptors, inotify watches, conntrack capacity, and ring buffers for 10/25GbE and KVM VMs.',
-    specs: 'dirty_bytes=1 GiB · min_free=256 MiB · file-max=4.19M · conntrack=1.04M',
+    specs: 'dirty_bytes=1 GiB · min_free=256 MiB · max_map_count=2.09M · conntrack=1.04M',
   },
 ]
 
@@ -388,9 +415,14 @@ const nicEnabled = ref(true)
 const kvmEnabled = ref(true)
 const loading = ref(false)
 const saving = ref(false)
+const reapplying = ref(false)
 const showParams = ref(false)
 const errorMsg = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
+
+const mismatchedParams = computed(() =>
+  (report.value?.parameters || []).filter((p) => p.status === 'mismatch'),
+)
 
 function formatProfileName(p: string): string {
   return (p || 'auto').replace(/_/g, ' ')
@@ -451,6 +483,23 @@ async function saveAndApply() {
     errorMsg.value = err instanceof Error ? err.message : 'Failed to apply kernel tuning'
   } finally {
     saving.value = false
+  }
+}
+
+async function reapplyProfile() {
+  reapplying.value = true
+  errorMsg.value = null
+  successMsg.value = null
+  try {
+    const res = await fetch('/api/v1/system/kernel-tuning/apply', { method: 'POST' })
+    const data = (await res.json()) as KernelTuningReport & { error?: string }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+    report.value = data
+    successMsg.value = `Reapplied "${formatProfileName(data.profile)}" kernel tuning (${data.mismatch_count} mismatches, ${data.error_count} errors).`
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Failed to reapply kernel tuning'
+  } finally {
+    reapplying.value = false
   }
 }
 

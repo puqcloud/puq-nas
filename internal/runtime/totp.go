@@ -38,14 +38,18 @@ func generateTOTPSecret() (string, error) {
 
 // ComputeTOTPCode calculates a 6-digit RFC 6238 TOTP code for secret at timestamp now.
 func ComputeTOTPCode(secret string, now time.Time) (string, error) {
+	return ComputeTOTPCodeForStep(secret, now.UTC().Unix()/totpPeriodSec)
+}
+
+// ComputeTOTPCodeForStep calculates a 6-digit RFC 6238 TOTP code for secret at the given 30-second step.
+func ComputeTOTPCodeForStep(secret string, step int64) (string, error) {
 	cleaned := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("invalid TOTP secret: %w", err)
 	}
-	counter := uint64(now.UTC().Unix() / totpPeriodSec)
 	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], counter)
+	binary.BigEndian.PutUint64(buf[:], uint64(step))
 	mac := hmac.New(sha1.New, key)
 	_, _ = mac.Write(buf[:])
 	sum := mac.Sum(nil)
@@ -60,17 +64,34 @@ func ComputeTOTPCode(secret string, now time.Time) (string, error) {
 
 // VerifyTOTPCode verifies a 6-digit TOTP code allowing a +/- 1 time-step (30s) clock drift window.
 func VerifyTOTPCode(secret, code string, now time.Time) bool {
+	_, _, ok := VerifyTOTPCodeStep(secret, code, now, 0)
+	return ok
+}
+
+// VerifyTOTPCodeStep verifies a 6-digit TOTP code within +/- 1 time-step while rejecting
+// any step <= lastUsedStep when lastUsedStep > 0.
+func VerifyTOTPCodeStep(secret, code string, now time.Time, lastUsedStep int64) (matchedStep int64, replayed bool, ok bool) {
 	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(code) != totpDigits {
-		return false
+		return 0, false, false
 	}
-	for _, offset := range []time.Duration{-totpPeriodSec * time.Second, 0, totpPeriodSec * time.Second} {
-		expected, err := ComputeTOTPCode(secret, now.Add(offset))
-		if err == nil && hmac.Equal([]byte(expected), []byte(code)) {
-			return true
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return 0, false, false
 		}
 	}
-	return false
+	baseStep := now.UTC().Unix() / totpPeriodSec
+	for _, offset := range []int64{-1, 0, 1} {
+		step := baseStep + offset
+		expected, err := ComputeTOTPCodeForStep(secret, step)
+		if err == nil && hmac.Equal([]byte(expected), []byte(code)) {
+			if lastUsedStep > 0 && step <= lastUsedStep {
+				return step, true, false
+			}
+			return step, false, true
+		}
+	}
+	return 0, false, false
 }
 
 // SetupPersonal2FA generates a pending TOTP secret and otpauth provisioning URI for username.
@@ -120,6 +141,12 @@ func (m *Manager) SetupPersonal2FA(username string) (TOTPSetupInfo, error) {
 
 // VerifyAndEnablePersonal2FA confirms a TOTP code against the user's pending secret and enables 2FA in vault.luks.
 func (m *Manager) VerifyAndEnablePersonal2FA(username, code string) error {
+	return m.VerifyAndEnablePersonal2FAWithSession(username, code, "")
+}
+
+// VerifyAndEnablePersonal2FAWithSession confirms a TOTP code, records the setup time-step to prevent reuse,
+// invalidates prior trusted devices, and revokes all other active sessions of username.
+func (m *Manager) VerifyAndEnablePersonal2FAWithSession(username, code, keepSessionToken string) error {
 	username = strings.TrimSpace(username)
 	if err := m.ensureIdentityLoaded(); err != nil {
 		return err
@@ -135,11 +162,6 @@ func (m *Manager) VerifyAndEnablePersonal2FA(username, code string) error {
 		m.mu.Unlock()
 		return errors.New("no pending 2FA setup found; restart setup")
 	}
-	if !VerifyTOTPCode(secret, code, time.Now().UTC()) {
-		m.mu.Unlock()
-		return errors.New("invalid 6-digit verification code")
-	}
-
 	usersNext := cloneUsersConfig(m.usersCfg)
 	groupsNext := cloneGroupsConfig(m.groupsCfg)
 	target := findUserInSlice(usersNext.Users, username)
@@ -147,8 +169,15 @@ func (m *Manager) VerifyAndEnablePersonal2FA(username, code string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("user %q not found", username)
 	}
+	matchedStep, _, ok := VerifyTOTPCodeStep(secret, code, time.Now().UTC(), target.TwoFALastUsedStep)
+	if !ok {
+		m.mu.Unlock()
+		return errors.New("invalid 6-digit verification code")
+	}
 	target.TwoFAEnabled = true
 	target.TwoFASecret = secret
+	target.TwoFALastUsedStep = matchedStep
+	target.Trusted2FAGen++
 	authNext := buildAuthConfigFromUsers(usersNext)
 	m.mu.Unlock()
 
@@ -159,6 +188,7 @@ func (m *Manager) VerifyAndEnablePersonal2FA(username, code string) error {
 	m.mu.Lock()
 	delete(m.pendingTOTPSecrets, username)
 	m.mu.Unlock()
+	m.RevokeOtherUserSessions(username, keepSessionToken)
 	return nil
 }
 
@@ -186,6 +216,8 @@ func (m *Manager) DisablePersonal2FA(username, currentPassword string) error {
 	}
 	target.TwoFAEnabled = false
 	target.TwoFASecret = ""
+	target.TwoFALastUsedStep = 0
+	target.Trusted2FAGen++
 	authNext := buildAuthConfigFromUsers(usersNext)
 	m.mu.Unlock()
 
@@ -216,6 +248,8 @@ func (m *Manager) AdminDisableUser2FA(username string) error {
 	}
 	target.TwoFAEnabled = false
 	target.TwoFASecret = ""
+	target.TwoFALastUsedStep = 0
+	target.Trusted2FAGen++
 	delete(m.pendingTOTPSecrets, username)
 	authNext := buildAuthConfigFromUsers(usersNext)
 	m.mu.Unlock()

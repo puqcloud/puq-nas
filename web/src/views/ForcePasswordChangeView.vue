@@ -7,6 +7,8 @@ const emit = defineEmits<{ (e: 'changed'): void }>()
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
+const needsTotp = ref(false)
+const totpCode = ref('')
 const loading = ref(false)
 const errorMsg = ref<string | null>(null)
 
@@ -33,11 +35,15 @@ async function submitChange() {
       body: JSON.stringify({
         current_password: currentPassword.value,
         new_password: newPassword.value,
+        totp_code: needsTotp.value ? totpCode.value.replace(/\s+/g, '') : undefined,
       }),
     })
-    const payload = await res.json()
+    const payload = (await res.json()) as { error?: string; field?: string }
     if (!res.ok) {
-      throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
+      if (payload.field === 'totp_code') {
+        needsTotp.value = true
+      }
+      throw new Error(payload.error || `HTTP ${res.status}`)
     }
     emit('changed')
   } catch (err) {
@@ -93,6 +99,18 @@ async function submitChange() {
             required
             minlength="8"
             class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+          />
+        </div>
+        <div v-if="needsTotp">
+          <label class="block text-xs font-medium text-slate-300 mb-1.5">2FA Verification Code (6 digits)</label>
+          <input
+            v-model="totpCode"
+            type="text"
+            inputmode="numeric"
+            maxlength="7"
+            required
+            placeholder="000000"
+            class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm font-mono tracking-widest text-slate-100 focus:border-amber-500 focus:outline-none"
           />
         </div>
         <button

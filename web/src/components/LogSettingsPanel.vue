@@ -16,6 +16,7 @@ import {
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type { LogOverview, LogRotateResult, LogSettings } from '../desktop/types'
 
 const emit = defineEmits<{
@@ -33,12 +34,17 @@ const notice = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 
 const overview = ref<LogOverview | null>(null)
+const newMutedSource = ref('')
 const form = reactive<LogSettings>({
-  max_total_mb: 1024,
-  max_file_size_mb: 20,
-  max_retention_days: 30,
+  max_total_mb: 256,
+  max_file_size_mb: 5,
+  max_retention_days: 14,
+  max_archives: 5,
   compress_rotated: true,
   min_level: 'INFO',
+  docker_min_level: 'INFO',
+  rate_limit_per_min: 600,
+  muted_sources: [],
   categories: {
     services: true,
     system: true,
@@ -90,17 +96,35 @@ function applySettings(s: LogSettings) {
   form.max_total_mb = s.max_total_mb
   form.max_file_size_mb = s.max_file_size_mb
   form.max_retention_days = s.max_retention_days
+  form.max_archives = s.max_archives ?? 5
   form.compress_rotated = s.compress_rotated
   form.min_level = s.min_level
+  form.docker_min_level = s.docker_min_level || 'INFO'
+  form.rate_limit_per_min = s.rate_limit_per_min ?? 600
+  form.muted_sources = Array.isArray(s.muted_sources) ? [...s.muted_sources] : []
   form.categories = { ...s.categories }
   form.syslog = { ...s.syslog }
+}
+
+function addMutedSource() {
+  const clean = newMutedSource.value.trim()
+  if (!clean) return
+  const list = form.muted_sources ?? []
+  if (!list.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+    form.muted_sources = [...list, clean]
+  }
+  newMutedSource.value = ''
+}
+
+function removeMutedSource(src: string) {
+  form.muted_sources = (form.muted_sources ?? []).filter((x) => x !== src)
 }
 
 async function loadOverview() {
   loading.value = true
   err.value = null
   try {
-    const res = await fetch('/api/v1/logs/overview', { cache: 'no-store' })
+    const res = await fetchWithTimeout('/api/v1/logs/overview', { cache: 'no-store' }, 8000)
     const payload = (await res.json()) as LogOverview & { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
     overview.value = payload
@@ -337,6 +361,53 @@ onMounted(() => {
         <input v-model="form.compress_rotated" type="checkbox" class="rounded" />
         <span>Compress rotated log files with gzip (.gz)</span>
       </label>
+
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 border-t border-slate-800/80 pt-3">
+        <label class="space-y-1">
+          <span class="text-slate-300">Max Archives / Source</span>
+          <input v-model.number="form.max_archives" type="number" min="1" max="200" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-slate-100" />
+          <span class="block text-[10px] text-slate-500">Rotated archives kept per log file</span>
+        </label>
+        <label class="space-y-1">
+          <span class="text-slate-300">Docker Container Min Level</span>
+          <select v-model="form.docker_min_level" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100">
+            <option value="DEBUG">DEBUG</option>
+            <option value="INFO">INFO</option>
+            <option value="WARN">WARN</option>
+            <option value="ERROR">ERROR</option>
+          </select>
+          <span class="block text-[10px] text-slate-500">Filter noisy container stdout logs</span>
+        </label>
+        <label class="space-y-1">
+          <span class="text-slate-300">Container Rate Limit (lines/min)</span>
+          <input v-model.number="form.rate_limit_per_min" type="number" min="0" max="100000" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-slate-100" />
+          <span class="block text-[10px] text-slate-500">0 = unlimited; caps chatty containers</span>
+        </label>
+      </div>
+
+      <div class="space-y-2 border-t border-slate-800/80 pt-3">
+        <div class="text-[11px] font-semibold uppercase text-slate-400">Muted Noisy Sources</div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="newMutedSource"
+            type="text"
+            placeholder="e.g. noisy-container-1"
+            class="w-60 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-100"
+            @keydown.enter.prevent="addMutedSource"
+          />
+          <ActionButton size="xs" @click="addMutedSource">Mute Source</ActionButton>
+        </div>
+        <div v-if="form.muted_sources && form.muted_sources.length > 0" class="flex flex-wrap gap-1.5">
+          <span
+            v-for="src in form.muted_sources"
+            :key="src"
+            class="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-200"
+          >
+            {{ src }}
+            <button type="button" class="text-slate-400 hover:text-rose-400" @click="removeMutedSource(src)">&times;</button>
+          </span>
+        </div>
+      </div>
 
       <div class="border-t border-slate-800/80 pt-3">
         <div class="mb-2 text-[11px] font-semibold uppercase text-slate-400">Collected Sources</div>

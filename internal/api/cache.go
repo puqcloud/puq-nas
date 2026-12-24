@@ -4,10 +4,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/storage"
@@ -36,7 +36,11 @@ func (s *Server) handleStorageCacheCreate(w http.ResponseWriter, r *http.Request
 	}
 	st, err := s.storage.CreateSSDCache(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		code := http.StatusBadRequest
+		if errors.Is(err, storage.ErrLVMOperationConflict) {
+			code = http.StatusConflict
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -65,7 +69,11 @@ func (s *Server) handleStorageCacheRepair(w http.ResponseWriter, r *http.Request
 	id := r.PathValue("id")
 	st, err := s.storage.RepairSSDCache(id, req.DiskDev)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		code := http.StatusBadRequest
+		if errors.Is(err, storage.ErrLVMOperationConflict) {
+			code = http.StatusConflict
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -95,31 +103,23 @@ func (s *Server) handleStorageCacheRemove(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.PathValue("id")
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Minute))
-	var removeErr error
-	if req.Force {
-		removeErr = s.storage.ForceRemoveSSDCache(id)
-	} else {
-		removeErr = s.storage.RemoveSSDCache(id)
-	}
-	if removeErr != nil {
-		msg := removeErr.Error()
-		if !req.Force {
-			msg += " — enable Force Remove to discard the broken cache and try to keep the volume data."
+	job, err := s.storage.StartRemoveSSDCache(id, req.Force)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, storage.ErrLVMOperationConflict) {
+			code = http.StatusConflict
 		}
-		writeError(w, http.StatusBadRequest, msg)
+		writeError(w, code, err.Error())
 		return
 	}
-	if s.notifications != nil {
-		detail := fmt.Sprintf("Cache %s flushed and detached.", id)
-		if req.Force {
-			detail = fmt.Sprintf("Force-removed cache %s (dirty cache data discarded).", id)
-		}
-		s.notifications.Add("Storage", "ssd-cache-remove", "info", "SSD cache removed",
-			detail, "", "storage-manager", "storage")
-	}
-	s.events.Publish("storage.changed", map[string]string{"reason": "ssd_cache_removed"})
-	writeJSON(w, http.StatusOK, map[string]bool{"removed": true})
+	s.events.Publish("storage.changed", map[string]string{"reason": "ssd_cache_remove_started"})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"removing": true,
+		"cache_id": id,
+		"force":    req.Force,
+		"job":      job,
+	})
 }
 
 func (s *Server) handleStorageCacheAdvisor(w http.ResponseWriter, r *http.Request) {

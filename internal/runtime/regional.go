@@ -71,62 +71,118 @@ func defaultRegionalOptions() RegionalOptions {
 	}
 }
 
+var (
+	validDisplayLanguages      = map[string]bool{"browser": true, "en": true}
+	validNotificationLanguages = map[string]bool{"en": true}
+	validCodepages             = map[string]bool{
+		"English":                           true,
+		"UTF-8":                             true,
+		"Cyrillic (Windows-1251)":           true,
+		"Central European (Windows-1250)":   true,
+		"Japanese (Shift-JIS)":              true,
+	}
+)
+
 func normalizeRegionalOptions(in RegionalOptions) (RegionalOptions, error) {
 	def := defaultRegionalOptions()
 
+	if ContainsControlChars(in.DateFormat) {
+		return RegionalOptions{}, &FieldValidationError{Field: "date_format", Message: "date_format must not contain control characters"}
+	}
 	switch strings.TrimSpace(in.DateFormat) {
 	case "", "MM/dd/YYYY":
 		in.DateFormat = "MM/dd/YYYY"
 	case "DD/MM/YYYY", "YYYY-MM-DD":
+		in.DateFormat = strings.TrimSpace(in.DateFormat)
 	default:
-		return RegionalOptions{}, fmt.Errorf("unsupported date_format %q", in.DateFormat)
+		return RegionalOptions{}, &FieldValidationError{Field: "date_format", Message: fmt.Sprintf("unsupported date_format %q", in.DateFormat)}
 	}
 
+	if ContainsControlChars(in.TimeFormat) {
+		return RegionalOptions{}, &FieldValidationError{Field: "time_format", Message: "time_format must not contain control characters"}
+	}
 	switch strings.TrimSpace(in.TimeFormat) {
 	case "", "24h":
 		in.TimeFormat = "24h"
 	case "12h":
+		in.TimeFormat = "12h"
 	default:
-		return RegionalOptions{}, fmt.Errorf("unsupported time_format %q", in.TimeFormat)
+		return RegionalOptions{}, &FieldValidationError{Field: "time_format", Message: fmt.Sprintf("unsupported time_format %q", in.TimeFormat)}
 	}
 
+	if ContainsControlChars(in.Timezone) {
+		return RegionalOptions{}, &FieldValidationError{Field: "timezone", Message: "timezone must not contain control characters"}
+	}
 	tz := strings.TrimSpace(in.Timezone)
 	if tz == "" {
 		tz = def.Timezone
 	}
+	if strings.Contains(tz, "..") || strings.HasPrefix(tz, "/") || strings.HasPrefix(tz, "-") || strings.Contains(tz, "\\") {
+		return RegionalOptions{}, &FieldValidationError{Field: "timezone", Message: fmt.Sprintf("invalid timezone %q", tz)}
+	}
 	if _, err := time.LoadLocation(tz); err != nil {
-		return RegionalOptions{}, fmt.Errorf("invalid timezone %q: %w", tz, err)
+		return RegionalOptions{}, &FieldValidationError{Field: "timezone", Message: fmt.Sprintf("invalid timezone %q: %v", tz, err)}
 	}
 	in.Timezone = tz
 
+	if ContainsControlChars(in.TimeMode) {
+		return RegionalOptions{}, &FieldValidationError{Field: "time_mode", Message: "time_mode must not contain control characters"}
+	}
 	switch strings.TrimSpace(in.TimeMode) {
 	case "", "ntp":
 		in.TimeMode = "ntp"
 	case "manual":
+		in.TimeMode = "manual"
 	default:
-		return RegionalOptions{}, fmt.Errorf("unsupported time_mode %q", in.TimeMode)
+		return RegionalOptions{}, &FieldValidationError{Field: "time_mode", Message: fmt.Sprintf("unsupported time_mode %q", in.TimeMode)}
 	}
 
-	in.NTPServer = strings.TrimSpace(in.NTPServer)
-	if in.NTPServer == "" {
+	if ContainsControlChars(in.NTPServer) {
+		return RegionalOptions{}, &FieldValidationError{Field: "ntp_server", Message: "ntp_server must not contain control characters"}
+	}
+	ntpTrimmed := strings.TrimSpace(in.NTPServer)
+	if ntpTrimmed == "" {
 		in.NTPServer = def.NTPServer
-	}
-	if len(in.NTPServer) > 128 {
-		return RegionalOptions{}, errors.New("ntp_server must be 128 characters or fewer")
+	} else {
+		validatedNTP, err := ValidateHostOrIP("ntp_server", in.NTPServer, 128, true)
+		if err != nil {
+			return RegionalOptions{}, err
+		}
+		in.NTPServer = validatedNTP
 	}
 
-	in.DisplayLanguage = strings.TrimSpace(in.DisplayLanguage)
-	if in.DisplayLanguage == "" {
-		in.DisplayLanguage = def.DisplayLanguage
+	dispLang, err := ValidateSingleLineField("display_language", in.DisplayLanguage, 32)
+	if err != nil {
+		return RegionalOptions{}, err
 	}
-	in.NotificationLanguage = strings.TrimSpace(in.NotificationLanguage)
-	if in.NotificationLanguage == "" {
-		in.NotificationLanguage = def.NotificationLanguage
+	if dispLang == "" {
+		dispLang = def.DisplayLanguage
+	} else if !validDisplayLanguages[dispLang] {
+		return RegionalOptions{}, &FieldValidationError{Field: "display_language", Message: fmt.Sprintf("unsupported display_language %q", dispLang)}
 	}
-	in.Codepage = strings.TrimSpace(in.Codepage)
-	if in.Codepage == "" {
-		in.Codepage = def.Codepage
+	in.DisplayLanguage = dispLang
+
+	notifLang, err := ValidateSingleLineField("notification_language", in.NotificationLanguage, 32)
+	if err != nil {
+		return RegionalOptions{}, err
 	}
+	if notifLang == "" {
+		notifLang = def.NotificationLanguage
+	} else if !validNotificationLanguages[notifLang] {
+		return RegionalOptions{}, &FieldValidationError{Field: "notification_language", Message: fmt.Sprintf("unsupported notification_language %q", notifLang)}
+	}
+	in.NotificationLanguage = notifLang
+
+	cp, err := ValidateSingleLineField("codepage", in.Codepage, 64)
+	if err != nil {
+		return RegionalOptions{}, err
+	}
+	if cp == "" {
+		cp = def.Codepage
+	} else if !validCodepages[cp] {
+		return RegionalOptions{}, &FieldValidationError{Field: "codepage", Message: fmt.Sprintf("unsupported codepage %q", cp)}
+	}
+	in.Codepage = cp
 
 	return in, nil
 }
@@ -203,7 +259,44 @@ func (m *Manager) loadRegionalOptions() RegionalOptions {
 	}
 	norm, err := normalizeRegionalOptions(parsed)
 	if err != nil {
-		return def
+		log.Printf("[WARN] puqnas-system: migrating invalid persisted regional options (%v)", err)
+		migrated := def
+		if !ContainsControlChars(parsed.DateFormat) {
+			if f := strings.TrimSpace(parsed.DateFormat); f == "MM/dd/YYYY" || f == "DD/MM/YYYY" || f == "YYYY-MM-DD" {
+				migrated.DateFormat = f
+			}
+		}
+		if !ContainsControlChars(parsed.TimeFormat) {
+			if f := strings.TrimSpace(parsed.TimeFormat); f == "24h" || f == "12h" {
+				migrated.TimeFormat = f
+			}
+		}
+		if !ContainsControlChars(parsed.Timezone) {
+			if tz := strings.TrimSpace(parsed.Timezone); tz != "" && !strings.Contains(tz, "..") {
+				if _, tzErr := time.LoadLocation(tz); tzErr == nil {
+					migrated.Timezone = tz
+				}
+			}
+		}
+		if !ContainsControlChars(parsed.TimeMode) {
+			if m := strings.TrimSpace(parsed.TimeMode); m == "ntp" || m == "manual" {
+				migrated.TimeMode = m
+			}
+		}
+		if srv, ntpErr := ValidateHostOrIP("ntp_server", parsed.NTPServer, 128, true); ntpErr == nil {
+			migrated.NTPServer = srv
+		}
+		if dl := strings.TrimSpace(parsed.DisplayLanguage); validDisplayLanguages[dl] {
+			migrated.DisplayLanguage = dl
+		}
+		if nl := strings.TrimSpace(parsed.NotificationLanguage); validNotificationLanguages[nl] {
+			migrated.NotificationLanguage = nl
+		}
+		if cp := strings.TrimSpace(parsed.Codepage); validCodepages[cp] {
+			migrated.Codepage = cp
+		}
+		migrated.NTPServiceEnabled = parsed.NTPServiceEnabled
+		return migrated
 	}
 	return norm
 }
@@ -267,6 +360,12 @@ func (m *Manager) SaveRegionalOptions(req UpdateRegionalRequest) (RegionalStatus
 		return RegionalStatus{}, err
 	}
 
+	if ContainsControlChars(req.ManualDate) {
+		return RegionalStatus{}, &FieldValidationError{Field: "manual_date", Message: "manual_date must not contain control characters"}
+	}
+	if ContainsControlChars(req.ManualTime) {
+		return RegionalStatus{}, &FieldValidationError{Field: "manual_time", Message: "manual_time must not contain control characters"}
+	}
 	var manualTarget time.Time
 	if norm.TimeMode == "manual" && (strings.TrimSpace(req.ManualDate) != "" || strings.TrimSpace(req.ManualTime) != "") {
 		parsed, pErr := parseManualDateTime(req.ManualDate, req.ManualTime, norm.Timezone)
@@ -314,9 +413,16 @@ func (m *Manager) SaveRegionalOptions(req UpdateRegionalRequest) (RegionalStatus
 // SyncRegionalNTPNow performs an immediate SNTP query against serverOverride (or configured server) and sets OS clock.
 func (m *Manager) SyncRegionalNTPNow(serverOverride string) (RegionalStatus, error) {
 	opts := m.loadRegionalOptions()
+	if ContainsControlChars(serverOverride) {
+		return m.GetRegionalStatus(), &FieldValidationError{Field: "ntp_server", Message: "ntp_server must not contain control characters"}
+	}
 	server := strings.TrimSpace(serverOverride)
 	if server == "" {
 		server = opts.NTPServer
+	} else if validated, err := ValidateHostOrIP("ntp_server", server, 128, true); err != nil {
+		return m.GetRegionalStatus(), err
+	} else {
+		server = validated
 	}
 
 	remoteTime, offset, err := system.QueryNTP(server, 4*time.Second)

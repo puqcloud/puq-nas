@@ -218,20 +218,36 @@ onMounted(() => {
         <div class="flex items-center gap-2 text-[11px]">
           <span
             class="rounded-full px-2 py-0.5 font-mono"
-            :class="status?.ssh_running ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'"
+            :class="status?.ssh_running
+              ? 'bg-emerald-500/15 text-emerald-300'
+              : (status?.ssh_error || status?.config?.ssh_enabled)
+                ? 'bg-rose-500/15 text-rose-300'
+                : 'bg-slate-800 text-slate-400'"
+            :title="status?.ssh_error || ''"
           >
-            SSH: {{ status?.ssh_running ? 'Running' : 'Stopped' }}
+            SSH: {{ status?.ssh_running ? 'Running' : (status?.ssh_error || status?.config?.ssh_enabled) ? 'Error' : 'Stopped' }}
           </span>
           <span
             class="rounded-full px-2 py-0.5 font-mono"
-            :class="status?.snmp_running ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'"
+            :class="status?.snmp_running
+              ? 'bg-emerald-500/15 text-emerald-300'
+              : (status?.snmp_error || status?.config?.snmp_enabled)
+                ? 'bg-rose-500/15 text-rose-300'
+                : 'bg-slate-800 text-slate-400'"
+            :title="status?.snmp_error || ''"
           >
-            SNMP: {{ status?.snmp_running ? 'Running' : 'Stopped' }}
+            SNMP: {{ status?.snmp_running ? 'Running' : (status?.snmp_error || status?.config?.snmp_enabled) ? 'Error' : 'Stopped' }}
           </span>
         </div>
       </div>
 
       <InlineErrorAlert :message="errMsg" />
+      <div v-if="status?.ssh_error" class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+        <strong>SSH Daemon Error:</strong> {{ status.ssh_error }}
+      </div>
+      <div v-if="status?.snmp_error" class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+        <strong>SNMP Daemon Error:</strong> {{ status.snmp_error }}
+      </div>
       <div v-if="okMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
         {{ okMsg }}
       </div>

@@ -82,20 +82,25 @@ func SendEmail(cfg EmailSettings, recipients []string, subject, body string) err
 		}
 	}
 
+	fromList := ExtractEnvelopeEmails(sanitizeHeader(cfg.SenderEmail))
 	from := sanitizeHeader(cfg.SenderEmail)
+	if len(fromList) > 0 {
+		from = fromList[0]
+	}
 	if err := client.Mail(from); err != nil {
 		return fmt.Errorf("SMTP MAIL FROM: %w", err)
 	}
 	cleanRcpts := make([]string, 0, len(recipients))
 	for _, r := range recipients {
-		rcpt := sanitizeHeader(r)
-		if rcpt == "" {
-			continue
+		for _, addrOne := range ExtractEnvelopeEmails(sanitizeHeader(r)) {
+			if addrOne == "" {
+				continue
+			}
+			if err := client.Rcpt(addrOne); err != nil {
+				return fmt.Errorf("SMTP RCPT TO %s: %w", addrOne, err)
+			}
+			cleanRcpts = append(cleanRcpts, addrOne)
 		}
-		if err := client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("SMTP RCPT TO %s: %w", rcpt, err)
-		}
-		cleanRcpts = append(cleanRcpts, rcpt)
 	}
 
 	wc, err := client.Data()
@@ -160,15 +165,25 @@ func isBlockedWebhookIP(ip net.IP) bool {
 		if ip4[0] == 100 && ip4[1] == 100 && ip4[2] == 100 && ip4[3] == 200 {
 			return true
 		}
+		// RFC 6598 CGNAT
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 && !allowLoopbackWebhookForTest.Load() {
+			return true
+		}
 	}
 	if ip.IsLoopback() {
 		return !allowLoopbackWebhookForTest.Load()
 	}
+	if ip.IsPrivate() && !allowLoopbackWebhookForTest.Load() {
+		return true
+	}
 	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
 
-// ValidateWebhookURL checks that rawURL is an http/https URL not targeting loopback, metadata, or link-local addresses.
+// ValidateWebhookURL checks that rawURL is an http/https URL not targeting loopback, private, metadata, or link-local addresses.
 func ValidateWebhookURL(rawURL string) error {
+	if containsControlChars(rawURL) {
+		return fmt.Errorf("%w: URL must not contain control characters", ErrWebhookURLBlocked)
+	}
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return errors.New("webhook URL is required")

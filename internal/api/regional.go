@@ -27,7 +27,7 @@ func (s *Server) handleSystemRegionalPut(w http.ResponseWriter, r *http.Request)
 	}
 	st, err := s.runtime.SaveRegionalOptions(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeValidationOrBadRequest(w, err)
 		return
 	}
 	s.events.Publish("system.regional", st)

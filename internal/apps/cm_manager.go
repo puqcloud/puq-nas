@@ -191,6 +191,12 @@ func (m *Manager) ensureCMLoaded() {
 				m.cmLogs = logs
 			}
 		}
+		if raw, err := m.systemClient.ReadVaultFile(cmMigrationVaultFile); err == nil {
+			var st CMServiceMigrationStatus
+			if json.Unmarshal(raw, &st) == nil {
+				m.cmMigrateState = st
+			}
+		}
 	}
 	m.cmLoaded = true
 }
@@ -324,63 +330,6 @@ func ValidateUserProjectPath(rawPath string) (string, error) {
 	return "", errors.New("path must reside inside @puq-docker-user, a shared folder (@shares/<name>), or user home (@homes/<user>)")
 }
 
-// GetCMOverview aggregates user projects, containers, images, and live resource metrics.
-func (m *Manager) GetCMOverview(ctx context.Context) map[string]any {
-	containers := m.ListUserContainers(ctx, true)
-	projects := m.buildUserProjectsFromContainers(containers)
-	images := m.ListUserImages(ctx)
-
-	var runningC, stoppedC, unhealthyC int
-	var totalCPU float64
-	var totalMemUsed, totalMemLim, totalRx, totalTx uint64
-	for _, c := range containers {
-		if strings.EqualFold(c.State, "running") {
-			runningC++
-			totalCPU += c.CPUPercent
-			totalMemUsed += c.MemoryUsed
-			totalMemLim += c.MemoryLim
-			totalRx += c.NetRxBytes
-			totalTx += c.NetTxBytes
-		} else {
-			stoppedC++
-		}
-		if strings.EqualFold(c.Health, "unhealthy") {
-			unhealthyC++
-		}
-	}
-
-	var totalImgBytes int64
-	for _, img := range images {
-		totalImgBytes += img.Size
-	}
-
-	return map[string]any{
-		"engine": m.daemon.Status(ctx),
-		"projects": map[string]int{
-			"total":   len(projects),
-			"running": countProjectsByStatus(projects, "running"),
-			"stopped": countProjectsByStatus(projects, "stopped"),
-		},
-		"containers": map[string]int{
-			"total":     len(containers),
-			"running":   runningC,
-			"stopped":   stoppedC,
-			"unhealthy": unhealthyC,
-		},
-		"images": map[string]any{
-			"count":      len(images),
-			"size_bytes": totalImgBytes,
-		},
-		"telemetry": map[string]any{
-			"cpu_percent":  totalCPU,
-			"memory_used":  totalMemUsed,
-			"memory_limit": totalMemLim,
-			"net_rx_bytes": totalRx,
-			"net_tx_bytes": totalTx,
-		},
-	}
-}
-
 func countProjectsByStatus(list []CMProject, status string) int {
 	n := 0
 	for _, p := range list {
@@ -402,14 +351,19 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 	m.ensureCMLoaded()
 	m.cmMu.RLock()
 	out := make([]CMProject, 0, len(m.cmProjects))
+	var clearedIDs []string
 	for _, p := range m.cmProjects {
 		cp := *p
 		var runCnt, totCnt int
+		hasContainerIssue := false
 		for _, c := range containers {
 			if c.ProjectID == cp.ID || strings.EqualFold(c.Project, cp.Name) || strings.EqualFold(c.Project, composeProjectName(cp.Name)) {
 				totCnt++
 				if strings.EqualFold(c.State, "running") {
 					runCnt++
+				}
+				if _, isIssue := containerIssueFor(c); isIssue {
+					hasContainerIssue = true
 				}
 			}
 		}
@@ -420,6 +374,10 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 			cp.Status = "stopped"
 		case runCnt == totCnt:
 			cp.Status = "running"
+			if !hasContainerIssue && strings.TrimSpace(cp.LastError) != "" {
+				cp.LastError = ""
+				clearedIDs = append(clearedIDs, cp.ID)
+			}
 		case runCnt > 0:
 			cp.Status = "partial"
 		default:
@@ -429,6 +387,21 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 	}
 	m.cmMu.RUnlock()
 
+	if len(clearedIDs) > 0 {
+		m.cmMu.Lock()
+		changed := false
+		for _, id := range clearedIDs {
+			if cur, ok := m.cmProjects[id]; ok && strings.TrimSpace(cur.LastError) != "" {
+				cur.LastError = ""
+				changed = true
+			}
+		}
+		m.cmMu.Unlock()
+		if changed {
+			go m.saveCMProjectsToVault()
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
 	})
@@ -437,6 +410,11 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 
 // GetUserProject returns a project's live compose.yaml, .env, visual model, and containers.
 func (m *Manager) GetUserProject(ctx context.Context, id string) (CMProjectDetail, error) {
+	return m.GetUserProjectWithStats(ctx, id, true)
+}
+
+// GetUserProjectWithStats returns project details and optionally includes live per-container stats.
+func (m *Manager) GetUserProjectWithStats(ctx context.Context, id string, withStats bool) (CMProjectDetail, error) {
 	m.ensureCMLoaded()
 	m.cmMu.RLock()
 	p, ok := m.cmProjects[id]
@@ -454,7 +432,7 @@ func (m *Manager) GetUserProject(ctx context.Context, id string) (CMProjectDetai
 	rawEnv, _ := os.ReadFile(proj.EnvFile)
 	visual, _ := m.ParseComposeToVisual(ctx, proj.Name, string(rawYAML), string(rawEnv))
 
-	allC := m.ListUserContainers(ctx, true)
+	allC := m.ListUserContainers(ctx, withStats)
 	var projC []CMContainerRow
 	for _, c := range allC {
 		if c.ProjectID == proj.ID || strings.EqualFold(c.Project, proj.Name) || strings.EqualFold(c.Project, composeProjectName(proj.Name)) {
@@ -542,12 +520,53 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 			alt := filepath.Join(projDir, "docker-compose.yml")
 			raw, err = os.ReadFile(alt)
 			if err != nil {
-				return CMProjectDetail{}, fmt.Errorf("no compose.yaml or docker-compose.yml found in %s", projDir)
+				alt2 := filepath.Join(projDir, "compose.yml")
+				raw, err = os.ReadFile(alt2)
+				if err != nil {
+					alt3 := filepath.Join(projDir, "docker-compose.yaml")
+					raw, err = os.ReadFile(alt3)
+					if err != nil {
+						return CMProjectDetail{}, fmt.Errorf("no compose.yaml or docker-compose.yml found in %s", projDir)
+					}
+					composePath = alt3
+				} else {
+					composePath = alt2
+				}
+			} else {
+				composePath = alt
 			}
-			composePath = alt
+		}
+		if envRaw, eerr := os.ReadFile(envPath); eerr == nil && strings.TrimSpace(req.EnvText) == "" {
+			req.EnvText = string(envRaw)
 		}
 		yamlContent = string(raw)
+		normalized, _, nerr := NormalizeComposeYAMLServiceNames(name, yamlContent)
+		if nerr != nil {
+			return CMProjectDetail{}, nerr
+		}
+		if normalized != yamlContent {
+			backup := composePath + ".pre-service-prefix.bak"
+			_ = os.WriteFile(backup, raw, 0o644)
+			if werr := os.WriteFile(composePath, []byte(normalized), 0o644); werr != nil {
+				return CMProjectDetail{}, fmt.Errorf("write normalized compose file: %w", werr)
+			}
+			yamlContent = normalized
+			m.appendCMLogScoped("INFO", actor, name, "", "Normalized service names in existing project %s (backup: %s)", name, filepath.Base(backup))
+		}
+		parsed, perr := m.ValidateComposeYAML(ctx, name, yamlContent, req.EnvText)
+		if perr != nil {
+			return CMProjectDetail{}, perr
+		}
+		if len(parsed.Services) == 0 {
+			return CMProjectDetail{}, errors.New("compose.yaml must define at least one service under services:")
+		}
+		if verr := validateVisualDevices(parsed); verr != nil {
+			return CMProjectDetail{}, verr
+		}
 	} else {
+		if strings.TrimSpace(req.ComposeYAML) == "" && (req.Visual == nil || len(req.Visual.Services) == 0) {
+			return CMProjectDetail{}, errors.New("compose.yaml content or visual services are required")
+		}
 		if err := os.MkdirAll(projDir, 0o755); err != nil {
 			return CMProjectDetail{}, fmt.Errorf("create project directory: %w", err)
 		}
@@ -558,14 +577,24 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 			yamlContent = RenderVisualToComposeYAML(name, *req.Visual)
 		} else {
 			yamlContent = strings.TrimSpace(req.ComposeYAML) + "\n"
-			if parsed, perr := m.ParseComposeToVisual(ctx, name, yamlContent, req.EnvText); perr == nil {
-				if verr := validateVisualDevices(parsed); verr != nil {
-					return CMProjectDetail{}, verr
-				}
+			normalized, _, nerr := NormalizeComposeYAMLServiceNames(name, yamlContent)
+			if nerr != nil {
+				return CMProjectDetail{}, nerr
 			}
-		}
-		if strings.TrimSpace(yamlContent) == "" {
-			return CMProjectDetail{}, errors.New("compose.yaml content or visual services are required")
+			yamlContent = normalized
+			if !strings.HasSuffix(yamlContent, "\n") {
+				yamlContent += "\n"
+			}
+			parsed, perr := m.ValidateComposeYAML(ctx, name, yamlContent, req.EnvText)
+			if perr != nil {
+				return CMProjectDetail{}, perr
+			}
+			if len(parsed.Services) == 0 {
+				return CMProjectDetail{}, errors.New("compose.yaml must define at least one service under services:")
+			}
+			if verr := validateVisualDevices(parsed); verr != nil {
+				return CMProjectDetail{}, verr
+			}
 		}
 		if err := os.WriteFile(composePath, []byte(yamlContent), 0o644); err != nil {
 			return CMProjectDetail{}, fmt.Errorf("write compose.yaml: %w", err)
@@ -596,6 +625,7 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 	m.cmProjects[proj.ID] = &proj
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
+	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, proj.Name, "", "Created Compose project %s (%s)", proj.Name, proj.Path)
 
 	if req.StartNow {
@@ -625,12 +655,22 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 	if strings.TrimSpace(composeYAML) == "" {
 		return CMProjectDetail{}, errors.New("compose.yaml content cannot be empty")
 	}
-	if visual == nil {
-		if parsed, perr := m.ParseComposeToVisual(ctx, proj.Name, composeYAML, envText); perr == nil {
-			if verr := validateVisualDevices(parsed); verr != nil {
-				return CMProjectDetail{}, verr
-			}
+	if visual == nil || len(visual.Services) == 0 {
+		normalized, _, nerr := NormalizeComposeYAMLServiceNames(proj.Name, composeYAML)
+		if nerr != nil {
+			return CMProjectDetail{}, nerr
 		}
+		composeYAML = normalized
+	}
+	parsed, perr := m.ValidateComposeYAML(ctx, proj.Name, composeYAML, envText)
+	if perr != nil {
+		return CMProjectDetail{}, perr
+	}
+	if len(parsed.Services) == 0 {
+		return CMProjectDetail{}, errors.New("compose.yaml must define at least one service under services:")
+	}
+	if verr := validateVisualDevices(parsed); verr != nil {
+		return CMProjectDetail{}, verr
 	}
 	if err := os.WriteFile(proj.ComposeFile, []byte(strings.TrimSpace(composeYAML)+"\n"), 0o644); err != nil {
 		return CMProjectDetail{}, fmt.Errorf("save compose.yaml: %w", err)
@@ -652,6 +692,7 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 	}
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
+	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, proj.Name, "", "Updated Compose configuration for project %s", proj.Name)
 	return m.GetUserProject(ctx, id)
 }
@@ -719,8 +760,30 @@ func (m *Manager) DeleteUserProject(ctx context.Context, id string, deleteFiles 
 	delete(m.cmProjects, id)
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
+	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, proj.Name, "", "Deleted Compose project %s (delete_files=%v, deleted_vdisks=%d)", proj.Name, deleteFiles, len(delSet))
 	return nil
+}
+
+// projectComposeArgs builds the `docker compose` subcommand arguments for a project lifecycle action.
+func projectComposeArgs(action string) ([]string, error) {
+	switch action {
+	case "up":
+		// Use local images when present; only pull images that are missing locally.
+		return []string{"up", "-d", "--remove-orphans", "--pull=missing"}, nil
+	case "start":
+		return []string{"start"}, nil
+	case "stop":
+		return []string{"stop"}, nil
+	case "restart":
+		return []string{"restart"}, nil
+	case "down":
+		return []string{"down", "--remove-orphans"}, nil
+	case "pull":
+		return []string{"pull"}, nil
+	default:
+		return nil, fmt.Errorf("unsupported compose action %q", action)
+	}
 }
 
 // RunProjectComposeAction executes `docker compose` lifecycle actions and streams output lines.
@@ -751,25 +814,12 @@ func (m *Manager) RunProjectComposeAction(ctx context.Context, id, action, actor
 		}
 	}
 
-	var subArgs []string
-	switch action {
-	case "up":
-		subArgs = []string{"up", "-d", "--remove-orphans"}
-	case "start":
-		subArgs = []string{"start"}
-	case "stop":
-		subArgs = []string{"stop"}
-	case "restart":
-		subArgs = []string{"restart"}
-	case "down":
-		subArgs = []string{"down", "--remove-orphans"}
-	case "pull":
-		subArgs = []string{"pull"}
-	default:
-		return fmt.Errorf("unsupported compose action %q", action)
+	subArgs, err := projectComposeArgs(action)
+	if err != nil {
+		return err
 	}
 
-	err := m.engine.ComposeStream(ctx, composeProjectName(proj.Name), proj.ComposeFile, proj.EnvFile, nil, onLine, subArgs...)
+	err = m.engine.ComposeStream(ctx, composeProjectName(proj.Name), proj.ComposeFile, proj.EnvFile, nil, onLine, subArgs...)
 	m.cmMu.Lock()
 	if cur, exists := m.cmProjects[id]; exists {
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -781,6 +831,7 @@ func (m *Manager) RunProjectComposeAction(ctx context.Context, id, action, actor
 	}
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
+	m.InvalidateCMCaches()
 	if err != nil {
 		m.appendCMLogScoped("ERROR", actor, proj.Name, "", "Project %s compose %s failed: %s", proj.Name, action, sanitizeCMErrorSummary(err))
 		return err
@@ -790,15 +841,53 @@ func (m *Manager) RunProjectComposeAction(ctx context.Context, id, action, actor
 }
 
 func ensureHostTimezoneFiles() {
-	if fi, err := os.Lstat("/etc/localtime"); err == nil {
-		if fi.IsDir() {
-			_ = os.RemoveAll("/etc/localtime")
+	rawTZ, err := os.ReadFile("/etc/timezone")
+	tz := ""
+	if err == nil {
+		tz = strings.TrimSpace(string(rawTZ))
+	}
+	ensureHostTimezoneFilesForTZ(tz)
+}
+
+func ensureHostTimezoneFilesForTZ(tzName string) {
+	tz := strings.TrimSpace(tzName)
+	if tz == "" || tz == "UTC" {
+		tz = "Etc/UTC"
+	}
+	zoneFile := filepath.Join("/usr/share/zoneinfo", filepath.FromSlash(tz))
+	if fi, err := os.Stat(zoneFile); err != nil || fi.IsDir() {
+		tz = "Etc/UTC"
+		zoneFile = "/usr/share/zoneinfo/Etc/UTC"
+	}
+	if _, err := os.Stat(zoneFile); err == nil {
+		needLink := false
+		if fi, err := os.Lstat("/etc/localtime"); err != nil {
+			needLink = true
+		} else if fi.IsDir() {
+			needLink = true
+		} else if fi.Mode()&os.ModeSymlink != 0 {
+			if target, rerr := os.Readlink("/etc/localtime"); rerr != nil || target != zoneFile {
+				needLink = true
+			}
 		} else {
-			return
+			needLink = true
+		}
+		if needLink {
+			_ = os.RemoveAll("/etc/localtime")
+			_ = os.Symlink(zoneFile, "/etc/localtime")
 		}
 	}
-	if _, err := os.Stat("/usr/share/zoneinfo/Etc/UTC"); err == nil {
-		_ = os.Symlink("/usr/share/zoneinfo/Etc/UTC", "/etc/localtime")
+
+	tzText := strings.TrimSpace(tzName)
+	if tzText == "" {
+		tzText = "UTC"
+	}
+	if fi, err := os.Lstat("/etc/timezone"); err == nil && fi.IsDir() {
+		_ = os.RemoveAll("/etc/timezone")
+	}
+	curTZ, err := os.ReadFile("/etc/timezone")
+	if err != nil || strings.TrimSpace(string(curTZ)) != tzText {
+		_ = writeFileAtomic("/etc/timezone", []byte(tzText+"\n"), 0o644)
 	}
 }
 
@@ -854,12 +943,19 @@ func (m *Manager) ValidateComposeYAML(ctx context.Context, projectName, composeY
 			if cerr != nil {
 				return CMVisualModel{}, cerr
 			}
-			if model, perr := parseComposeConfigJSON(rawJSON); perr == nil {
+			if model, perr := parseComposeConfigJSON(projectName, rawJSON); perr == nil {
+				if normalized, _, nerr := NormalizeVisualModelServiceNames(projectName, model); nerr == nil {
+					return normalized, nil
+				}
 				return model, nil
 			}
 		}
 	}
-	return parseComposeFallbackYAML(composeYAML), nil
+	model := parseComposeFallbackYAML(composeYAML)
+	if normalized, _, nerr := NormalizeVisualModelServiceNames(projectName, model); nerr == nil {
+		model = normalized
+	}
+	return model, nil
 }
 
 // ExportProjectTar builds an in-memory tar archive containing compose.yaml and optional .env.
@@ -929,6 +1025,129 @@ func (m *Manager) GetUserProjectLogs(ctx context.Context, id, service string, ta
 	return buf.String(), nil
 }
 
+// effectiveContainerStatus normalizes Docker state and healthcheck into a single UI status.
+func effectiveContainerStatus(ins docker.ContainerInspect) (state, effective, health string) {
+	state = strings.ToLower(strings.TrimSpace(ins.State.Status))
+	if state == "" {
+		switch {
+		case ins.State.Running:
+			state = "running"
+		case ins.State.Paused:
+			state = "paused"
+		case ins.State.Restarting:
+			state = "restarting"
+		case ins.State.Dead:
+			state = "dead"
+		default:
+			state = "stopped"
+		}
+	}
+	if ins.State.Health != nil {
+		h := strings.ToLower(strings.TrimSpace(ins.State.Health.Status))
+		if h != "" && h != "none" {
+			health = h
+		}
+	}
+	effective = state
+	switch {
+	case ins.State.Restarting || state == "restarting":
+		effective = "restarting"
+	case ins.State.Paused || state == "paused":
+		effective = "paused"
+	case ins.State.Dead || state == "dead":
+		effective = "dead"
+	case health != "" && (state == "running" || ins.State.Running):
+		effective = health
+	}
+	return state, effective, health
+}
+
+type cachedCMInspect struct {
+	state     string
+	status    string
+	fetchedAt time.Time
+	inspect   docker.ContainerInspect
+}
+
+func (m *Manager) getCachedContainerInspect(ctx context.Context, row docker.ContainerSummary) (docker.ContainerInspect, error) {
+	const inspectTTL = 15 * time.Second
+	m.cmInspectMu.Lock()
+	if m.cmInspectCache != nil {
+		if ent, ok := m.cmInspectCache[row.ID]; ok &&
+			ent.state == row.State &&
+			ent.status == row.Status &&
+			time.Since(ent.fetchedAt) < inspectTTL {
+			m.cmInspectMu.Unlock()
+			return ent.inspect, nil
+		}
+	}
+	m.cmInspectMu.Unlock()
+
+	iCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	ins, err := m.engine.InspectContainer(iCtx, row.ID)
+	if err != nil {
+		return docker.ContainerInspect{}, err
+	}
+	m.cmInspectMu.Lock()
+	if m.cmInspectCache == nil {
+		m.cmInspectCache = make(map[string]cachedCMInspect)
+	}
+	m.cmInspectCache[row.ID] = cachedCMInspect{
+		state:     row.State,
+		status:    row.Status,
+		fetchedAt: time.Now(),
+		inspect:   ins,
+	}
+	m.cmInspectMu.Unlock()
+	return ins, nil
+}
+
+func fallbackHealthFromStatus(status string) string {
+	low := strings.ToLower(status)
+	switch {
+	case strings.Contains(low, "(healthy)"):
+		return "healthy"
+	case strings.Contains(low, "(unhealthy)"):
+		return "unhealthy"
+	case strings.Contains(low, "(health: starting)"):
+		return "starting"
+	default:
+		return ""
+	}
+}
+
+func fallbackPortsFromSummary(ports []docker.ContainerSummaryPort) []CMVisualPort {
+	if len(ports) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ports))
+	out := make([]CMVisualPort, 0, len(ports))
+	for _, p := range ports {
+		cport := strconv.Itoa(int(p.PrivatePort))
+		proto := strings.ToLower(strings.TrimSpace(p.Type))
+		if proto == "" {
+			proto = "tcp"
+		}
+		hport := ""
+		if p.PublicPort > 0 {
+			hport = strconv.Itoa(int(p.PublicPort))
+		}
+		key := hport + "|" + cport + "|" + proto
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, CMVisualPort{
+			HostIP:        p.IP,
+			HostPort:      hport,
+			ContainerPort: cport,
+			Protocol:      proto,
+		})
+	}
+	return out
+}
+
 // ListUserContainers returns all Docker containers excluding puqnas.scope=app.
 func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMContainerRow {
 	m.ensureCMLoaded()
@@ -937,6 +1156,14 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 	}
 	rows, err := m.engine.ListContainers(ctx, true, "")
 	if err != nil {
+		return []CMContainerRow{}
+	}
+	return m.listUserContainersFromRows(ctx, rows, withStats)
+}
+
+func (m *Manager) listUserContainersFromRows(ctx context.Context, rows []docker.ContainerSummary, withStats bool) []CMContainerRow {
+	m.ensureCMLoaded()
+	if m.engine == nil {
 		return []CMContainerRow{}
 	}
 
@@ -953,6 +1180,7 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 	}
 	m.cmMu.RUnlock()
 
+	userRows := make([]docker.ContainerSummary, 0, len(rows))
 	out := make([]CMContainerRow, 0, len(rows))
 	for _, c := range rows {
 		if isAppScopedLabels(c.Labels) {
@@ -977,43 +1205,85 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 			netNames = append(netNames, netKey)
 		}
 		sort.Strings(netNames)
+		state := strings.ToLower(strings.TrimSpace(c.State))
+		health := fallbackHealthFromStatus(c.Status)
+		eff := state
+		if health != "" && state == "running" {
+			eff = health
+		}
+		userRows = append(userRows, c)
 		out = append(out, CMContainerRow{
-			ID:        c.ID,
-			ShortID:   c.ID[:min(12, len(c.ID))],
-			Name:      name,
-			Image:     c.Image,
-			ProjectID: projByName[strings.ToLower(projName)],
-			Project:   projName,
-			Service:   c.Labels["com.docker.compose.service"],
-			State:     c.State,
-			Status:    c.Status,
-			Networks:  netNames,
-			Labels:    c.Labels,
+			ID:              c.ID,
+			ShortID:         c.ID[:min(12, len(c.ID))],
+			Name:            name,
+			Image:           c.Image,
+			ImageID:         c.ImageID,
+			ProjectID:       projByName[strings.ToLower(projName)],
+			Project:         projName,
+			Service:         c.Labels["com.docker.compose.service"],
+			State:           state,
+			Status:          c.Status,
+			Health:          health,
+			EffectiveStatus: eff,
+			Restarting:      state == "restarting",
+			Paused:          state == "paused",
+			Dead:            state == "dead",
+			Ports:           fallbackPortsFromSummary(c.Ports),
+			Networks:        netNames,
+			Labels:          c.Labels,
 		})
 	}
 
-	if withStats && len(out) > 0 {
-		sem := make(chan struct{}, 8)
+	if len(out) > 0 {
+		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
 		for i := range out {
 			wg.Add(1)
-			go func(idx int) {
+			go func(idx int, sum docker.ContainerSummary) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				cid := out[idx].ID
-				if ins, ierr := m.engine.InspectContainer(ctx, cid); ierr == nil {
+				if ins, ierr := m.getCachedContainerInspect(ctx, sum); ierr == nil {
+					state, eff, health := effectiveContainerStatus(ins)
+					out[idx].State = state
+					out[idx].EffectiveStatus = eff
+					out[idx].Health = health
+					out[idx].Restarting = ins.State.Restarting || state == "restarting"
+					out[idx].Paused = ins.State.Paused || state == "paused"
+					out[idx].Dead = ins.State.Dead || state == "dead"
+					out[idx].RestartCount = ins.RestartCount
+					out[idx].ExitCode = ins.State.ExitCode
+					out[idx].StartedAt = ins.State.StartedAt
+					out[idx].FinishedAt = ins.State.FinishedAt
+					out[idx].Created = ins.Created
+					if hc := ins.Config.Healthcheck; hc != nil && len(hc.Test) > 0 {
+						disabled := len(hc.Test) == 1 && strings.EqualFold(strings.TrimSpace(hc.Test[0]), "NONE")
+						out[idx].HasHealthcheck = !disabled
+					}
 					if ins.State.Health != nil {
-						out[idx].Health = ins.State.Health.Status
+						out[idx].HealthFailingStreak = ins.State.Health.FailingStreak
+						logs := ins.State.Health.Log
+						if len(logs) > 5 {
+							logs = logs[len(logs)-5:]
+						}
+						for _, entry := range logs {
+							out[idx].HealthLog = append(out[idx].HealthLog, CMHealthLogEntry{
+								Start:    entry.Start,
+								End:      entry.End,
+								ExitCode: entry.ExitCode,
+								Output:   strings.TrimSpace(entry.Output),
+							})
+						}
 					}
 					seenPorts := make(map[string]struct{})
+					var ports []CMVisualPort
 					for portProto, bindings := range ins.NetworkSettings.Ports {
 						cport, proto := splitProto(portProto)
 						if len(bindings) == 0 {
 							key := "|" + cport + "|" + proto
 							if _, dup := seenPorts[key]; !dup {
 								seenPorts[key] = struct{}{}
-								out[idx].Ports = append(out[idx].Ports, CMVisualPort{
+								ports = append(ports, CMVisualPort{
 									ContainerPort: cport,
 									Protocol:      proto,
 								})
@@ -1026,7 +1296,7 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 								continue
 							}
 							seenPorts[key] = struct{}{}
-							out[idx].Ports = append(out[idx].Ports, CMVisualPort{
+							ports = append(ports, CMVisualPort{
 								HostIP:        b.HostIP,
 								HostPort:      b.HostPort,
 								ContainerPort: cport,
@@ -1034,8 +1304,8 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 							})
 						}
 					}
-					sort.Slice(out[idx].Ports, func(a, b int) bool {
-						pa, pb := out[idx].Ports[a], out[idx].Ports[b]
+					sort.Slice(ports, func(a, b int) bool {
+						pa, pb := ports[a], ports[b]
 						if pa.HostPort != pb.HostPort {
 							return pa.HostPort < pb.HostPort
 						}
@@ -1044,17 +1314,26 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 						}
 						return pa.Protocol < pb.Protocol
 					})
+					out[idx].Ports = ports
 				}
-				if strings.EqualFold(out[idx].State, "running") {
-					if st, serr := m.getCachedContainerStats(ctx, cid); serr == nil {
+				if withStats && strings.EqualFold(out[idx].State, "running") {
+					if st, serr := m.getCachedContainerStats(ctx, out[idx].ID); serr == nil {
 						out[idx].CPUPercent = st.CPUPercent
 						out[idx].MemoryUsed = st.MemoryBytes
 						out[idx].MemoryLim = st.MemoryLimit
+						out[idx].MemoryPercent = st.MemoryPercent
 						out[idx].NetRxBytes = st.NetRxBytes
 						out[idx].NetTxBytes = st.NetTxBytes
+						out[idx].NetRxBps = st.NetRxBps
+						out[idx].NetTxBps = st.NetTxBps
+						out[idx].BlockRead = st.BlockRead
+						out[idx].BlockWrite = st.BlockWrite
+						out[idx].BlockReadBps = st.BlockReadBps
+						out[idx].BlockWriteBps = st.BlockWriteBps
+						out[idx].PIDs = st.PIDs
 					}
 				}
-			}(i)
+			}(i, userRows[i])
 		}
 		wg.Wait()
 	}
@@ -1065,27 +1344,112 @@ func (m *Manager) ListUserContainers(ctx context.Context, withStats bool) []CMCo
 	return out
 }
 
+func counterRate(prev, cur uint64, dt float64) float64 {
+	if dt <= 0 || cur < prev {
+		return 0
+	}
+	return float64(cur-prev) / dt
+}
+
 func (m *Manager) getCachedContainerStats(ctx context.Context, cid string) (docker.ContainerStatsSnapshot, error) {
+	const cacheTTL = 3500 * time.Millisecond
 	m.cmStatsCacheMu.Lock()
 	if m.cmStatsCache != nil {
-		if entry, ok := m.cmStatsCache[cid]; ok && time.Since(entry.fetchedAt) < 3*time.Second {
+		if entry, ok := m.cmStatsCache[cid]; ok && time.Since(entry.fetchedAt) < cacheTTL {
 			m.cmStatsCacheMu.Unlock()
 			return entry.stats, nil
 		}
 	}
+	prev, hadPrev := m.cmStatsCache[cid]
 	m.cmStatsCacheMu.Unlock()
 
-	st, err := m.engine.ContainerStatsOnce(ctx, cid)
+	sCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	st, err := m.engine.ContainerStatsOneShot(sCtx, cid)
 	if err != nil {
+		if hadPrev {
+			return prev.stats, nil
+		}
 		return st, err
+	}
+	now := time.Now()
+	if hadPrev {
+		if st.CPUPercent == 0 && st.RawSystemCPU > prev.stats.RawSystemCPU && st.RawTotalCPU >= prev.stats.RawTotalCPU {
+			cpuDelta := float64(st.RawTotalCPU - prev.stats.RawTotalCPU)
+			sysDelta := float64(st.RawSystemCPU - prev.stats.RawSystemCPU)
+			online := float64(st.OnlineCPUs)
+			if online == 0 {
+				online = 1
+			}
+			st.CPUPercent = (cpuDelta / sysDelta) * online * 100.0
+		}
+		dt := now.Sub(prev.fetchedAt).Seconds()
+		if dt > 0.05 {
+			st.NetRxBps = counterRate(prev.stats.NetRxBytes, st.NetRxBytes, dt)
+			st.NetTxBps = counterRate(prev.stats.NetTxBytes, st.NetTxBytes, dt)
+			st.BlockReadBps = counterRate(prev.stats.BlockRead, st.BlockRead, dt)
+			st.BlockWriteBps = counterRate(prev.stats.BlockWrite, st.BlockWrite, dt)
+		}
 	}
 	m.cmStatsCacheMu.Lock()
 	if m.cmStatsCache == nil {
 		m.cmStatsCache = make(map[string]cachedCMStats)
 	}
-	m.cmStatsCache[cid] = cachedCMStats{stats: st, fetchedAt: time.Now()}
+	m.cmStatsCache[cid] = cachedCMStats{stats: st, fetchedAt: now}
 	m.cmStatsCacheMu.Unlock()
 	return st, nil
+}
+
+// ListUserContainerStats returns lightweight live metrics for all user containers in one batch.
+func (m *Manager) ListUserContainerStats(ctx context.Context) []CMContainerLiveStats {
+	containers := m.ListUserContainers(ctx, false)
+	out := make([]CMContainerLiveStats, len(containers))
+	sem := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	for i, c := range containers {
+		out[i] = CMContainerLiveStats{
+			ID:              c.ID,
+			Name:            c.Name,
+			Project:         c.Project,
+			Service:         c.Service,
+			State:           c.State,
+			EffectiveStatus: c.EffectiveStatus,
+			Health:          c.Health,
+			Restarting:      c.Restarting,
+			RestartCount:    c.RestartCount,
+			ExitCode:        c.ExitCode,
+			HasHealthcheck:  c.HasHealthcheck,
+			Running:         strings.EqualFold(c.State, "running"),
+		}
+		if !out[i].Running {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, cid string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			st, err := m.getCachedContainerStats(ctx, cid)
+			if err != nil {
+				return
+			}
+			out[idx].CPUPercent = st.CPUPercent
+			out[idx].MemoryUsed = st.MemoryBytes
+			out[idx].MemoryLimit = st.MemoryLimit
+			out[idx].MemoryPercent = st.MemoryPercent
+			out[idx].NetRxBytes = st.NetRxBytes
+			out[idx].NetTxBytes = st.NetTxBytes
+			out[idx].NetRxBps = st.NetRxBps
+			out[idx].NetTxBps = st.NetTxBps
+			out[idx].BlockRead = st.BlockRead
+			out[idx].BlockWrite = st.BlockWrite
+			out[idx].BlockReadBps = st.BlockReadBps
+			out[idx].BlockWriteBps = st.BlockWriteBps
+			out[idx].PIDs = st.PIDs
+		}(i, c.ID)
+	}
+	wg.Wait()
+	return out
 }
 
 // EnsureUserContainerAccess verifies the container exists and is NOT scoped to App Center.
@@ -1116,7 +1480,7 @@ func (m *Manager) UserContainerStats(ctx context.Context, cid string) (map[strin
 	if err := m.EnsureUserContainerAccess(ctx, cid); err != nil {
 		return nil, err
 	}
-	st, err := m.engine.ContainerStatsOnce(ctx, cid)
+	st, err := m.getCachedContainerStats(ctx, cid)
 	if err != nil {
 		return nil, err
 	}
@@ -1194,22 +1558,29 @@ func (m *Manager) RunUserContainerAction(ctx context.Context, cid, action, actor
 		m.appendCMLogScoped("ERROR", actor, projName, contLabel, "Container %s %s failed: %s", contLabel, action, sanitizeCMErrorSummary(err))
 		return err
 	}
+	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, projName, contLabel, "Container %s %s succeeded", contLabel, action)
 	return nil
 }
 
 // ListUserImages returns Docker images excluding app-only images.
 func (m *Manager) ListUserImages(ctx context.Context) []CMImageRow {
+	return m.listUserImagesWithRows(ctx, nil, false)
+}
+
+func (m *Manager) listUserImagesWithRows(ctx context.Context, rows []docker.ContainerSummary, hasRows bool) []CMImageRow {
 	if m.engine == nil {
-		return nil
+		return []CMImageRow{}
 	}
 	imgs, err := m.engine.ListImages(ctx)
 	if err != nil {
-		return nil
+		return []CMImageRow{}
 	}
-	containers, _ := m.engine.ListContainers(ctx, true, "")
+	if !hasRows {
+		rows, _ = m.engine.ListContainers(ctx, true, "")
+	}
 	usedImgIDs := make(map[string]bool)
-	for _, c := range containers {
+	for _, c := range rows {
 		usedImgIDs[c.ImageID] = true
 	}
 
@@ -1261,6 +1632,7 @@ func (m *Manager) PullUserImage(ctx context.Context, imageRef, actor string, onP
 		m.appendCMLog("ERROR", actor, "Image pull %s failed: %v", imageRef, err)
 		return err
 	}
+	m.InvalidateCMCaches()
 	m.appendCMLog("INFO", actor, "Pulled image %s", imageRef)
 	return nil
 }
@@ -1274,6 +1646,7 @@ func (m *Manager) ImportUserImageTar(ctx context.Context, data []byte, actor str
 		m.appendCMLog("ERROR", actor, "Image tar import failed: %v", err)
 		return err
 	}
+	m.InvalidateCMCaches()
 	m.appendCMLog("INFO", actor, "Imported Docker image archive (%d bytes)", len(data))
 	return nil
 }
@@ -1297,6 +1670,7 @@ func (m *Manager) RemoveUserImage(ctx context.Context, idOrRef string, force boo
 	if err := m.engine.RemoveImage(ctx, idOrRef, force); err != nil {
 		return err
 	}
+	m.InvalidateCMCaches()
 	m.appendCMLog("INFO", actor, "Removed image %s", idOrRef)
 	return nil
 }
@@ -1358,6 +1732,7 @@ func (m *Manager) PruneUserImages(ctx context.Context, actor string) (docker.Ima
 		}
 	}
 
+	m.InvalidateCMCaches()
 	m.appendCMLog("INFO", actor, "Pruned unused user images (%d removed, reclaimed %d bytes)", len(res.ImagesDeleted), res.SpaceReclaimed)
 	return res, nil
 }

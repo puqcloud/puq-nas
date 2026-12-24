@@ -12,14 +12,20 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // RenderVisualToComposeYAML renders a CMVisualModel into a clean standard compose.yaml file.
+// Service names are normalized to <project>_<service> and all service references are rewritten.
 func RenderVisualToComposeYAML(projectName string, model CMVisualModel) string {
 	var b strings.Builder
 	pname := strings.TrimSpace(model.Name)
 	if pname == "" {
 		pname = sanitizeCMName(projectName)
+	}
+	pname = sanitizeCMName(pname)
+	if normalized, _, err := NormalizeVisualModelServiceNames(pname, model); err == nil {
+		model = normalized
 	}
 	if pname != "" {
 		b.WriteString(fmt.Sprintf("name: %s\n", yamlQuoteIfNeeded(composeProjectName(pname))))
@@ -29,12 +35,12 @@ func RenderVisualToComposeYAML(projectName string, model CMVisualModel) string {
 	for _, svc := range model.Services {
 		svcName := sanitizeCMName(svc.Name)
 		if svcName == "" {
-			svcName = "app"
+			svcName = NormalizeComposeServiceName(pname, "app")
 		}
 		b.WriteString(fmt.Sprintf("  %s:\n", svcName))
 		b.WriteString(fmt.Sprintf("    image: %s\n", yamlQuoteIfNeeded(strings.TrimSpace(svc.Image))))
 		if strings.TrimSpace(svc.ContainerName) != "" {
-			b.WriteString(fmt.Sprintf("    container_name: %s\n", yamlQuoteIfNeeded(strings.TrimSpace(svc.ContainerName))))
+			b.WriteString(fmt.Sprintf("    container_name: %s\n", yamlQuoteIfNeeded(NormalizeComposeServiceName(pname, strings.TrimSpace(svc.ContainerName)))))
 		}
 		if strings.TrimSpace(svc.Restart) != "" {
 			b.WriteString(fmt.Sprintf("    restart: %s\n", yamlQuoteIfNeeded(strings.TrimSpace(svc.Restart))))
@@ -165,16 +171,19 @@ func RenderVisualToComposeYAML(projectName string, model CMVisualModel) string {
 				b.WriteString("    healthcheck:\n")
 				b.WriteString(fmt.Sprintf("      test: [\"CMD-SHELL\", %s]\n", jsonQuote(svc.Healthcheck.Test)))
 				if svc.Healthcheck.Interval != "" {
-					b.WriteString(fmt.Sprintf("      interval: %s\n", svc.Healthcheck.Interval))
+					b.WriteString(fmt.Sprintf("      interval: %s\n", yamlQuoteIfNeeded(svc.Healthcheck.Interval)))
 				}
 				if svc.Healthcheck.Timeout != "" {
-					b.WriteString(fmt.Sprintf("      timeout: %s\n", svc.Healthcheck.Timeout))
+					b.WriteString(fmt.Sprintf("      timeout: %s\n", yamlQuoteIfNeeded(svc.Healthcheck.Timeout)))
 				}
 				if svc.Healthcheck.Retries > 0 {
 					b.WriteString(fmt.Sprintf("      retries: %d\n", svc.Healthcheck.Retries))
 				}
 				if svc.Healthcheck.StartPeriod != "" {
-					b.WriteString(fmt.Sprintf("      start_period: %s\n", svc.Healthcheck.StartPeriod))
+					b.WriteString(fmt.Sprintf("      start_period: %s\n", yamlQuoteIfNeeded(svc.Healthcheck.StartPeriod)))
+				}
+				if svc.Healthcheck.StartInterval != "" {
+					b.WriteString(fmt.Sprintf("      start_interval: %s\n", yamlQuoteIfNeeded(svc.Healthcheck.StartInterval)))
 				}
 			}
 		}
@@ -394,16 +403,23 @@ func (m *Manager) ParseComposeToVisual(ctx context.Context, projectName, compose
 				_ = os.WriteFile(ef, []byte(envText), 0o600)
 			}
 			if rawJSON, err := m.engine.ComposeConfigJSON(ctx, composeProjectName(projectName), cf, ef); err == nil {
-				if model, perr := parseComposeConfigJSON(rawJSON); perr == nil {
+				if model, perr := parseComposeConfigJSON(projectName, rawJSON); perr == nil {
+					if normalized, _, nerr := NormalizeVisualModelServiceNames(projectName, model); nerr == nil {
+						return normalized, nil
+					}
 					return model, nil
 				}
 			}
 		}
 	}
-	return parseComposeFallbackYAML(composeYAML), nil
+	model := parseComposeFallbackYAML(composeYAML)
+	if normalized, _, nerr := NormalizeVisualModelServiceNames(projectName, model); nerr == nil {
+		model = normalized
+	}
+	return model, nil
 }
 
-func parseComposeConfigJSON(raw []byte) (CMVisualModel, error) {
+func parseComposeConfigJSON(projectName string, raw []byte) (CMVisualModel, error) {
 	var doc struct {
 		Name     string                    `json:"name"`
 		Services map[string]map[string]any `json:"services"`
@@ -514,6 +530,23 @@ func parseComposeConfigJSON(raw []byte) (CMVisualModel, error) {
 				}
 			}
 		}
+		if hc, ok := s["healthcheck"].(map[string]any); ok && len(hc) > 0 {
+			h := &CMVisualHealthcheck{}
+			if asBool(hc["disable"]) {
+				h.Disable = true
+			}
+			if testRaw, exists := hc["test"]; exists {
+				h.Test = parseHealthcheckTest(testRaw)
+			}
+			h.Interval = formatComposeDurationValue(hc["interval"])
+			h.Timeout = formatComposeDurationValue(hc["timeout"])
+			h.Retries = int(asInt64(hc["retries"]))
+			h.StartPeriod = formatComposeDurationValue(hc["start_period"])
+			h.StartInterval = formatComposeDurationValue(hc["start_interval"])
+			if h.Disable || h.Test != "" || h.Interval != "" || h.Timeout != "" || h.Retries > 0 || h.StartPeriod != "" || h.StartInterval != "" {
+				vs.Healthcheck = h
+			}
+		}
 		if dep, ok := s["deploy"].(map[string]any); ok {
 			if res, ok := dep["resources"].(map[string]any); ok {
 				if lim, ok := res["limits"].(map[string]any); ok {
@@ -541,7 +574,94 @@ func parseComposeConfigJSON(raw []byte) (CMVisualModel, error) {
 			Driver:   asString(v["driver"]),
 		}
 	}
+	if normalized, _, err := NormalizeVisualModelServiceNames(projectName, model); err == nil {
+		model = normalized
+	}
 	return model, nil
+}
+
+func parseHealthcheckTest(v any) string {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "NONE" || s == "[]" {
+			return ""
+		}
+		return s
+	case []any:
+		parts := make([]string, 0, len(x))
+		for _, p := range x {
+			parts = append(parts, asString(p))
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		switch strings.ToUpper(parts[0]) {
+		case "NONE":
+			return ""
+		case "CMD-SHELL":
+			return strings.Join(parts[1:], " ")
+		case "CMD":
+			return strings.Join(parts[1:], " ")
+		default:
+			return strings.Join(parts, " ")
+		}
+	case []string:
+		parts := make([]string, 0, len(x))
+		parts = append(parts, x...)
+		if len(parts) == 0 {
+			return ""
+		}
+		if strings.EqualFold(parts[0], "NONE") {
+			return ""
+		}
+		if strings.EqualFold(parts[0], "CMD-SHELL") || strings.EqualFold(parts[0], "CMD") {
+			return strings.Join(parts[1:], " ")
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
+}
+
+func formatComposeDurationValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		// compose-go may emit Go duration nanoseconds as JSON numbers.
+		d := time.Duration(int64(x))
+		if d > 0 {
+			return d.String()
+		}
+		return ""
+	case int64:
+		d := time.Duration(x)
+		if d > 0 {
+			return d.String()
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+func asInt64(v any) int64 {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int64:
+		return x
+	case float64:
+		return int64(x)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
+	default:
+		return 0
+	}
 }
 
 // parseComposeFallbackYAML provides a lightweight structural parse when docker compose CLI is offline.
@@ -659,6 +779,26 @@ func parseComposeFallbackYAML(raw string) CMVisualModel {
 					currentSvc.Environment[strings.TrimSpace(k)] = val
 				case "labels":
 					currentSvc.Labels[strings.TrimSpace(k)] = val
+				case "healthcheck":
+					if currentSvc.Healthcheck == nil {
+						currentSvc.Healthcheck = &CMVisualHealthcheck{}
+					}
+					switch strings.TrimSpace(k) {
+					case "test":
+						currentSvc.Healthcheck.Test = parseHealthcheckTest(strings.TrimSpace(v))
+					case "interval":
+						currentSvc.Healthcheck.Interval = val
+					case "timeout":
+						currentSvc.Healthcheck.Timeout = val
+					case "retries":
+						currentSvc.Healthcheck.Retries = int(asInt64(val))
+					case "start_period":
+						currentSvc.Healthcheck.StartPeriod = val
+					case "start_interval":
+						currentSvc.Healthcheck.StartInterval = val
+					case "disable":
+						currentSvc.Healthcheck.Disable = strings.EqualFold(val, "true")
+					}
 				}
 			}
 		}

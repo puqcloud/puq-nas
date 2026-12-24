@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
@@ -205,6 +206,7 @@ type Manager struct {
 	seedDir      string
 	appLogDir    string
 	appLogMu     sync.Mutex
+	shuttingDown atomic.Bool
 
 	cfg           AppsConfig
 	installed     map[string]*InstalledApp
@@ -239,6 +241,30 @@ type Manager struct {
 
 	cmStatsCacheMu sync.Mutex
 	cmStatsCache   map[string]cachedCMStats
+
+	cmInspectMu    sync.Mutex
+	cmInspectCache map[string]cachedCMInspect
+
+	cmOverviewMu       sync.Mutex
+	cmOverviewCache    map[string]any
+	cmOverviewAt       time.Time
+	cmOverviewInflight bool
+	cmOverviewWait     chan struct{}
+
+	cmMigrateMu    sync.Mutex
+	cmMigrateState CMServiceMigrationStatus
+	cmMigrateBusy  bool
+}
+
+// InvalidateCMCaches clears cached Container Manager overview and container inspect snapshots.
+func (m *Manager) InvalidateCMCaches() {
+	m.cmOverviewMu.Lock()
+	m.cmOverviewAt = time.Time{}
+	m.cmOverviewMu.Unlock()
+
+	m.cmInspectMu.Lock()
+	m.cmInspectCache = nil
+	m.cmInspectMu.Unlock()
 }
 
 // NewManager creates an apps Manager.
@@ -307,12 +333,18 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 			if role.Role == storage.RoleDockerEngine {
 				if role.VolumeID != "" && role.MountPath != "" && role.Status != "locked" && role.Status != "missing" {
 					m.mu.Lock()
+					changed := m.cfg.EngineVolumeID != role.VolumeID ||
+						m.cfg.EngineVolumeName != role.VolumeName ||
+						m.cfg.EngineMountPath != role.MountPath ||
+						m.cfg.DockerLocationDetached
 					m.cfg.EngineVolumeID = role.VolumeID
 					m.cfg.EngineVolumeName = role.VolumeName
 					m.cfg.EngineMountPath = role.MountPath
 					m.cfg.DockerLocationDetached = false
 					m.mu.Unlock()
-					m.saveConfigToVault()
+					if changed {
+						m.saveConfigToVault()
+					}
 				} else if role.VolumeID == "" && m.cfg.DockerLocationDetached {
 					return nil
 				}
@@ -365,15 +397,245 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 		return errors.New("no mounted storage volume available for Docker engine")
 	}
 	m.MountAllQuotaVolumes(ctx)
+	m.prepareRuntimeBindFilesBeforeDocker(mpath)
 	if err := m.daemon.EnsureRunning(ctx, vid, vname, mpath); err != nil {
-		log.Printf("puqnas-apps: dockerd startup deferred/failed: %v", err)
-		m.appendAppLog("app-center", "ERROR", "Docker engine startup failed on volume %s: %v", vname, err)
+		st := m.daemon.Status(context.Background()).State
+		if st == "error" {
+			log.Printf("puqnas-apps: dockerd startup failed: %v", err)
+			m.appendAppLog("app-center", "ERROR", "Docker engine startup failed on volume %s: %v", vname, err)
+		} else {
+			log.Printf("puqnas-apps: dockerd startup deferred (%s): %v", st, err)
+		}
 		return err
 	}
 	m.appendAppLog("app-center", "INFO", "Docker engine started on volume %s (%s)", vname, mpath)
+	if m.daemon.ConsumeNetworkDBRecovered() {
+		m.cleanupAppContainersForNetworkRecovery(ctx)
+		go m.reconcileUserProjectsAfterNetworkRecovery()
+	}
 	m.reconcileInstalled(ctx)
+	go m.healDanglingProjectNetworks()
 	m.startIdleReaper()
 	return nil
+}
+
+func (m *Manager) prepareRuntimeBindFilesBeforeDocker(mountPath string) {
+	tz := strings.TrimSpace(m.loadRegionalOptions().Timezone)
+	if tz == "" {
+		tz = "UTC"
+	}
+	ensureHostTimezoneFilesForTZ(tz)
+	caPEMs := m.loadTrustedCAPEMs()
+
+	m.mu.RLock()
+	appsSnap := make([]*InstalledApp, 0, len(m.installed))
+	for _, app := range m.installed {
+		if app != nil {
+			cp := *app
+			appsSnap = append(appsSnap, &cp)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, app := range appsSnap {
+		_, _ = PrepareRuntimePaths(m.runBaseDir, app.ID, app.AppToken, caPEMs, tz, app.Locales)
+	}
+
+	// Also pre-create runtime bind sources referenced in Docker container hostconfig.json
+	// (including per-user-instance /run/puqnas/apps/<appID>/users/<slug>/* files) so dockerd
+	// auto-restart on boot never turns missing bind targets into directories.
+	if strings.TrimSpace(mountPath) == "" || strings.TrimSpace(m.runBaseDir) == "" {
+		return
+	}
+	containersDir := filepath.Join(mountPath, "@puq-docker", "data-root", "containers")
+	entries, err := os.ReadDir(containersDir)
+	if err != nil {
+		return
+	}
+	ltData, ltErr := os.ReadFile("/etc/localtime")
+	if ltErr != nil || len(ltData) == 0 {
+		ltData = []byte("TZif2\n")
+	}
+	var caBuf bytes.Buffer
+	if sysCA, err := os.ReadFile("/etc/ssl/certs/ca-certificates.crt"); err == nil {
+		caBuf.Write(sysCA)
+		if !bytes.HasSuffix(sysCA, []byte("\n")) {
+			caBuf.WriteByte('\n')
+		}
+	}
+	for _, pemStr := range caPEMs {
+		pemStr = strings.TrimSpace(pemStr)
+		if pemStr != "" {
+			caBuf.WriteString(pemStr)
+			caBuf.WriteByte('\n')
+		}
+	}
+	if caBuf.Len() == 0 {
+		caBuf.WriteString("# empty CA bundle\n")
+	}
+	runPrefix := filepath.Clean(m.runBaseDir) + string(filepath.Separator)
+
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		hcRaw, rerr := os.ReadFile(filepath.Join(containersDir, ent.Name(), "hostconfig.json"))
+		if rerr != nil {
+			continue
+		}
+		var hc struct {
+			Binds []string `json:"Binds"`
+		}
+		if json.Unmarshal(hcRaw, &hc) != nil {
+			continue
+		}
+		for _, bind := range hc.Binds {
+			parts := strings.Split(bind, ":")
+			if len(parts) < 2 {
+				continue
+			}
+			src := filepath.Clean(strings.TrimSpace(parts[0]))
+			dst := filepath.Clean(strings.TrimSpace(parts[1]))
+			if !strings.HasPrefix(src, runPrefix) {
+				continue
+			}
+			if dst == "/run/puq" {
+				_ = os.MkdirAll(src, 0o755)
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
+				continue
+			}
+			switch filepath.Base(src) {
+			case "localtime":
+				_ = writeFileAtomic(src, ltData, 0o644)
+			case "timezone":
+				_ = writeFileAtomic(src, []byte(tz+"\n"), 0o644)
+			case "ca-certificates.crt":
+				_ = writeFileAtomic(src, caBuf.Bytes(), 0o644)
+			}
+		}
+	}
+}
+
+func (m *Manager) reconcileUserProjectsAfterNetworkRecovery() {
+	m.ensureCMLoaded()
+	if m.engine == nil {
+		return
+	}
+	m.cmMu.RLock()
+	projs := make([]CMProject, 0, len(m.cmProjects))
+	for _, p := range m.cmProjects {
+		projs = append(projs, *p)
+	}
+	m.cmMu.RUnlock()
+	if len(projs) == 0 {
+		return
+	}
+	rows, err := m.engine.ListContainers(context.Background(), true, "")
+	if err != nil {
+		return
+	}
+	hasContainers := make(map[string]bool)
+	for _, r := range rows {
+		if isAppScopedLabels(r.Labels) {
+			continue
+		}
+		if cp := strings.ToLower(strings.TrimSpace(r.Labels["com.docker.compose.project"])); cp != "" {
+			hasContainers[cp] = true
+		}
+		if pn := strings.ToLower(strings.TrimSpace(r.Labels["puqnas.project"])); pn != "" {
+			hasContainers[pn] = true
+		}
+	}
+	for _, p := range projs {
+		slug := composeProjectName(p.Name)
+		if !hasContainers[strings.ToLower(slug)] && !hasContainers[strings.ToLower(p.Name)] {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		_ = m.engine.ComposeStream(ctx, slug, p.ComposeFile, p.EnvFile, nil, nil, "up", "-d", "--force-recreate", "--remove-orphans", "--pull=missing")
+		cancel()
+	}
+	m.InvalidateCMCaches()
+}
+
+func (m *Manager) cleanupAppContainersForNetworkRecovery(ctx context.Context) {
+	if m.engine == nil {
+		return
+	}
+	rows, err := m.engine.ListContainers(ctx, true, "puqnas.scope=app")
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		_ = m.engine.RemoveContainer(ctx, r.ID, true)
+	}
+}
+
+func (m *Manager) healDanglingProjectNetworks() {
+	m.ensureCMLoaded()
+	if m.engine == nil {
+		return
+	}
+	nets, err := m.engine.ListNetworks(context.Background())
+	if err != nil {
+		return
+	}
+	validNetIDs := make(map[string]bool, len(nets))
+	for _, n := range nets {
+		if n.ID != "" {
+			validNetIDs[n.ID] = true
+		}
+	}
+	rows, err := m.engine.ListContainers(context.Background(), true, "")
+	if err != nil {
+		return
+	}
+	affected := make(map[string]bool)
+	for _, r := range rows {
+		if isAppScopedLabels(r.Labels) {
+			continue
+		}
+		dangling := false
+		for _, ep := range r.NetworkSettings.Networks {
+			if ep.NetworkID != "" && !validNetIDs[ep.NetworkID] {
+				dangling = true
+				break
+			}
+		}
+		if !dangling {
+			continue
+		}
+		if cp := strings.ToLower(strings.TrimSpace(r.Labels["com.docker.compose.project"])); cp != "" {
+			affected[cp] = true
+		}
+		if pn := strings.ToLower(strings.TrimSpace(r.Labels["puqnas.project"])); pn != "" {
+			affected[pn] = true
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+
+	m.cmMu.RLock()
+	projs := make([]CMProject, 0, len(m.cmProjects))
+	for _, p := range m.cmProjects {
+		projs = append(projs, *p)
+	}
+	m.cmMu.RUnlock()
+
+	for _, p := range projs {
+		slug := composeProjectName(p.Name)
+		if !affected[strings.ToLower(slug)] && !affected[strings.ToLower(p.Name)] {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		_ = m.engine.ComposeDown(ctx, slug, p.ComposeFile, false)
+		_ = m.engine.ComposeStream(ctx, slug, p.ComposeFile, p.EnvFile, nil, nil, "up", "-d", "--force-recreate", "--remove-orphans", "--pull=missing")
+		cancel()
+	}
+	m.InvalidateCMCaches()
 }
 
 // QuiesceEngine stops all running app stacks and stops dockerd so @puq-docker can be migrated or detached.
@@ -382,7 +644,7 @@ func (m *Manager) QuiesceEngine(ctx context.Context) error {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.installed))
 	for id, app := range m.installed {
-		if app.Status == "running" {
+		if app.Status == "running" || (app.Status == "error" && strings.Contains(app.LastError, "network ") && strings.Contains(app.LastError, " not found")) {
 			ids = append(ids, id)
 		}
 	}
@@ -440,6 +702,7 @@ func (m *Manager) ReconcileEngineFromLocations(ctx context.Context, volumeID str
 	m.saveConfigToVault()
 
 	m.MountAllQuotaVolumes(ctx)
+	m.prepareRuntimeBindFilesBeforeDocker(chosen.MountPath)
 	if err := m.daemon.EnsureRunning(ctx, chosen.VolumeID, chosen.Name, chosen.MountPath); err != nil {
 		m.appendAppLog("app-center", "ERROR", "Docker engine reconcile failed on volume %s: %v", chosen.Name, err)
 		return err
@@ -468,8 +731,19 @@ func (m *Manager) registerDockerEngineLocation(ctx context.Context, volumeID str
 	return nil
 }
 
+// IsShuttingDown reports whether Shutdown has been initiated.
+func (m *Manager) IsShuttingDown() bool {
+	return m != nil && m.shuttingDown.Load()
+}
+
+// EngineStatus returns the current Docker Engine status without blocking.
+func (m *Manager) EngineStatus(ctx context.Context) docker.EngineStatus {
+	return m.daemon.Status(ctx)
+}
+
 // Shutdown stops per-app UDS listeners and gracefully stops dockerd/containerd.
 func (m *Manager) Shutdown(ctx context.Context) {
+	m.shuttingDown.Store(true)
 	m.stopIdleReaper()
 	m.mu.Lock()
 	rts := m.runtimes
@@ -540,6 +814,7 @@ func (m *Manager) ConfigureEngineVolume(ctx context.Context, volumeID string) (d
 	_ = m.registerDockerEngineLocation(ctx, chosen.VolumeID)
 
 	m.MountAllQuotaVolumes(ctx)
+	m.prepareRuntimeBindFilesBeforeDocker(chosen.MountPath)
 	if err := m.daemon.EnsureRunning(ctx, chosen.VolumeID, chosen.Name, chosen.MountPath); err != nil {
 		m.appendAppLog("app-center", "ERROR", "Configure Docker engine volume %s failed: %v", chosen.Name, err)
 		return m.daemon.Status(ctx), err
@@ -1547,6 +1822,10 @@ func (m *Manager) UninstallApp(ctx context.Context, appID string, deleteData boo
 }
 
 func (m *Manager) deployAndStartApp(ctx context.Context, app *InstalledApp) error {
+	return m.deployAndStartAppWithOpts(ctx, app, false)
+}
+
+func (m *Manager) deployAndStartAppWithOpts(ctx context.Context, app *InstalledApp, adoptIfHealthy bool) error {
 	reg := m.loadRegionalOptions()
 	tz := reg.Timezone
 	if tz == "" {
@@ -1600,8 +1879,31 @@ func (m *Manager) deployAndStartApp(ctx context.Context, app *InstalledApp) erro
 		return fmt.Errorf("render compose.generated.json: %w", err)
 	}
 
+	if adoptIfHealthy && len(app.Compose.Services) > 0 && m.engine != nil {
+		if runningCtrs, lerr := m.engine.ListContainers(ctx, false, "puqnas.app_id="+app.ID); lerr == nil && len(runningCtrs) == len(app.Compose.Services) {
+			if ok, _ := NewAppSocketClient(paths.AppSocket).Health(ctx); ok {
+				app.Status = "running"
+				app.Health = "ok"
+				app.LastError = ""
+				return nil
+			}
+		}
+	}
+
 	if err := m.engine.ComposeUp(ctx, "puqapp-"+app.ID, paths.ComposeFile, nil); err != nil {
-		return err
+		if strings.Contains(err.Error(), "network ") && strings.Contains(err.Error(), " not found") {
+			_ = m.engine.ComposeDown(ctx, "puqapp-"+app.ID, paths.ComposeFile, false)
+			if ctrs, lerr := m.engine.ListContainers(ctx, true, "puqnas.app_id="+app.ID); lerr == nil {
+				for _, c := range ctrs {
+					_ = m.engine.RemoveContainer(ctx, c.ID, true)
+				}
+			}
+			if rerr := m.engine.ComposeUp(ctx, "puqapp-"+app.ID, paths.ComposeFile, nil); rerr != nil {
+				return rerr
+			}
+		} else {
+			return err
+		}
 	}
 
 	// Wait briefly for primary_service /_puq/v1/health
@@ -1640,18 +1942,45 @@ func (m *Manager) stopAppRuntime(ctx context.Context, appID string) {
 	}
 }
 
-func (m *Manager) reconcileInstalled(ctx context.Context) {
+func (m *Manager) reconcileSingleApp(ctx context.Context, appID string) error {
+	app, ok := m.GetInstalled(appID)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrAppNotFound, appID)
+	}
+	if err := m.ensureDockerReady(ctx); err != nil {
+		return err
+	}
+	if err := m.deployAndStartAppWithOpts(ctx, app, true); err != nil {
+		app.Status = "error"
+		app.LastError = err.Error()
+		m.updateStoredApp(app)
+		m.appendAppLog(app.ID, "ERROR", "Reconcile failed for %s: %v", app.ID, err)
+		return err
+	}
+	m.updateStoredApp(app)
+	m.appendAppLog(app.ID, "INFO", "Started application %s (health=%s)", app.ID, app.Health)
+	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "started"})
+	return nil
+}
+
+func (m *Manager) reconcileInstalled(_ context.Context) {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.installed))
 	for id, app := range m.installed {
-		if app.Status == "running" {
+		if app.Status == "running" || app.Status == "error" {
 			ids = append(ids, id)
 		}
 	}
 	m.mu.RUnlock()
 	sort.Strings(ids)
 	for _, id := range ids {
-		if _, err := m.StartApp(ctx, id); err != nil {
+		if m.daemon != nil && m.daemon.Status(context.Background()).State != "running" {
+			return
+		}
+		appCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		err := m.reconcileSingleApp(appCtx, id)
+		cancel()
+		if err != nil {
 			log.Printf("puqnas-apps: failed to reconcile app %s: %v", id, err)
 		}
 	}

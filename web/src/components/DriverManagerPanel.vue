@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import {
   AlertTriangle,
   Box,
@@ -277,40 +278,47 @@ async function saveAppGPUs(app: AppGPUSummary) {
   }
 }
 
-async function fetchOverview(quiet = false) {
-  if (!quiet) loading.value = true
-  errMsg.value = null
-  try {
-    const [res] = await Promise.all([
-      fetch('/api/v1/drivers', { cache: 'no-store' }),
-      fetchAppsForGPU(),
-    ])
-    const payload = await res.json().catch(() => ({}))
-    if (!res.ok) throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
-    overview.value = payload as DriversOverviewResponse
-    repoDraft.value = overview.value.repository_url || ''
+let driversInFlight: Promise<void> | null = null
 
-    for (const drv of overview.value.drivers || []) {
-      if (drv.available_versions && drv.available_versions.length > 0 && !selectedVersions[drv.id]) {
-        const matchInstalled = drv.installed
-          ? drv.available_versions.find((v) => v.version === drv.version)
-          : null
-        const def =
-          matchInstalled ||
-          drv.available_versions.find((v) => v.recommended) ||
-          drv.available_versions[0]
-        if (def) selectedVersions[drv.id] = def.version
+async function fetchOverview(quiet = false) {
+  if (driversInFlight) return driversInFlight
+  if (!quiet && !overview.value) loading.value = true
+  errMsg.value = null
+  driversInFlight = (async () => {
+    try {
+      const [res] = await Promise.all([
+        fetchWithTimeout('/api/v1/drivers', { cache: 'no-store' }, 8000),
+        fetchAppsForGPU(),
+      ])
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
+      overview.value = payload as DriversOverviewResponse
+      repoDraft.value = overview.value.repository_url || ''
+
+      for (const drv of overview.value.drivers || []) {
+        if (drv.available_versions && drv.available_versions.length > 0 && !selectedVersions[drv.id]) {
+          const matchInstalled = drv.installed
+            ? drv.available_versions.find((v) => v.version === drv.version)
+            : null
+          const def =
+            matchInstalled ||
+            drv.available_versions.find((v) => v.recommended) ||
+            drv.available_versions[0]
+          if (def) selectedVersions[drv.id] = def.version
+        }
       }
+      for (const op of overview.value.active_operations || []) {
+        operations[op.driver_id] = op
+      }
+      schedulePoll()
+    } catch (err) {
+      errMsg.value = err instanceof Error ? err.message : 'Failed to load Driver Manager'
+    } finally {
+      loading.value = false
+      driversInFlight = null
     }
-    for (const op of overview.value.active_operations || []) {
-      operations[op.driver_id] = op
-    }
-    schedulePoll()
-  } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : 'Failed to load Driver Manager'
-  } finally {
-    loading.value = false
-  }
+  })()
+  return driversInFlight
 }
 
 function openLicenseModal(drv: DriverStatusView, installAfter = false) {

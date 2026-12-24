@@ -13,9 +13,15 @@ import lzma
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from datetime import datetime, timezone
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+from puqnas_logo import PUQNAS_LOGO_LINES, PUQNAS_SUBTITLE
 
 
 def load_usb_builder_module(repo_root):
@@ -1061,7 +1067,7 @@ exec switch_root /newroot /sbin/init
                 "nfsd", "nfsv4", "nfsv3", "nfs", "lockd", "sunrpc", "bonding", "bridge", "8021q",
                 "nf_tables", "nft_ct", "nft_fib", "nft_fib_ipv4", "nft_fib_ipv6", "nft_fib_inet",
                 "nft_reject", "nft_reject_ipv4", "nft_reject_ipv6", "nft_reject_inet",
-                "nft_limit", "nft_log", "nf_conntrack",
+                "nft_limit", "nft_log", "nf_conntrack", "nfnetlink", "nf_conntrack_netlink",
                 "overlay", "veth", "br_netfilter", "nf_nat", "nft_nat", "nft_chain_nat", "nft_masq", "nft_compat",
                 "x_tables", "ip_tables", "iptable_nat", "iptable_filter", "ip6_tables", "ip6table_nat", "ip6table_filter",
                 "xt_nat", "xt_MASQUERADE", "xt_conntrack", "xt_addrtype", "xt_tcpudp", "xt_mark", "vxlan",
@@ -1081,8 +1087,27 @@ exec switch_root /newroot /sbin/init
             for m in rootfs_mods
         )
 
+        build_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        os_release = (
+            'NAME="PUQ-NAS"\n'
+            f'PRETTY_NAME="PUQ-NAS {args.version} (Debian 13 trixie main)"\n'
+            "ID=puqnas\n"
+            "ID_LIKE=debian\n"
+            f'VERSION="{args.version}"\n'
+            f'VERSION_ID="{args.version}"\n'
+            "VERSION_CODENAME=trixie\n"
+            'VARIANT="PUQ-NAS"\n'
+            "VARIANT_ID=puqnas\n"
+            'HOME_URL="https://puqsoftware.com/"\n'
+            'SUPPORT_URL="https://github.com/puqcloud/puq-nas/issues"\n'
+            'BUG_REPORT_URL="https://github.com/puqcloud/puq-nas/issues"\n'
+            'DOCUMENTATION_URL="https://github.com/puqcloud/puq-nas"\n'
+            "LOGO=puqnas\n"
+            'ANSI_COLOR="0;38;2;0;119;230"\n'
+            f'BUILD_ID="{args.version}-{build_date}"\n'
+        )
         with open(os.path.join(root_dir, "etc/os-release"), "w", encoding="utf-8") as f:
-            f.write(f'PRETTY_NAME="PUQ-NAS {args.version} (Debian 13 trixie main)"\nID=puqnas\nVERSION_ID="{args.version}"\n')
+            f.write(os_release)
 
         udhcpc_path = os.path.join(root_dir, "etc/udhcpc.script")
         with open(udhcpc_path, "w", encoding="utf-8") as f:
@@ -1122,48 +1147,199 @@ exit 0
         os.chmod(udhcpc_path, 0o755)
 
         banner_path = os.path.join(root_dir, "etc/show-stage1-banner.sh")
-        with open(banner_path, "w", encoding="utf-8") as f:
-            f.write(f"""#!/bin/sh
-MODE_ARG="$1"
-HOST_VAL=$(hostname 2>/dev/null || echo "puq-nas")
-SLOT_VAL="slot-a"
-for arg in $(cat /proc/cmdline 2>/dev/null); do
+        banner_script = r"""#!/bin/sh
+# PUQ-NAS ANSI console splash (VGA tty1 + diagnostic serial console).
+PLAIN=0
+WATCH=0
+MODE_ARG=""
+for arg in "$@"; do
   case "$arg" in
-    puqnas.slot=*) SLOT_VAL="${{arg#puqnas.slot=}}" ;;
+    --watch) WATCH=1 ;;
+    --plain|ttyS0) PLAIN=1 ;;
+    vga-only) MODE_ARG="vga-only" ;;
   esac
 done
+SIG_FILE=/run/puqnas-console-splash.sig
 
-IP_LINES=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {{ split($4, a, "/"); printf "    %-8s ->  https://%s:3035\\n", $2, a[1] }}')
+os_field() {
+  grep -m1 "^$1=" /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"'
+}
 
-render_banner() {{
-  echo "========================================================================"
-  echo "  PUQ-NAS Appliance (Stage 1: Locked)"
-  echo "  Hostname   : $HOST_VAL"
-  echo "  OS Version : {args.version} ($SLOT_VAL)"
-  echo "  System RAID: md0 mounted Read-Only (SquashFS + OverlayFS)"
-  echo "------------------------------------------------------------------------"
-  echo "  Open PUQ-NAS Web UI (HTTPS) to unlock LUKS2 vault:"
-  if [ -n "$IP_LINES" ]; then
-    printf "%s\\n" "$IP_LINES"
-  else
-    echo "    (waiting for DHCP lease on network interfaces...)"
+build_screen() {
+  OS_VER=$(os_field VERSION_ID)
+  [ -n "$OS_VER" ] || OS_VER="@VERSION@"
+  HOST_VAL=$(hostname 2>/dev/null || echo "puq-nas")
+  SLOT_VAL="slot-a"
+  for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+      puqnas.slot=*) SLOT_VAL="${arg#puqnas.slot=}" ;;
+    esac
+  done
+  BOOT_VER="unknown"
+  if [ -f /boot/boot.json ]; then
+    PARSED_BOOT=$(grep '"boot_version"' /boot/boot.json 2>/dev/null | cut -d'"' -f4)
+    [ -n "$PARSED_BOOT" ] && BOOT_VER="$PARSED_BOOT"
   fi
-  echo "------------------------------------------------------------------------"
-  echo "  Serial diagnostic console active on ttyS0"
-  echo "========================================================================"
-}}
+  if [ "$BOOT_VER" = "unknown" ]; then
+    for arg in $(cat /proc/cmdline 2>/dev/null); do
+      case "$arg" in
+        puqnas.boot_ver=*) BOOT_VER="${arg#puqnas.boot_ver=}" ;;
+      esac
+    done
+  fi
+  STAGE_STATE="Stage 1 Locked"
+  if [ -S /run/puqnas/sockets/storage.sock ] || { [ -f /run/puqnas/tls/webui.crt ] && [ -f /run/puqnas/tls/webui.key ]; }; then
+    STAGE_STATE="Stage 2 Ready"
+  fi
 
-if [ -c /dev/tty0 ]; then
-  {{
-    printf '\\033[2J\\033[H'
-    render_banner
-  }} >/dev/tty0 2>/dev/null || true
+  VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+  PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+  BIOS_VER=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)
+  BIOS_DATE=$(cat /sys/class/dmi/id/bios_date 2>/dev/null || true)
+  CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ //')
+  [ -n "$CPU_MODEL" ] || CPU_MODEL=$(uname -m)
+  CPU_CORES=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+  MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+  if [ -n "$MEM_KB" ] && [ "$MEM_KB" -ge 1048576 ] 2>/dev/null; then
+    MEM_HUMAN=$(awk -v kb="$MEM_KB" 'BEGIN { printf "%.1f GiB", kb / 1048576 }')
+  elif [ -n "$MEM_KB" ]; then
+    MEM_HUMAN="$((MEM_KB / 1024)) MiB"
+  else
+    MEM_HUMAN="unknown"
+  fi
+  KERNEL_VER=$(uname -sr 2>/dev/null || echo unknown)
+  LOAD_AVG=$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "-")
+
+  NIC_COUNT=0
+  NIC_LINES=""
+  IP_LINES=""
+  for netpath in /sys/class/net/*; do
+    [ -d "$netpath" ] || continue
+    iface=$(basename "$netpath")
+    case "$iface" in
+      lo|docker*|veth*|br-*|virbr*) continue ;;
+    esac
+    ips=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{ split($4, a, "/"); printf "%s ", a[1] }')
+    operstate=$(cat "$netpath/operstate" 2>/dev/null || echo unknown)
+    speed=$(cat "$netpath/speed" 2>/dev/null || true)
+    case "$speed" in ''|*[!0-9]*) speed="Unknown" ;; *) [ "$speed" -gt 0 ] && speed="${speed}Mb/s" || speed="Unknown" ;; esac
+    if [ -n "$ips" ]; then
+      ip_disp="$ips"
+      for ip in $ips; do
+        IP_LINES="${IP_LINES}  https://${ip}:3035
+"
+      done
+    elif [ "$operstate" = "up" ]; then
+      ip_disp="LINK LOCAL (no IPv4 address)"
+    else
+      ip_disp="no link"
+    fi
+    NIC_COUNT=$((NIC_COUNT + 1))
+    NIC_LINES="${NIC_LINES}  ${iface} (${speed}, ${operstate}): ${ip_disp}
+"
+  done
+
+  SIG="${HOST_VAL}|${SLOT_VAL}|${STAGE_STATE}|${OS_VER}|${NIC_LINES}"
+  if [ "$WATCH" = "1" ] && [ -f "$SIG_FILE" ] && [ "$(cat "$SIG_FILE" 2>/dev/null)" = "$SIG" ]; then
+    return 1
+  fi
+  if [ "$WATCH" = "1" ]; then
+    printf '%s' "$SIG" > "$SIG_FILE" 2>/dev/null || true
+  fi
+
+  if [ "$PLAIN" = "1" ]; then
+    ESC=""
+  else
+    ESC=$(printf '\033')
+  fi
+  BLUE="${ESC}[1;38;2;0;119;230m"
+  SKY="${ESC}[0;96m"
+  GREEN="${ESC}[0;92m"
+  AMBER="${ESC}[0;93m"
+  DIM="${ESC}[0;90m"
+  BOLD="${ESC}[1m"
+  NC="${ESC}[0m"
+
+  printf '%s' "${ESC}[2J${ESC}[H"
+  printf '%s\n' "${BLUE}  ____    _   _    ___             _   _      _      ____  ${NC}"
+  printf '%s\n' "${BLUE} |  _ \\  | | | |  / _ \\    ____   | \\ | |    / \\    / ___| ${NC}"
+  printf '%s\n' "${BLUE} | |_) | | | | | | | | |  |____|  |  \\| |   / _ \\   \\___ \\ ${NC}"
+  printf '%s\n' "${BLUE} |  __/  | |_| | | |_| |          | |\\  |  / ___ \\   ___) |${NC}"
+  printf '%s\n' "${BLUE} |_|      \\___/   \\__\\_\\          |_| \\_| /_/   \\_\\ |____/ ${NC}"
+  printf '%s\n' "${DIM}                      PUQ-NAS Appliance${NC}"
+  printf '\n'
+  printf '  %sVersion:%s %s (%s)   %sBoot USB:%s %s   %sHost:%s %s\n' "$BOLD" "$NC" "$OS_VER" "$SLOT_VAL" "$BOLD" "$NC" "$BOOT_VER" "$BOLD" "$NC" "$HOST_VAL"
+  if [ "$STAGE_STATE" = "Stage 2 Ready" ]; then
+    printf '  %sMode:%s %s%s%s  %sPUQ-NAS is ready. Open the Web UI to sign in.%s\n\n' "$BOLD" "$NC" "$GREEN" "$STAGE_STATE" "$NC" "$DIM" "$NC"
+  else
+    printf '  %sMode:%s %s%s%s  %sOpen the Web UI and unlock the LUKS2 vault to start services.%s\n\n' "$BOLD" "$NC" "$AMBER" "$STAGE_STATE" "$NC" "$DIM" "$NC"
+  fi
+  printf '%sSystem:%s\n' "$BOLD" "$NC"
+  printf '  Platform : %s\n' "$(printf '%s %s' "$VENDOR" "$PRODUCT" | sed 's/^ *//;s/ *$//')"
+  printf '  BIOS     : %s %s\n' "$BIOS_VER" "$BIOS_DATE"
+  printf '  CPU      : %s (%s cores)\n' "$CPU_MODEL" "$CPU_CORES"
+  printf '  Memory   : %s\n' "$MEM_HUMAN"
+  printf '  Kernel   : %s   Load: %s\n' "$KERNEL_VER" "$LOAD_AVG"
+  printf '  Status   : %s\n\n' "$STAGE_STATE"
+  printf 'Detected %s NIC:\n' "$NIC_COUNT"
+  if [ -n "$NIC_LINES" ]; then
+    printf '%s' "$NIC_LINES"
+  else
+    printf '  (no network interfaces detected)\n'
+  fi
+  printf '\n'
+  if [ -n "$IP_LINES" ]; then
+    printf 'Use %shttps://<address>:3035%s to open the PUQ-NAS Web UI:\n' "$SKY" "$NC"
+    printf '%b' "$IP_LINES" | while IFS= read -r line; do printf '  %s%s%s\n' "$SKY" "$line" "$NC"; done
+  else
+    printf 'Waiting for a DHCP lease... Connect a network cable or configure an address.\n'
+  fi
+  printf '\n'
+  if [ "$STAGE_STATE" = "Stage 2 Ready" ]; then
+    printf '%sStorage pools and services are active. Diagnostics: tty2 and serial console.%s\n' "$DIM" "$NC"
+  else
+    printf '%sStorage pools start automatically after Stage 1 unlock in the Web UI.%s\n' "$DIM" "$NC"
+  fi
+  printf '%sPUQ Software - https://puqsoftware.com/%s\n' "$DIM" "$NC"
+}
+
+if [ "$WATCH" = "1" ]; then
+  while true; do
+    build_screen || true
+    sleep 5
+  done
 fi
 
-if [ "$MODE_ARG" != "vga-only" ] && [ -c /dev/ttyS0 ]; then
-  render_banner >/dev/ttyS0 2>/dev/null || true
+if [ "$MODE_ARG" = "vga-only" ]; then
+  if [ -c /dev/tty0 ]; then
+    build_screen >/dev/tty0 2>/dev/null || true
+  elif [ -c /dev/tty1 ]; then
+    build_screen >/dev/tty1 2>/dev/null || true
+  fi
+else
+  if [ -c /dev/tty0 ]; then
+    build_screen >/dev/tty0 2>/dev/null || true
+  elif [ -c /dev/tty1 ]; then
+    build_screen >/dev/tty1 2>/dev/null || true
+  fi
+  if [ -c /dev/ttyS0 ]; then
+    PLAIN=1 build_screen >/dev/ttyS0 2>/dev/null || true
+  fi
 fi
-""")
+"""
+        extracted_logo = []
+        for raw_ln in banner_script.splitlines():
+            if "${BLUE}" in raw_ln and "printf '%s\\n'" in raw_ln:
+                part = raw_ln.split("${BLUE}", 1)[1].split("${NC}", 1)[0].replace("\\\\", "\\").rstrip()
+                if part.strip():
+                    extracted_logo.append(part)
+        expected_logo = [ln.rstrip() for ln in PUQNAS_LOGO_LINES]
+        if extracted_logo != expected_logo:
+            raise RuntimeError(f"banner_script logo out of sync with puqnas_logo.py: {extracted_logo!r} != {expected_logo!r}")
+        with open(os.path.join(root_dir, "etc/puqnas-logo.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(PUQNAS_LOGO_LINES) + f"\n                      {PUQNAS_SUBTITLE}\n")
+        with open(banner_path, "w", encoding="utf-8") as f:
+            f.write(banner_script.replace("@VERSION@", args.version))
         os.chmod(banner_path, 0o755)
 
         sbin_init = os.path.join(root_dir, "sbin/init")
@@ -1231,12 +1407,22 @@ ulimit -Sn 524288 2>/dev/null || true
 sleep 1
 : > /run/puqnasd.ready
 /etc/show-stage1-banner.sh
+if [ -x /etc/show-stage1-banner.sh ]; then
+  if [ -c /dev/tty0 ]; then
+    /etc/show-stage1-banner.sh --watch >/dev/tty0 2>&1 &
+  elif [ -c /dev/tty1 ]; then
+    /etc/show-stage1-banner.sh --watch >/dev/tty1 2>&1 &
+  fi
+fi
 
+# Keep tty1 dedicated to the ANSI splash screen; diagnostics login shell lives on tty2 / console.
 while true; do
-  if [ -c /dev/tty1 ]; then
-    /bin/sh </dev/tty1 >/dev/tty1 2>&1
-  else
+  if [ -c /dev/tty2 ]; then
+    /bin/sh </dev/tty2 >/dev/tty2 2>&1
+  elif [ -c /dev/console ]; then
     /bin/sh </dev/console >/dev/console 2>&1
+  else
+    sleep 3600
   fi
   sleep 2
 done

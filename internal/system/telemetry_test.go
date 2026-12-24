@@ -146,3 +146,126 @@ func TestResolveDMVolumeMap(t *testing.T) {
 		t.Fatalf("unexpected non-puqvol mapping in %+v", got)
 	}
 }
+
+const testNFSdStats = `rc 10 2 0
+fh 3 0 0 0 0
+io 1048576 524288
+th 8 2 0.000 0.000
+ra 0 0 0 0 0 0 0 0 0 0 0 0
+net 100 10 80 20
+rpc 1200 1 0 1 0
+proc3 22 1 30 2 40 50 1 60 70 5 6 0 0 7 8 9 10 11 12 13 14 15 16
+proc4 2 3 4
+proc4ops 71 0 0 0 0 20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 25 0 0 0 0 0 0 0 0 0 0 0 26 0
+`
+
+func TestParseNFSdStatsText(t *testing.T) {
+	c := parseNFSdStatsText(testNFSdStats)
+	if c.rpcCalls != 1200 {
+		t.Fatalf("rpcCalls = %d, want 1200", c.rpcCalls)
+	}
+	if c.readBytes != 1048576 || c.writeBytes != 524288 {
+		t.Fatalf("io bytes = (%d, %d)", c.readBytes, c.writeBytes)
+	}
+	if c.threadsTotal != 8 || c.threadsBusy != 2 {
+		t.Fatalf("threads = (%d, %d), want (8, 2)", c.threadsBusy, c.threadsTotal)
+	}
+	if c.ops["getattr"] != 30 || c.ops["lookup"] != 40 || c.ops["access"] != 50 {
+		t.Fatalf("unexpected NFSv3 ops: %+v", c.ops)
+	}
+	if c.ops["read"] != 60+25 {
+		t.Fatalf("expected NFSv3 + NFSv4 read aggregation, got %d", c.ops["read"])
+	}
+	if c.ops["write"] != 70+26 {
+		t.Fatalf("expected NFSv3 + NFSv4 write aggregation, got %d", c.ops["write"])
+	}
+	if c.ops["close"] != 20 {
+		t.Fatalf("expected NFSv4 close=20, got %d", c.ops["close"])
+	}
+}
+
+func TestComputeNFSMonitoringDeltasAndResets(t *testing.T) {
+	prev := parseNFSdStatsText(testNFSdStats)
+	// Advance counters by 2 seconds worth of activity.
+	next := prev
+	next.ops = make(map[string]uint64, len(prev.ops))
+	for k, v := range prev.ops {
+		next.ops[k] = v
+	}
+	next.rpcCalls += 200
+	next.readBytes += 4096 * 2
+	next.writeBytes += 1024 * 2
+	next.ops["read"] += 40
+	next.ops["write"] += 20
+	next.ops["getattr"] += 40
+
+	mon := computeNFSMonitoring(prev, next, 2.0, true, []NFSExport{{Path: "/export/test", Clients: "*", Enabled: true}})
+	if !mon.Available || !mon.Running || !mon.Enabled {
+		t.Fatalf("expected available running monitoring: %+v", mon)
+	}
+	if mon.RPCCallsSec != 100 || mon.ReadBytesSec != 4096 || mon.WriteBytesSec != 1024 {
+		t.Fatalf("unexpected rates: %+v", mon)
+	}
+	if mon.ReadOpsSec != 20 || mon.WriteOpsSec != 10 {
+		t.Fatalf("unexpected IOPS: read=%v write=%v", mon.ReadOpsSec, mon.WriteOpsSec)
+	}
+	if len(mon.Operations) != 3 || mon.Operations[0].Name != "getattr" && mon.Operations[0].Name != "read" {
+		t.Fatalf("unexpected operations: %+v", mon.Operations)
+	}
+	var pct float64
+	for _, op := range mon.Operations {
+		pct += op.Percent
+	}
+	if pct < 99 || pct > 101 {
+		t.Fatalf("operation percentages should total 100, got %v", pct)
+	}
+
+	// First sample must report zero rates, not cumulative spikes.
+	first := computeNFSMonitoring(nfsdCounters{}, prev, 2.0, false, nil)
+	if first.RPCCallsSec != 0 || first.ReadBytesSec != 0 || len(first.Operations) != 0 {
+		t.Fatalf("first sample should have zero rates: %+v", first)
+	}
+	if first.Exports == nil {
+		t.Fatal("exports should be an empty slice, not nil")
+	}
+
+	// Counter reset (nfsd restart) must not produce negative or huge spikes.
+	cur := prev
+	cur.rpcCalls = 50
+	cur.readBytes = 100
+	cur.writeBytes = 50
+	cur.ops = map[string]uint64{"read": 3, "write": 2}
+	reset := computeNFSMonitoring(prev, cur, 1.0, true, nil)
+	if reset.RPCCallsSec != 0 || reset.ReadBytesSec != 0 || reset.WriteBytesSec != 0 {
+		t.Fatalf("reset counters should yield zero rates: %+v", reset)
+	}
+	if reset.ReadOpsSec != 0 || reset.WriteOpsSec != 0 {
+		t.Fatalf("reset op counters should yield zero IOPS: %+v", reset)
+	}
+}
+
+func TestReadNFSExports(t *testing.T) {
+	tmp := t.TempDir()
+	p := filepath.Join(tmp, "exports")
+	content := "# Managed by PUQ-NAS File Services\n/export/Media *(rw,sync) 192.168.1.0/24(ro)\n/export/Empty\n\n/export/Test 10.0.0.5(rw,sync,no_subtree_check)\n"
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exports := readNFSExports(p)
+	if len(exports) != 3 {
+		t.Fatalf("expected 3 exports, got %+v", exports)
+	}
+	if exports[0].Path != "/export/Media" || !exports[0].Enabled || exports[0].Clients != "*(rw,sync) 192.168.1.0/24(ro)" {
+		t.Fatalf("unexpected export 0: %+v", exports[0])
+	}
+	if exports[1].Path != "/export/Empty" || exports[1].Enabled {
+		t.Fatalf("export without clients should be disabled: %+v", exports[1])
+	}
+	if exports[2].Path != "/export/Test" || exports[2].Clients != "10.0.0.5(rw,sync,no_subtree_check)" {
+		t.Fatalf("unexpected export 2: %+v", exports[2])
+	}
+	missing := readNFSExports(filepath.Join(tmp, "missing"))
+	if missing == nil || len(missing) != 0 {
+		t.Fatalf("missing exports file should return empty slice: %#v", missing)
+	}
+}

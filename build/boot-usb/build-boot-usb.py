@@ -22,6 +22,12 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
+_REPO_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ROOTFS_DIR = os.path.join(_REPO_ROOT_DIR, "build", "rootfs")
+if _ROOTFS_DIR not in sys.path:
+    sys.path.insert(0, _ROOTFS_DIR)
+from puqnas_logo import PUQNAS_LOGO_LINES, PUQNAS_SUBTITLE
+
 DEBIAN_MIRROR = "https://deb.debian.org/debian"
 DEBIAN_SUITE = "trixie"
 ARCH = "amd64"
@@ -681,6 +687,8 @@ exit 0
         os.chmod(udhcpc_script, 0o755)
 
         # Console status banner script for VGA (tty0) and serial (ttyS0).
+        with open(os.path.join(initrd_root, "etc", "puqnas-logo.txt"), "w", encoding="utf-8") as lf:
+            lf.write("\n".join(PUQNAS_LOGO_LINES) + f"\n                      {PUQNAS_SUBTITLE}\n")
         banner_script = os.path.join(initrd_root, "etc", "show-banner.sh")
         with open(banner_script, "w", encoding="utf-8") as f:
             f.write(f"""#!/bin/sh
@@ -712,6 +720,9 @@ fi
 IP_LINES=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {{ split($4, a, "/"); printf "    %-8s ->  http://%s:3035\\n", $2, a[1] }}')
 
 render_banner() {{
+  if [ -f /etc/puqnas-logo.txt ]; then
+    cat /etc/puqnas-logo.txt
+  fi
   echo "========================================================================"
   echo "  $BANNER_TITLE"
   echo "  boot_version : $BOOT_VER ({ARCH})"

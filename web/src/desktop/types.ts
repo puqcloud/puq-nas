@@ -16,6 +16,7 @@ export interface RuntimeState {
   node_id: string
   os_version: string
   boot_version: string
+  min_boot_version?: string
   active_slot: string
   pending_slot: string
   pending_version?: string
@@ -97,6 +98,33 @@ export interface MonitorSettings {
   alarms: PerformanceAlarmRule[]
 }
 
+export interface NFSOperationRate {
+  name: string
+  calls_sec: number
+  percent: number
+}
+
+export interface NFSExport {
+  path: string
+  clients: string
+  enabled: boolean
+}
+
+export interface NFSMonitoring {
+  available: boolean
+  enabled: boolean
+  running: boolean
+  rpc_calls_sec: number
+  read_bytes_sec: number
+  write_bytes_sec: number
+  read_ops_sec: number
+  write_ops_sec: number
+  threads_total: number
+  threads_busy: number
+  operations: NFSOperationRate[]
+  exports: NFSExport[]
+}
+
 export interface TelemetrySnapshot {
   timestamp: string
   uptime_seconds: number
@@ -119,6 +147,7 @@ export interface TelemetrySnapshot {
   disk_rates?: DiskIORate[]
   gpus?: GPUTelemetry[]
   system_storage?: SystemStorageStats
+  nfs?: NFSMonitoring
 }
 
 export interface SessionSummary {
@@ -900,6 +929,16 @@ export interface StorageOverview {
   system_storage?: SystemStorageStats
   system_sync_job?: PoolJobStatus | null
   location_warnings?: SystemLocationWarning[]
+  initializing?: boolean
+  init_phase?: string
+  degraded?: boolean
+  stale?: boolean
+  stale_warning?: string
+  collected_at?: string
+  snapshot_age_ms?: number
+  lvm_locked?: boolean
+  lvm_operation?: string
+  collector_last_error?: string
 }
 
 export interface DesktopShortcut {
@@ -1426,8 +1465,12 @@ export interface LogSettings {
   max_total_mb: number
   max_file_size_mb: number
   max_retention_days: number
+  max_archives?: number
   compress_rotated: boolean
   min_level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string
+  docker_min_level?: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string
+  rate_limit_per_min?: number
+  muted_sources?: string[]
   categories: LogCategoryToggles
   syslog: SyslogConfig
 }
@@ -2246,6 +2289,7 @@ export interface OnlineUpdateManifest {
   channel: string
   published_at: string
   min_upgrade_from?: string
+  min_boot_version?: string
   changelog: string
   os_bundle?: OnlineUpdateAsset
   boot_usb?: OnlineUpdateAsset
@@ -2253,8 +2297,8 @@ export interface OnlineUpdateManifest {
 }
 
 export interface OnlineUpdateDownloadProgress {
-  operation: 'os_bundle' | 'boot_usb'
-  state: 'downloading' | 'verifying' | 'staging' | 'completed' | 'failed' | 'cancelled'
+  operation: 'os_bundle' | 'boot_usb' | 'combined_boot_usb' | 'combined_os_bundle'
+  state: 'downloading' | 'verifying' | 'decompressing' | 'verifying_image' | 'flashing' | 'verifying_flash' | 'syncing_metadata' | 'staging' | 'completed' | 'failed' | 'cancelled'
   filename: string
   downloaded_bytes: number
   total_bytes: number
@@ -2287,7 +2331,31 @@ export interface OnlineUpdateStatus {
   latest?: OnlineUpdateManifest
   update_available: boolean
   boot_usb_update_available: boolean
+  boot_usb_status?: 'up_to_date' | 'update_available' | 'update_required' | 'no_boot_usb' | 'read_only' | string
+  boot_usb_current_version?: string
+  boot_usb_latest_version?: string
+  boot_usb_min_required?: string
+  boot_usb_read_only?: boolean
+  boot_usb_device?: string
   signature_verified: boolean
   last_notified_version?: string
+  last_notified_boot_usb_version?: string
   download?: OnlineUpdateDownloadProgress
+}
+
+export interface BootUSBFlashProgress {
+  active: boolean
+  stage: string
+  stage_label?: string
+  filename?: string
+  device?: string
+  written_bytes: number
+  total_bytes: number
+  percent: number
+  speed_bps: number
+  eta_sec: number
+  boot_usb_version?: string
+  message?: string
+  error?: string
+  updated_at?: string
 }

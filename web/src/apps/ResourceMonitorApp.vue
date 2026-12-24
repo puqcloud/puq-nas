@@ -49,7 +49,7 @@ const emit = defineEmits<{
 }>()
 
 const activeSection = ref<'performance' | 'tasks' | 'connections' | 'speed_limit' | 'alarms' | 'settings'>('performance')
-const perfTab = ref<'overview' | 'cpu' | 'memory' | 'gpu' | 'network' | 'disk' | 'volume' | 'lun' | 'wifi'>('overview')
+const perfTab = ref<'overview' | 'cpu' | 'memory' | 'gpu' | 'network' | 'disk' | 'volume' | 'nfs' | 'lun' | 'wifi'>('overview')
 const selectedGPUId = ref<string>('')
 const taskTab = ref<'processes' | 'services'>('processes')
 const connTab = ref<'connected' | 'advanced'>('connected')
@@ -126,6 +126,10 @@ function formatSysBytes(bytes: number | undefined): string {
   return `${Math.round(bytes / 1024)} KiB`
 }
 
+function formatCount(value: number | undefined): string {
+  return Math.round(Number(value || 0)).toLocaleString()
+}
+
 function sysPct(used: number | undefined, total: number | undefined): number {
   if (!used || !total || total <= 0) return 0
   return Math.min(100, Math.max(0, (used * 100) / total))
@@ -152,13 +156,13 @@ const memSeries = computed(() => buildSeries(props.history.map((h) => h.mem_perc
 
 const gpusList = computed(() => props.telemetry?.gpus || [])
 const perfTabsList = computed(() => {
-  const base: Array<'overview' | 'cpu' | 'memory' | 'gpu' | 'network' | 'disk' | 'volume' | 'lun' | 'wifi'> = [
+  const base: Array<'overview' | 'cpu' | 'memory' | 'gpu' | 'network' | 'disk' | 'volume' | 'nfs' | 'lun' | 'wifi'> = [
     'overview',
     'cpu',
     'memory',
   ]
   if (gpusList.value.length > 0) base.push('gpu')
-  base.push('network', 'disk', 'volume', 'lun', 'wifi')
+  base.push('network', 'disk', 'volume', 'nfs', 'lun', 'wifi')
   return base
 })
 const activeGPU = computed(() => {
@@ -334,6 +338,20 @@ const monitoredVolumes = computed(() => {
 })
 
 const dmVolumeRates = computed(() => (props.telemetry?.disk_rates || []).filter((r) => Boolean(r.volume_id) || r.name.startsWith('dm-')))
+
+const nfsStats = computed(() => props.telemetry?.nfs || null)
+const nfsReadSeries = computed(() => {
+  const vals = props.history.map((h) => h.nfs?.read_bytes_sec || 0)
+  return buildSeries(vals, Math.max(1, ...vals))
+})
+const nfsWriteSeries = computed(() => {
+  const vals = props.history.map((h) => h.nfs?.write_bytes_sec || 0)
+  return buildSeries(vals, Math.max(1, ...vals))
+})
+const nfsRpcSeries = computed(() => {
+  const vals = props.history.map((h) => h.nfs?.rpc_calls_sec || 0)
+  return buildSeries(vals, Math.max(1, ...vals))
+})
 
 function pickVolumeRatesForHistory(rates: DiskIORate[]): DiskIORate[] {
   if (selectedVolumeId.value !== '__all__') {
@@ -956,7 +974,8 @@ onBeforeUnmount(clearPollTimer)
               </select>
               <span class="font-mono text-sky-300">Read: {{ formatRate(totalDiskSummary.read) }}</span>
               <span class="font-mono text-emerald-300">Write: {{ formatRate(totalDiskSummary.write) }}</span>
-              <span class="font-mono text-indigo-300">IOPS: {{ Math.round(totalDiskSummary.readIOPS + totalDiskSummary.writeIOPS) }}</span>
+              <span class="font-mono text-sky-300">Read IOPS: {{ Math.round(totalDiskSummary.readIOPS) }}</span>
+              <span class="font-mono text-emerald-300">Write IOPS: {{ Math.round(totalDiskSummary.writeIOPS) }}</span>
               <span class="font-mono text-amber-300">Peak Util: {{ totalDiskSummary.util.toFixed(1) }}%</span>
             </div>
             <ActionButton size="xs" class="shrink-0" @click="showDiskCustomModal = true">
@@ -988,7 +1007,8 @@ onBeforeUnmount(clearPollTimer)
                   <th class="px-3 py-2">Utilization</th>
                   <th class="px-3 py-2">Read Speed</th>
                   <th class="px-3 py-2">Write Speed</th>
-                  <th class="px-3 py-2">IOPS</th>
+                  <th class="px-3 py-2">Read IOPS</th>
+                  <th class="px-3 py-2">Write IOPS</th>
                   <th class="px-3 py-2">Temp</th>
                 </tr>
               </thead>
@@ -1006,9 +1026,8 @@ onBeforeUnmount(clearPollTimer)
                   <td class="px-3 py-2 font-mono">{{ item.utilPercent.toFixed(1) }}%</td>
                   <td class="px-3 py-2 font-mono text-sky-300 whitespace-nowrap">{{ formatRate(item.readBytesSec) }}</td>
                   <td class="px-3 py-2 font-mono text-emerald-300 whitespace-nowrap">{{ formatRate(item.writeBytesSec) }}</td>
-                  <td class="px-3 py-2 font-mono text-indigo-300 whitespace-nowrap" :title="`Read: ${Math.round(item.readIOPS)} / Write: ${Math.round(item.writeIOPS)}`">
-                    {{ Math.round(item.readIOPS + item.writeIOPS) }}
-                  </td>
+                  <td class="px-3 py-2 font-mono text-sky-300 whitespace-nowrap">{{ Math.round(item.readIOPS) }}</td>
+                  <td class="px-3 py-2 font-mono text-emerald-300 whitespace-nowrap">{{ Math.round(item.writeIOPS) }}</td>
                   <td class="px-3 py-2 font-mono whitespace-nowrap">{{ item.disk.temp_celsius && item.disk.temp_celsius > 0 ? `${item.disk.temp_celsius} °C` : 'N/A' }}</td>
                 </tr>
               </tbody>
@@ -1028,7 +1047,8 @@ onBeforeUnmount(clearPollTimer)
               </select>
               <span class="font-mono text-sky-300">Read: {{ formatRate(totalVolumeSummary.read) }}</span>
               <span class="font-mono text-emerald-300">Write: {{ formatRate(totalVolumeSummary.write) }}</span>
-              <span class="font-mono text-indigo-300">IOPS: {{ Math.round(totalVolumeSummary.readIOPS + totalVolumeSummary.writeIOPS) }}</span>
+              <span class="font-mono text-sky-300">Read IOPS: {{ Math.round(totalVolumeSummary.readIOPS) }}</span>
+              <span class="font-mono text-emerald-300">Write IOPS: {{ Math.round(totalVolumeSummary.writeIOPS) }}</span>
               <span class="font-mono text-amber-300">Util: {{ totalVolumeSummary.util.toFixed(1) }}%</span>
             </div>
             <ActionButton size="xs" class="shrink-0" @click="showVolCustomModal = true">
@@ -1117,7 +1137,8 @@ onBeforeUnmount(clearPollTimer)
                   <th class="px-3 py-2">Utilization</th>
                   <th class="px-3 py-2">Read Speed</th>
                   <th class="px-3 py-2">Write Speed</th>
-                  <th class="px-3 py-2">IOPS</th>
+                  <th class="px-3 py-2">Read IOPS</th>
+                  <th class="px-3 py-2">Write IOPS</th>
                   <th class="px-3 py-2">Used</th>
                   <th class="px-3 py-2">Free</th>
                   <th class="px-3 py-2">SSD Cache</th>
@@ -1132,9 +1153,8 @@ onBeforeUnmount(clearPollTimer)
                   <td class="px-3 py-2 font-mono whitespace-nowrap">{{ item.utilPercent.toFixed(1) }}%</td>
                   <td class="px-3 py-2 font-mono text-sky-300 whitespace-nowrap">{{ formatRate(item.readBytesSec) }}</td>
                   <td class="px-3 py-2 font-mono text-emerald-300 whitespace-nowrap">{{ formatRate(item.writeBytesSec) }}</td>
-                  <td class="px-3 py-2 font-mono text-indigo-300 whitespace-nowrap" :title="`Read: ${Math.round(item.readIOPS)} / Write: ${Math.round(item.writeIOPS)}`">
-                    {{ Math.round(item.readIOPS + item.writeIOPS) }}
-                  </td>
+                  <td class="px-3 py-2 font-mono text-sky-300 whitespace-nowrap">{{ Math.round(item.readIOPS) }}</td>
+                  <td class="px-3 py-2 font-mono text-emerald-300 whitespace-nowrap">{{ Math.round(item.writeIOPS) }}</td>
                   <td class="px-3 py-2 font-mono whitespace-nowrap">{{ formatSysBytes(item.vol.used_bytes) }}</td>
                   <td class="px-3 py-2 font-mono whitespace-nowrap">{{ formatSysBytes(item.vol.free_bytes) }}</td>
                   <td class="px-3 py-2 font-mono text-[11px] whitespace-nowrap">
@@ -1151,6 +1171,132 @@ onBeforeUnmount(clearPollTimer)
                 </tr>
               </tbody>
             </table>
+          </div>
+        </div>
+
+        <!-- NFS -->
+        <div v-else-if="perfTab === 'nfs'" class="space-y-4">
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <Activity class="h-4 w-4 text-sky-400" />
+                <span class="font-semibold text-slate-200">NFS Server Load</span>
+                <span
+                  class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                  :class="nfsStats?.running ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'"
+                >
+                  {{ nfsStats?.running ? 'Running' : nfsStats?.available ? 'Stopped' : 'Unavailable' }}
+                </span>
+              </div>
+              <span class="text-[11px] text-slate-400">Aggregate kernel NFS server statistics (/proc/net/rpc/nfsd)</span>
+            </div>
+            <div v-if="!nfsStats || !nfsStats.available || !nfsStats.running" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              NFS service is disabled or not running. Enable NFS in Control Panel &rarr; File Services &rarr; NFS to monitor server load.
+            </div>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 font-mono text-xs">
+              <span>RPC/s: <strong class="text-sky-300">{{ formatCount(nfsStats?.rpc_calls_sec) }}</strong></span>
+              <span class="text-sky-300">Read: {{ formatRate(nfsStats?.read_bytes_sec || 0) }}</span>
+              <span class="text-emerald-300">Write: {{ formatRate(nfsStats?.write_bytes_sec || 0) }}</span>
+              <span class="text-sky-300">Read IOPS: {{ formatCount(nfsStats?.read_ops_sec) }}</span>
+              <span class="text-emerald-300">Write IOPS: {{ formatCount(nfsStats?.write_ops_sec) }}</span>
+              <span class="text-amber-300">Threads (busy / total): {{ nfsStats?.threads_busy ?? 0 }} / {{ nfsStats?.threads_total ?? 0 }}</span>
+            </div>
+          </div>
+
+          <div class="grid gap-3 md:grid-cols-3">
+            <div class="relative h-28 rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="h-full w-full block">
+                <polyline :points="nfsReadSeries.line" fill="none" stroke="#38bdf8" stroke-width="2" vector-effect="non-scaling-stroke" />
+              </svg>
+              <span class="absolute left-3 top-2 text-xs font-mono text-sky-300">Read Speed</span>
+              <span class="absolute right-3 top-2 text-xs font-mono text-slate-300">{{ formatRate(nfsStats?.read_bytes_sec || 0) }}</span>
+            </div>
+            <div class="relative h-28 rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="h-full w-full block">
+                <polyline :points="nfsWriteSeries.line" fill="none" stroke="#34d399" stroke-width="2" vector-effect="non-scaling-stroke" />
+              </svg>
+              <span class="absolute left-3 top-2 text-xs font-mono text-emerald-300">Write Speed</span>
+              <span class="absolute right-3 top-2 text-xs font-mono text-slate-300">{{ formatRate(nfsStats?.write_bytes_sec || 0) }}</span>
+            </div>
+            <div class="relative h-28 rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="h-full w-full block">
+                <polyline :points="nfsRpcSeries.line" fill="none" stroke="#818cf8" stroke-width="2" vector-effect="non-scaling-stroke" />
+              </svg>
+              <span class="absolute left-3 top-2 text-xs font-mono text-indigo-300">RPC Calls / s</span>
+              <span class="absolute right-3 top-2 text-xs font-mono text-slate-300">{{ formatCount(nfsStats?.rpc_calls_sec) }}</span>
+            </div>
+          </div>
+
+          <div class="grid gap-4 lg:grid-cols-2">
+            <div class="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+              <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+                <span class="font-semibold text-slate-200">NFS Operations</span>
+                <span class="text-[11px] text-slate-400">{{ nfsStats?.operations?.length || 0 }} active</span>
+              </div>
+              <div v-if="nfsStats?.operations?.length" class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-900 text-slate-400 uppercase">
+                    <tr>
+                      <th class="px-3 py-2">Operation</th>
+                      <th class="px-3 py-2">Calls / s</th>
+                      <th class="px-3 py-2 w-32">Share</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/70">
+                    <tr v-for="op in nfsStats.operations" :key="op.name">
+                      <td class="px-3 py-2 font-mono text-slate-200">{{ op.name }}</td>
+                      <td class="px-3 py-2 font-mono text-sky-300">{{ formatCount(op.calls_sec) }}</td>
+                      <td class="px-3 py-2">
+                        <div class="flex items-center gap-2">
+                          <div class="h-1.5 flex-1 rounded-full overflow-hidden bg-slate-800">
+                            <div class="h-full bg-indigo-400" :style="{ width: `${Math.min(100, Math.max(0, op.percent))}%` }" />
+                          </div>
+                          <span class="font-mono text-[10px] text-slate-400 w-12 text-right">{{ op.percent.toFixed(1) }}%</span>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="px-4 py-8 text-center text-xs text-slate-400">
+                No NFS operations recorded in the current interval.
+              </div>
+            </div>
+
+            <div class="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+              <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+                <span class="font-semibold text-slate-200">NFS Exports</span>
+                <span class="text-[11px] text-slate-400">{{ nfsStats?.exports?.length || 0 }} configured</span>
+              </div>
+              <div v-if="nfsStats?.exports?.length" class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-900 text-slate-400 uppercase">
+                    <tr>
+                      <th class="px-3 py-2">Mount Path</th>
+                      <th class="px-3 py-2">Clients / Options</th>
+                      <th class="px-3 py-2">State</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/70">
+                    <tr v-for="exp in nfsStats.exports" :key="exp.path + exp.clients">
+                      <td class="px-3 py-2 font-mono text-sky-300 whitespace-nowrap">{{ exp.path }}</td>
+                      <td class="px-3 py-2 font-mono text-[11px] text-slate-300 break-all">{{ exp.clients || '—' }}</td>
+                      <td class="px-3 py-2 whitespace-nowrap">
+                        <span
+                          class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                          :class="exp.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700/60 text-slate-300'"
+                        >
+                          {{ exp.enabled ? 'Enabled' : 'No clients' }}
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="px-4 py-8 text-center text-xs text-slate-400">
+                No NFS exports configured.
+              </div>
+            </div>
           </div>
         </div>
 

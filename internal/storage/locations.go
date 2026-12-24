@@ -12,28 +12,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	storageLocationsVaultFile   = "storage-locations.json"
-	migrationReserveBytes       = uint64(256 * 1024 * 1024)
-	migrationMaxHistory         = 20
-	migrationStatusRunning      = "running"
-	migrationStatusCompleted    = "completed"
-	migrationStatusFailed       = "failed"
-	migrationStatusCancelled    = "cancelled"
-	migrationPhasePreparing     = "preparing"
-	migrationPhaseCopying       = "copying"
-	migrationPhaseVerifying     = "verifying"
-	migrationPhaseSwitching     = "switching"
-	migrationPhaseCleanup       = "cleanup"
-	migrationPhaseCompleted     = "completed"
-	migrationPhaseFailed        = "failed"
-	migrationPhaseCancelled     = "cancelled"
-	migrationCopyBufferSize     = 256 * 1024
-	migrationEmitMinInterval    = 500 * time.Millisecond
+	storageLocationsVaultFile = "storage-locations.json"
+	migrationReserveBytes     = uint64(256 * 1024 * 1024)
+	migrationMaxHistory       = 20
+	migrationStatusRunning    = "running"
+	migrationStatusCompleted  = "completed"
+	migrationStatusFailed     = "failed"
+	migrationStatusCancelled  = "cancelled"
+	migrationPhasePreparing   = "preparing"
+	migrationPhaseCopying     = "copying"
+	migrationPhaseVerifying   = "verifying"
+	migrationPhaseSwitching   = "switching"
+	migrationPhaseCleanup     = "cleanup"
+	migrationPhaseCompleted   = "completed"
+	migrationPhaseFailed      = "failed"
+	migrationPhaseCancelled   = "cancelled"
+	migrationCopyBufferSize   = 256 * 1024
+	migrationEmitMinInterval  = 500 * time.Millisecond
 )
 
 const (
@@ -258,7 +259,11 @@ func (m *Manager) saveLocationsConfig(cfg StorageLocationsConfig) error {
 	if err != nil {
 		return err
 	}
-	return m.rt.WriteVaultFile(storageLocationsVaultFile, data)
+	if err := m.rt.WriteVaultFile(storageLocationsVaultFile, data); err != nil {
+		return err
+	}
+	m.InvalidateOverviewCache()
+	return nil
 }
 
 func ensureTempStorageLayout(roleDir string) {
@@ -272,16 +277,32 @@ func ensureTempStorageLayout(roleDir string) {
 
 // ResolveConfiguredRoleDir returns the active host directory for a configured and mounted storage location role.
 func (m *Manager) ResolveConfiguredRoleDir(role string) (string, error) {
-	ov, err := m.StorageLocationsOverview()
+	spec, ok := lookupRoleSpec(role)
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	cfg, err := m.loadLocationsConfig()
 	if err != nil {
 		return "", err
 	}
-	for _, rv := range ov.Roles {
-		if rv.Role == role && rv.FullPath != "" && rv.Status == "configured" {
-			if role == RoleTempStorage {
-				ensureTempStorageLayout(rv.FullPath)
+	vid := strings.TrimSpace(cfg.Roles[role])
+	if vid == "" {
+		return "", os.ErrNotExist
+	}
+	ov, err := m.OverviewCached(context.Background())
+	if err != nil {
+		return "", err
+	}
+	for _, v := range ov.Volumes {
+		if v.ID == vid && v.Mounted && v.MountPath != "" && v.PoolHealthStatus != "degraded" && v.PoolHealthStatus != "crashed" {
+			if role == RoleUserHome && !cfg.UserHomeEnabled {
+				return "", os.ErrNotExist
 			}
-			return rv.FullPath, nil
+			fullPath := filepath.Join(filepath.Clean(v.MountPath), spec.Subvolume)
+			if role == RoleTempStorage {
+				ensureTempStorageLayout(fullPath)
+			}
+			return fullPath, nil
 		}
 	}
 	return "", os.ErrNotExist
@@ -349,6 +370,50 @@ func dirUsage(root string) (totalBytes uint64, totalFiles int64, err error) {
 		return nil
 	})
 	return totalBytes, totalFiles, err
+}
+
+type roleUsageCacheEntry struct {
+	bytes      uint64
+	updated    time.Time
+	refreshing bool
+}
+
+var roleUsageCache = struct {
+	mu      sync.Mutex
+	entries map[string]*roleUsageCacheEntry
+}{entries: make(map[string]*roleUsageCacheEntry)}
+
+// roleDirUsageCached returns a cached directory size and refreshes it asynchronously
+// so StorageLocationsOverview stays fast even for large Docker/app directories.
+func roleDirUsageCached(path string) uint64 {
+	if strings.TrimSpace(path) == "" {
+		return 0
+	}
+	now := time.Now()
+	roleUsageCache.mu.Lock()
+	entry := roleUsageCache.entries[path]
+	if entry == nil {
+		entry = &roleUsageCacheEntry{}
+		roleUsageCache.entries[path] = entry
+	}
+	if !entry.refreshing && (entry.updated.IsZero() || now.Sub(entry.updated) > 30*time.Second) {
+		entry.refreshing = true
+		go func() {
+			used, _, err := dirUsage(path)
+			roleUsageCache.mu.Lock()
+			if cur := roleUsageCache.entries[path]; cur != nil {
+				if err == nil {
+					cur.bytes = used
+				}
+				cur.updated = time.Now()
+				cur.refreshing = false
+			}
+			roleUsageCache.mu.Unlock()
+		}()
+	}
+	used := entry.bytes
+	roleUsageCache.mu.Unlock()
+	return used
 }
 
 func cloneMigrationJob(job *LocationMigrationJob) *LocationMigrationJob {
@@ -471,14 +536,10 @@ func buildLocationOverviewFromStorage(cfg StorageLocationsConfig, ov StorageOver
 					rv.Status = "degraded"
 				} else if spec.Role == RoleUserHome && !cfg.UserHomeEnabled {
 					rv.Status = "disabled"
-					if used, _, err := dirUsage(rv.FullPath); err == nil {
-						rv.UsedBytes = used
-					}
+					rv.UsedBytes = roleDirUsageCached(rv.FullPath)
 				} else {
 					rv.Status = "configured"
-					if used, _, err := dirUsage(rv.FullPath); err == nil {
-						rv.UsedBytes = used
-					}
+					rv.UsedBytes = roleDirUsageCached(rv.FullPath)
 				}
 			} else {
 				rv.Status = "missing"
@@ -505,7 +566,7 @@ func (m *Manager) StorageLocationsOverview() (*StorageLocationsOverview, error) 
 	if err != nil {
 		return nil, err
 	}
-	ov, err := m.Overview()
+	ov, err := m.OverviewCached(context.Background())
 	if err != nil {
 		return nil, err
 	}

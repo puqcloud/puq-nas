@@ -101,6 +101,32 @@ func CollectPreflight() PreflightInfo {
 	}
 }
 
+// BootUSBInfo describes the attached Boot USB media and the version recorded on it.
+type BootUSBInfo struct {
+	Present    bool   `json:"present"`
+	ReadOnly   bool   `json:"read_only"`
+	Device     string `json:"device,omitempty"`
+	Version    string `json:"version,omitempty"`
+	MountPoint string `json:"mount_point,omitempty"`
+}
+
+// DetectBootUSBInfo scans physical disks for the PUQBOOT Boot USB media and reads /boot/boot.json.
+func DetectBootUSBInfo() BootUSBInfo {
+	info := BootUSBInfo{Version: readBootVersion("/boot/boot.json")}
+	for _, d := range discoverDisks("/sys/block", "/dev/disk/by-path") {
+		if d.IsBootUSB {
+			info.Present = true
+			info.ReadOnly = d.ReadOnly
+			info.Device = d.DevPath
+			break
+		}
+	}
+	if info.Version == "" {
+		info.Version = version.BootVersion
+	}
+	return info
+}
+
 func readBootVersion(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -139,6 +165,74 @@ func readMemTotalBytes(meminfoPath string) uint64 {
 		return kb * 1024
 	}
 	return 0
+}
+
+func isAnyMDSyncActive(mdstatPath string) bool {
+	data, err := os.ReadFile(mdstatPath)
+	if err != nil {
+		return false
+	}
+	s := string(data)
+	return strings.Contains(s, "recovery =") ||
+		strings.Contains(s, "resync =") ||
+		strings.Contains(s, "reshape =") ||
+		strings.Contains(s, "check =") ||
+		strings.Contains(s, "repair =")
+}
+
+type diskIdentityEntry struct {
+	sizeBytes  uint64
+	partSig    string
+	diskUUID   string
+	hasPUQBoot bool
+	cachedAt   time.Time
+}
+
+var (
+	diskIdentityMu    sync.Mutex
+	diskIdentityCache = make(map[string]diskIdentityEntry)
+)
+
+// InvalidateDiskInventoryCache clears cached disk GPT identity entries so the next probe re-reads metadata.
+func InvalidateDiskInventoryCache() {
+	diskIdentityMu.Lock()
+	diskIdentityCache = make(map[string]diskIdentityEntry)
+	diskIdentityMu.Unlock()
+}
+
+func computeBlockPartSig(blockDir, name string) string {
+	entries, err := os.ReadDir(blockDir)
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	for _, entry := range entries {
+		pName := entry.Name()
+		if !entry.IsDir() || !strings.HasPrefix(pName, name) || pName == name {
+			continue
+		}
+		pSize, err := readUint64File(filepath.Join(blockDir, pName, "size"))
+		if err != nil {
+			continue
+		}
+		pStart, _ := readUint64File(filepath.Join(blockDir, pName, "start"))
+		parts = append(parts, fmt.Sprintf("%s:%d:%d", pName, pStart, pSize))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+func runBoundedDiskProbe[T any](timeout time.Duration, fallback T, fn func() T) T {
+	done := make(chan T, 1)
+	go func() {
+		done <- fn()
+	}()
+	select {
+	case v := <-done:
+		return v
+	case <-time.After(timeout):
+		return fallback
+	}
 }
 
 func discoverDisks(sysBlockDir string, byPathDir string) []DiskInfo {
@@ -193,14 +287,38 @@ func discoverDisks(sysBlockDir string, byPathDir string) []DiskInfo {
 		}
 
 		isBootUSB := false
+		devPath := filepath.Join("/dev", name)
+		partSig := ""
+		var cachedID diskIdentityEntry
+		hasCachedID := false
+		if sysBlockDir == "/sys/block" {
+			partSig = computeBlockPartSig(blockDir, name)
+			diskIdentityMu.Lock()
+			if entry, ok := diskIdentityCache[name]; ok && entry.sizeBytes == sizeBytes && entry.partSig == partSig && time.Since(entry.cachedAt) < 10*time.Minute {
+				cachedID = entry
+				hasCachedID = true
+			}
+			diskIdentityMu.Unlock()
+		}
+		checkedBootGPT := false
+		checkedPUQBoot := false
+
 		if bootUSBPartBase != "" {
 			if bootUSBPartBase == name {
 				isBootUSB = true
 			} else if _, err := os.Stat(filepath.Join(blockDir, bootUSBPartBase)); err == nil {
 				isBootUSB = true
 			}
-		} else if sysBlockDir == "/sys/block" && (isUSB || remVal == 1) && diskHasPUQBootPartition(filepath.Join("/dev", name), lbs) {
-			isBootUSB = true
+		} else if sysBlockDir == "/sys/block" && (isUSB || remVal == 1) {
+			if hasCachedID {
+				isBootUSB = cachedID.hasPUQBoot
+			} else {
+				checkedPUQBoot = runBoundedDiskProbe(400*time.Millisecond, false, func() bool {
+					return diskHasPUQBootPartition(devPath, lbs)
+				})
+				checkedBootGPT = true
+				isBootUSB = checkedPUQBoot
+			}
 		} else if (isUSB || (remVal == 1 && roVal == 1)) && roVal == 1 && sizeBytes <= 4<<30 {
 			isBootUSB = true
 		}
@@ -243,14 +361,50 @@ func discoverDisks(sysBlockDir string, byPathDir string) []DiskInfo {
 		mediaType, rotational := classifyDiskMedia(blockDir, name, sysBlockDir == "/sys/block", isBootUSB, isNVMe, isUSB, rotVal, remVal, vendor, model, serial, sizeBytes)
 
 		diskUUID := partUUIDMap[name]
-		if diskUUID == "" {
-			diskUUID = readGPTPartUUID(filepath.Join("/dev", name), 1, lbs)
-			if diskUUID == "" {
-				diskUUID = readGPTPartUUID(filepath.Join("/dev", name), 2, lbs)
+		if diskUUID == "" && sysBlockDir == "/sys/block" {
+			if hasCachedID && cachedID.diskUUID != "" {
+				diskUUID = cachedID.diskUUID
+			} else {
+				gptUUID := runBoundedDiskProbe(400*time.Millisecond, "", func() string {
+					if u := readGPTPartUUID(devPath, 1, lbs); u != "" {
+						return u
+					}
+					if u := readGPTPartUUID(devPath, 2, lbs); u != "" {
+						return u
+					}
+					return readGPTDiskGUID(devPath, lbs)
+				})
+				diskUUID = gptUUID
+				if checkedBootGPT || gptUUID != "" {
+					diskIdentityMu.Lock()
+					diskIdentityCache[name] = diskIdentityEntry{
+						sizeBytes:  sizeBytes,
+						partSig:    partSig,
+						diskUUID:   gptUUID,
+						hasPUQBoot: checkedPUQBoot || isBootUSB,
+						cachedAt:   time.Now(),
+					}
+					diskIdentityMu.Unlock()
+				}
 			}
-		}
-		if diskUUID == "" {
-			diskUUID = readGPTDiskGUID(filepath.Join("/dev", name), lbs)
+		} else if diskUUID == "" {
+			diskUUID = readGPTPartUUID(devPath, 1, lbs)
+			if diskUUID == "" {
+				diskUUID = readGPTPartUUID(devPath, 2, lbs)
+			}
+			if diskUUID == "" {
+				diskUUID = readGPTDiskGUID(devPath, lbs)
+			}
+		} else if sysBlockDir == "/sys/block" && !hasCachedID {
+			diskIdentityMu.Lock()
+			diskIdentityCache[name] = diskIdentityEntry{
+				sizeBytes:  sizeBytes,
+				partSig:    partSig,
+				diskUUID:   diskUUID,
+				hasPUQBoot: checkedPUQBoot || isBootUSB,
+				cachedAt:   time.Now(),
+			}
+			diskIdentityMu.Unlock()
 		}
 		if diskUUID == "" {
 			if serial != "" {
@@ -645,19 +799,63 @@ type cachedDiskTemp struct {
 	fetchedAt time.Time
 }
 
-var diskSmartTempCache sync.Map // key: disk name -> cachedDiskTemp
+type smartProbeReq struct {
+	kind      string // "temp" | "usb"
+	name      string
+	serial    string
+	sizeBytes uint64
+}
 
-func probeSmartDiskTempC(name string) int {
-	now := time.Now()
-	if raw, ok := diskSmartTempCache.Load(name); ok {
-		entry := raw.(cachedDiskTemp)
-		if now.Sub(entry.fetchedAt) < 60*time.Second {
-			return entry.tempC
-		}
+var (
+	diskSmartTempCache sync.Map // key: disk name -> cachedDiskTemp
+	smartProbeOnce     sync.Once
+	smartProbeCh       = make(chan smartProbeReq, 64)
+	smartInFlightMu    sync.Mutex
+	smartInFlight      = make(map[string]bool)
+)
+
+func ensureSmartWorkerStarted() {
+	smartProbeOnce.Do(func() {
+		go func() {
+			for req := range smartProbeCh {
+				key := req.kind + ":" + req.name
+				if req.kind == "temp" {
+					runSmartTempProbe(req.name)
+				} else {
+					runUSBSmartRotationProbe(req.name, req.serial, req.sizeBytes)
+				}
+				smartInFlightMu.Lock()
+				delete(smartInFlight, key)
+				smartInFlightMu.Unlock()
+			}
+		}()
+	})
+}
+
+func enqueueSmartProbe(req smartProbeReq) {
+	ensureSmartWorkerStarted()
+	key := req.kind + ":" + req.name
+	smartInFlightMu.Lock()
+	if smartInFlight[key] {
+		smartInFlightMu.Unlock()
+		return
 	}
+	smartInFlight[key] = true
+	smartInFlightMu.Unlock()
+
+	select {
+	case smartProbeCh <- req:
+	default:
+		smartInFlightMu.Lock()
+		delete(smartInFlight, key)
+		smartInFlightMu.Unlock()
+	}
+}
+
+func runSmartTempProbe(name string) {
 	tempC := -1
 	if _, err := exec.LookPath("smartctl"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		out, _ := exec.CommandContext(ctx, "smartctl", "-A", "-j", filepath.Join("/dev", name)).Output()
 		cancel()
 		if len(out) > 0 {
@@ -678,8 +876,24 @@ func probeSmartDiskTempC(name string) int {
 			}
 		}
 	}
-	diskSmartTempCache.Store(name, cachedDiskTemp{tempC: tempC, fetchedAt: now})
-	return tempC
+	diskSmartTempCache.Store(name, cachedDiskTemp{tempC: tempC, fetchedAt: time.Now()})
+}
+
+func probeSmartDiskTempC(name string) int {
+	ttl := 10 * time.Minute
+	if isAnyMDSyncActive("/proc/mdstat") {
+		ttl = 20 * time.Minute
+	}
+	if raw, ok := diskSmartTempCache.Load(name); ok {
+		entry := raw.(cachedDiskTemp)
+		if time.Since(entry.fetchedAt) < ttl {
+			return entry.tempC
+		}
+		enqueueSmartProbe(smartProbeReq{kind: "temp", name: name})
+		return entry.tempC
+	}
+	enqueueSmartProbe(smartProbeReq{kind: "temp", name: name})
+	return -1
 }
 
 var usbSmartCache sync.Map // key: "name|serial|sizeBytes" -> string ("HDD" | "SSD" | "USB")
@@ -729,16 +943,13 @@ func classifyDiskMedia(blockDir, name string, allowSmart bool, isBootUSB, isNVMe
 	return "USB", false
 }
 
-func probeUSBSmartRotation(name, serial string, sizeBytes uint64) string {
+func runUSBSmartRotationProbe(name, serial string, sizeBytes uint64) {
 	key := fmt.Sprintf("%s|%s|%d", name, serial, sizeBytes)
-	if cached, ok := usbSmartCache.Load(key); ok {
-		return cached.(string)
-	}
 	res := ""
 	if _, err := exec.LookPath("smartctl"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		out, _ := exec.CommandContext(ctx, "smartctl", "-i", filepath.Join("/dev", name)).CombinedOutput()
+		cancel()
 		text := string(out)
 		for _, line := range strings.Split(text, "\n") {
 			low := strings.ToLower(line)
@@ -755,7 +966,15 @@ func probeUSBSmartRotation(name, serial string, sizeBytes uint64) string {
 		}
 	}
 	usbSmartCache.Store(key, res)
-	return res
+}
+
+func probeUSBSmartRotation(name, serial string, sizeBytes uint64) string {
+	key := fmt.Sprintf("%s|%s|%d", name, serial, sizeBytes)
+	if cached, ok := usbSmartCache.Load(key); ok {
+		return cached.(string)
+	}
+	enqueueSmartProbe(smartProbeReq{kind: "usb", name: name, serial: serial, sizeBytes: sizeBytes})
+	return ""
 }
 
 func diskHasPUQBootPartition(devPath string, lbs uint64) bool {

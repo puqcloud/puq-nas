@@ -196,6 +196,7 @@ func (m *Manager) setPoolJob(poolID string, job *PoolJobStatus) {
 		m.jobs[poolID] = &cp
 	}
 	m.mu.Unlock()
+	m.InvalidateOverviewCache()
 }
 
 func (m *Manager) watchMDProgressAsync(poolID, poolName, opKey, opLabel string, step, totalSteps int, mdDevs []string, onDone func() error) {

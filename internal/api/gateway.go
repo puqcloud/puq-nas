@@ -348,6 +348,9 @@ func (g *Gateway) handleInternalEventPublish(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	g.events.Publish(evt.Type, evt.Payload)
+	if g.connGuard != nil && (evt.Type == "sessions.changed" || evt.Type == "users.changed" || evt.Type == "groups.changed") {
+		go g.connGuard.RevalidateAll()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -665,6 +668,22 @@ func (g *Gateway) handlePublicAppProxy(appsProxy *httputil.ReverseProxy) http.Ha
 		}
 		if len(vs.Groups) > 0 {
 			r.Header.Set("X-PUQ-Groups", strings.Join(vs.Groups, ","))
+		}
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			if !isAllowedWebSocketOrigin(r) {
+				writeError(w, http.StatusForbidden, "invalid websocket origin")
+				return
+			}
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			rw := &hijackTrackingRW{ResponseWriter: w}
+			stop := g.startSessionWatchdog(tok, vs.Username, clientIP, "", func() {
+				cancel()
+				rw.closeHijacked()
+			})
+			defer stop()
+			appsProxy.ServeHTTP(rw, r.WithContext(ctx))
+			return
 		}
 		appsProxy.ServeHTTP(w, r)
 	}

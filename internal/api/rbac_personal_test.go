@@ -318,7 +318,15 @@ func TestEmailValidationAdmin2FAAndHTTPTOTPLogin(t *testing.T) {
 		t.Fatalf("expected two_fa_required=false and field=totp_code, got %+v", wrongPayload)
 	}
 
-	recGood := doReq("", http.MethodPost, "/api/v1/auth/login", `{"username":"bob","password":"StrongVault99!","totp_code":"`+code+`"}`)
+	// Reusing the 2FA setup code for login must be rejected (401); next time-step code succeeds.
+	if recSetupReuse := doReq("", http.MethodPost, "/api/v1/auth/login", `{"username":"bob","password":"StrongVault99!","totp_code":"`+code+`"}`); recSetupReuse.Code != http.StatusUnauthorized {
+		t.Fatalf("login reusing setup TOTP expected 401, got %d: %s", recSetupReuse.Code, recSetupReuse.Body.String())
+	}
+	nextCode, err := runtime.ComputeTOTPCode(setupPayload.Secret, time.Now().UTC().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recGood := doReq("", http.MethodPost, "/api/v1/auth/login", `{"username":"bob","password":"StrongVault99!","totp_code":"`+nextCode+`"}`)
 	if recGood.Code != http.StatusOK {
 		t.Fatalf("login with valid TOTP expected 200, got %d: %s", recGood.Code, recGood.Body.String())
 	}

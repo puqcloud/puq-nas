@@ -100,6 +100,7 @@ type trayUserContext struct {
 	Groups       string
 	Role         string
 	IsAdmin      bool
+	AllowedApps  map[string]bool
 	AppEndpoints string
 	LegacyUser   bool
 	Theme        string
@@ -316,7 +317,29 @@ func userCanAccessAppTray(app *InstalledApp, u trayUserContext) bool {
 		}
 		return false
 	}
-	return u.LegacyUser
+	if len(u.AllowedApps) > 0 {
+		prefix := "app:" + app.ID + ":"
+		hasPerWindow := false
+		for k := range u.AllowedApps {
+			if strings.HasPrefix(k, prefix) {
+				hasPerWindow = true
+				winID := strings.TrimPrefix(k, prefix)
+				if winID == defaultWin {
+					return true
+				}
+				for _, w := range app.Manifest.Windows {
+					if w.ID == winID {
+						return true
+					}
+				}
+			}
+		}
+		if !hasPerWindow && u.AllowedApps["app:"+app.ID] {
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 func (m *Manager) traySocketPathForUser(app *InstalledApp, username string) string {

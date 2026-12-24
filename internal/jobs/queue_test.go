@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -104,7 +105,7 @@ func TestQueuePriorityTargetLocksDedupeAndCancel(t *testing.T) {
 	jNonCancel, _, _ := q.Enqueue(EnqueueRequest{Type: "hold", Target: "pool-3", Cancellable: &cancellableFalse})
 	if _, err := q.Cancel(jNonCancel.ID); err != nil {
 		// It may already be running; check if non-cancellable error is returned when running.
-		if err != ErrNotCancellable {
+		if !errors.Is(err, ErrNotCancellable) {
 			t.Fatalf("unexpected cancel error on non-cancellable job: %v", err)
 		}
 	}

@@ -92,3 +92,46 @@ func TestRegionalOptionsVaultPersistence(t *testing.T) {
 		t.Fatalf("expected persisted regional options, got %+v", reloaded.Options)
 	}
 }
+
+func TestRegionalValidationHardeningAndMigration(t *testing.T) {
+	badCases := []struct {
+		name string
+		mut  func(*RegionalOptions)
+	}{
+		{"ntp_newline", func(o *RegionalOptions) { o.NTPServer = "time.google.com\n127.0.0.1" }},
+		{"ntp_spaces", func(o *RegionalOptions) { o.NTPServer = "time.google.com 127.0.0.1" }},
+		{"ntp_bad_ip", func(o *RegionalOptions) { o.NTPServer = "999.999.999.999" }},
+		{"tz_traversal", func(o *RegionalOptions) { o.Timezone = "../../etc/passwd" }},
+		{"tz_newline", func(o *RegionalOptions) { o.Timezone = "UTC\nfoo" }},
+		{"display_lang_invalid", func(o *RegionalOptions) { o.DisplayLanguage = "klingon" }},
+		{"notif_lang_invalid", func(o *RegionalOptions) { o.NotificationLanguage = "xx" }},
+		{"codepage_invalid", func(o *RegionalOptions) { o.Codepage = "INVALID-CP" }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := defaultRegionalOptions()
+			tc.mut(&o)
+			if _, err := normalizeRegionalOptions(o); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	// IDN / IPv6 NTP server accepted.
+	idnOpts := defaultRegionalOptions()
+	idnOpts.NTPServer = " [2001:4860:4860::8888]:123 "
+	norm, err := normalizeRegionalOptions(idnOpts)
+	if err != nil || norm.NTPServer != "[2001:4860:4860::8888]:123" {
+		t.Fatalf("expected IPv6 NTP server to pass, got %+v err=%v", norm, err)
+	}
+
+	// Invalid persisted regional options migrate safely without bricking GetRegionalStatus.
+	m := newTestRegionalManager(t)
+	if err := m.WriteVaultFile(regionalVaultFile, []byte(`{"timezone":"Europe/Berlin","ntp_server":"bad\n127.0.0.1","codepage":"BOGUS"}`)); err != nil {
+		t.Fatal(err)
+	}
+	st := m.GetRegionalStatus()
+	if st.Options.Timezone != "Europe/Berlin" || st.Options.NTPServer != "time.google.com" || st.Options.Codepage != "English" {
+		t.Fatalf("unexpected migrated regional options: %+v", st.Options)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -25,35 +26,50 @@ const (
 	DefaultCDIDir           = "/var/run/cdi"
 )
 
+var errDockerdExitedEarly = errors.New("dockerd exited during startup")
+
 // EngineStatus describes the live state of Stage 2 containerd + dockerd.
 type EngineStatus struct {
-	State        string `json:"state"` // "awaiting_storage" | "starting" | "running" | "stopped" | "error"
-	VolumeID     string `json:"volume_id,omitempty"`
-	VolumeName   string `json:"volume_name,omitempty"`
-	DataRoot     string `json:"data_root,omitempty"`
-	SocketPath   string `json:"socket_path"`
-	DockerPID    int    `json:"docker_pid,omitempty"`
-	ContainerdPID int   `json:"containerd_pid,omitempty"`
-	Version      string `json:"version,omitempty"`
-	StorageDriver string `json:"storage_driver,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
+	State           string `json:"state"` // "awaiting_storage" | "starting" | "running" | "stopped" | "error"
+	Phase           string `json:"phase,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
+	VolumeName      string `json:"volume_name,omitempty"`
+	DataRoot        string `json:"data_root,omitempty"`
+	SocketPath      string `json:"socket_path"`
+	DockerPID       int    `json:"docker_pid,omitempty"`
+	ContainerdPID   int    `json:"containerd_pid,omitempty"`
+	Version         string `json:"version,omitempty"`
+	StorageDriver   string `json:"storage_driver,omitempty"`
+	StartedAt       string `json:"started_at,omitempty"`
+	UptimeSeconds   int64  `json:"uptime_seconds,omitempty"`
+	StartingSince   string `json:"starting_since,omitempty"`
+	StartingSeconds int64  `json:"starting_seconds,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // DaemonManager supervises Stage 2 containerd and dockerd on a mounted Btrfs volume.
 type DaemonManager struct {
-	mu            sync.Mutex
-	runDir        string
-	socketPath    string
-	containerdSock string
-	cdiDir        string
+	mu                 sync.Mutex
+	startMu            sync.Mutex
+	runDir             string
+	socketPath         string
+	containerdSock     string
+	cdiDir             string
 
-	volumeID      string
-	volumeName    string
-	dataRoot      string
-	state         string
-	lastError     string
-	containerdCmd *exec.Cmd
-	dockerdCmd    *exec.Cmd
+	volumeID           string
+	volumeName         string
+	dataRoot           string
+	state              string
+	phase              string
+	lastError          string
+	startedAt          time.Time
+	startingAt         time.Time
+	cachedVersion      string
+	cachedDriver       string
+	networkDBRecovered bool
+	containerdCmd      *exec.Cmd
+	dockerdCmd         *exec.Cmd
+	dockerdExitCh      chan error
 }
 
 // NewDaemonManager creates a DaemonManager using the standard /run/puqnas/docker paths.
@@ -72,16 +88,41 @@ func (m *DaemonManager) SocketPath() string {
 	return m.socketPath
 }
 
-// Status returns a snapshot of the engine state.
+// Status returns a snapshot of the engine state without blocking on slow Docker calls.
 func (m *DaemonManager) Status(ctx context.Context) EngineStatus {
 	m.mu.Lock()
+	if m.state == "running" && m.dockerdExitCh != nil {
+		select {
+		case <-m.dockerdExitCh:
+			m.state = "error"
+			m.phase = ""
+			m.lastError = "dockerd exited unexpectedly"
+			m.startedAt = time.Time{}
+		default:
+		}
+	}
 	st := EngineStatus{
-		State:      m.state,
-		VolumeID:   m.volumeID,
-		VolumeName: m.volumeName,
-		DataRoot:   m.dataRoot,
-		SocketPath: m.socketPath,
-		LastError:  m.lastError,
+		State:         m.state,
+		Phase:         m.phase,
+		VolumeID:      m.volumeID,
+		VolumeName:    m.volumeName,
+		DataRoot:      m.dataRoot,
+		SocketPath:    m.socketPath,
+		Version:       m.cachedVersion,
+		StorageDriver: m.cachedDriver,
+		LastError:     m.lastError,
+	}
+	if !m.startedAt.IsZero() && m.state == "running" {
+		st.StartedAt = m.startedAt.UTC().Format(time.RFC3339)
+		if uptime := int64(time.Since(m.startedAt).Seconds()); uptime > 0 {
+			st.UptimeSeconds = uptime
+		}
+	}
+	if !m.startingAt.IsZero() && m.state == "starting" {
+		st.StartingSince = m.startingAt.UTC().Format(time.RFC3339)
+		if elapsed := int64(time.Since(m.startingAt).Seconds()); elapsed >= 0 {
+			st.StartingSeconds = elapsed
+		}
 	}
 	if m.dockerdCmd != nil && m.dockerdCmd.Process != nil {
 		st.DockerPID = m.dockerdCmd.Process.Pid
@@ -92,24 +133,52 @@ func (m *DaemonManager) Status(ctx context.Context) EngineStatus {
 	sock := m.socketPath
 	m.mu.Unlock()
 
-	if st.State == "running" {
+	if st.State == "running" && (st.Version == "" || st.StorageDriver == "") {
+		qCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		defer cancel()
 		client := NewEngineClient(sock)
-		if info, err := client.Version(ctx); err == nil {
-			st.Version = info.Version
+		var ver, drv string
+		if info, err := client.Version(qCtx); err == nil {
+			ver = info.Version
 		}
-		if sysInfo, err := client.Info(ctx); err == nil {
-			st.StorageDriver = sysInfo.Driver
+		if sysInfo, err := client.Info(qCtx); err == nil {
+			drv = sysInfo.Driver
+		}
+		if ver != "" || drv != "" {
+			m.mu.Lock()
+			if ver != "" {
+				m.cachedVersion = ver
+				st.Version = ver
+			}
+			if drv != "" {
+				m.cachedDriver = drv
+				st.StorageDriver = drv
+			}
+			m.mu.Unlock()
 		}
 	}
 	return st
 }
 
+// ConsumeNetworkDBRecovered returns true once if EnsureRunning self-healed a corrupted network DB.
+func (m *DaemonManager) ConsumeNetworkDBRecovered() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := m.networkDBRecovered
+	m.networkDBRecovered = false
+	return v
+}
+
 // EnsureRunning starts containerd and dockerd on mountPath/@puq-docker if not already running there.
 func (m *DaemonManager) EnsureRunning(ctx context.Context, volumeID, volumeName, mountPath string) error {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
 	mountPath = strings.TrimSpace(mountPath)
 	if mountPath == "" {
 		m.mu.Lock()
 		m.state = "awaiting_storage"
+		m.phase = "Awaiting storage volume"
 		m.lastError = "no mounted storage volume selected for Docker engine"
 		m.mu.Unlock()
 		return errors.New("no mounted storage volume selected for Docker engine")
@@ -117,6 +186,7 @@ func (m *DaemonManager) EnsureRunning(ctx context.Context, volumeID, volumeName,
 	if !isMountedBtrfs(mountPath) {
 		m.mu.Lock()
 		m.state = "awaiting_storage"
+		m.phase = "Awaiting storage volume"
 		m.lastError = fmt.Sprintf("volume path %s is not mounted yet", mountPath)
 		m.mu.Unlock()
 		return fmt.Errorf("volume path %s is not mounted as btrfs yet", mountPath)
@@ -126,25 +196,49 @@ func (m *DaemonManager) EnsureRunning(ctx context.Context, volumeID, volumeName,
 	dataRoot := filepath.Join(subvolRoot, "data-root")
 	containerdRoot := filepath.Join(subvolRoot, "containerd-root")
 
-	m.mu.Lock()
-	if m.state == "running" && m.dataRoot == dataRoot && m.isDockerAliveLocked() {
-		m.volumeID = volumeID
-		m.volumeName = volumeName
-		m.mu.Unlock()
+	// Adopt an already-running dockerd on the same data-root (including after puqnas-apps restart).
+	if m.tryAdoptRunningSocket(volumeID, volumeName, dataRoot) {
 		return nil
 	}
+
+	// If a live dockerd is already initializing for this data-root, keep waiting on it instead of killing it.
+	m.mu.Lock()
+	alreadyStartingSame := m.state == "starting" && m.dataRoot == dataRoot && m.isDockerProcessAliveLocked()
 	m.mu.Unlock()
 
-	if m.Status(ctx).State == "running" {
+	if alreadyStartingSame {
+		if err := m.waitForDockerReady(ctx); err == nil {
+			m.finalizeRunning(volumeID, volumeName, dataRoot)
+			return nil
+		} else if ctx.Err() != nil && m.isDockerProcessAlive() {
+			return ctx.Err()
+		} else if errors.Is(err, errDockerdExitedEarly) && isNetworkControllerBridgeConflict() {
+			if recErr := m.recoverNetworkDBAndRestart(ctx, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot); recErr == nil {
+				return nil
+			} else {
+				return recErr
+			}
+		}
+		_ = m.Stop(context.Background())
+	} else if m.Status(ctx).State == "running" {
+		// Different data-root: stop the old daemon cleanly before switching.
 		_ = m.Stop(ctx)
 	}
 
+	return m.startAndWaitWithRecovery(ctx, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot, true)
+}
+
+func (m *DaemonManager) startAndWaitWithRecovery(ctx context.Context, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot string, allowNetRecover bool) error {
 	m.mu.Lock()
 	m.state = "starting"
+	m.phase = "Preparing Docker runtime directories..."
 	m.volumeID = volumeID
 	m.volumeName = volumeName
 	m.dataRoot = dataRoot
+	m.startingAt = time.Now()
 	m.lastError = ""
+	m.cachedVersion = ""
+	m.cachedDriver = ""
 	m.mu.Unlock()
 
 	if err := ensureSubvolumeOrDir(subvolRoot); err != nil {
@@ -223,6 +317,11 @@ state = %q
 		return m.failStart(fmt.Errorf("dockerd binary not found: %w", err))
 	}
 
+	// Disable Btrfs Copy-on-Write on BoltDB database directories to eliminate fdatasync() write amplification.
+	ensureBoltDBNoCoW(filepath.Join(dataRoot, "network", "files"), "local-kv.db")
+	ensureBoltDBNoCoW(filepath.Join(containerdRoot, "io.containerd.metadata.v1.bolt"), "meta.db")
+
+	m.setPhase("Starting containerd...")
 	cdLog, err := os.OpenFile("/var/log/puqnas/containerd.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		cdLog = nil
@@ -248,11 +347,12 @@ state = %q
 	m.mu.Unlock()
 	go func() { _ = cdCmd.Wait() }()
 
-	if err := waitForUnixSocket(ctx, m.containerdSock, 15*time.Second); err != nil {
+	if err := waitForUnixSocket(ctx, m.containerdSock, 30*time.Second); err != nil {
 		_ = m.Stop(context.Background())
 		return m.failStart(fmt.Errorf("wait for containerd socket: %w", err))
 	}
 
+	m.setPhase("Starting dockerd...")
 	ddLog, err := os.OpenFile("/var/log/puqnas/dockerd.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		ddLog = nil
@@ -274,25 +374,105 @@ state = %q
 		_ = ddLog.Close()
 	}
 
+	ddExitCh := make(chan error, 1)
 	m.mu.Lock()
 	m.dockerdCmd = ddCmd
+	m.dockerdExitCh = ddExitCh
 	m.mu.Unlock()
-	go func() { _ = ddCmd.Wait() }()
+	go func() {
+		ddExitCh <- ddCmd.Wait()
+		close(ddExitCh)
+	}()
 
-	if err := waitForDockerPing(ctx, m.socketPath, 25*time.Second); err != nil {
+	if err := m.waitForDockerReady(ctx); err != nil {
+		if allowNetRecover && errors.Is(err, errDockerdExitedEarly) && isNetworkControllerBridgeConflict() {
+			return m.recoverNetworkDBAndRestart(ctx, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot)
+		}
+		// Never kill a live, still-initializing dockerd on context cancellation alone.
+		if ctx.Err() != nil && m.isDockerProcessAlive() {
+			return ctx.Err()
+		}
 		_ = m.Stop(context.Background())
 		return m.failStart(fmt.Errorf("wait for dockerd ping: %w", err))
 	}
 
+	m.finalizeRunning(volumeID, volumeName, dataRoot)
+	return nil
+}
+
+func (m *DaemonManager) recoverNetworkDBAndRestart(ctx context.Context, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot string) error {
+	m.setPhase("Recovering corrupted Docker network state...")
+	_ = m.Stop(context.Background())
+	kvPath := filepath.Join(dataRoot, "network", "files", "local-kv.db")
+	if _, err := os.Stat(kvPath); err == nil {
+		backup := fmt.Sprintf("%s.corrupt.%d", kvPath, time.Now().Unix())
+		_ = os.Rename(kvPath, backup)
+	}
+	_ = exec.Command("ip", "link", "delete", "docker0").Run()
+	m.mu.Lock()
+	m.networkDBRecovered = true
+	m.mu.Unlock()
+	return m.startAndWaitWithRecovery(ctx, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot, false)
+}
+
+func (m *DaemonManager) finalizeRunning(volumeID, volumeName, dataRoot string) {
 	// Convenience root-only symlink (directory /run/puqnas/docker remains 0700).
 	_ = os.Remove("/run/docker.sock")
 	_ = os.Symlink(m.socketPath, "/run/docker.sock")
 
 	m.mu.Lock()
 	m.state = "running"
+	m.phase = "Ready"
+	m.volumeID = volumeID
+	m.volumeName = volumeName
+	m.dataRoot = dataRoot
 	m.lastError = ""
+	if m.startedAt.IsZero() {
+		m.startedAt = time.Now()
+	}
 	m.mu.Unlock()
-	return nil
+}
+
+func (m *DaemonManager) tryAdoptRunningSocket(volumeID, volumeName, dataRoot string) bool {
+	m.mu.Lock()
+	curDataRoot := m.dataRoot
+	sock := m.socketPath
+	runDir := m.runDir
+	m.mu.Unlock()
+
+	if curDataRoot == "" {
+		curDataRoot = readDaemonJSONDataRoot(filepath.Join(runDir, "daemon.json"))
+	}
+	if curDataRoot != dataRoot {
+		return false
+	}
+	client := NewEngineClient(sock)
+	pCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if client.Ping(pCtx) != nil {
+		return false
+	}
+	m.finalizeRunning(volumeID, volumeName, dataRoot)
+	return true
+}
+
+func readDaemonJSONDataRoot(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var cfg map[string]any
+	if json.Unmarshal(raw, &cfg) != nil {
+		return ""
+	}
+	v, _ := cfg["data-root"].(string)
+	return strings.TrimSpace(v)
+}
+
+func (m *DaemonManager) setPhase(phase string) {
+	m.mu.Lock()
+	m.phase = phase
+	m.mu.Unlock()
 }
 
 // Stop gracefully shuts down dockerd and containerd.
@@ -302,11 +482,17 @@ func (m *DaemonManager) Stop(ctx context.Context) error {
 	cd := m.containerdCmd
 	m.dockerdCmd = nil
 	m.containerdCmd = nil
+	m.dockerdExitCh = nil
 	m.state = "stopped"
+	m.phase = ""
+	m.startedAt = time.Time{}
+	m.startingAt = time.Time{}
+	m.cachedVersion = ""
+	m.cachedDriver = ""
 	m.mu.Unlock()
 
-	terminateCmd(ctx, dd, 10*time.Second)
-	terminateCmd(ctx, cd, 5*time.Second)
+	terminateCmd(ctx, dd, 45*time.Second)
+	terminateCmd(ctx, cd, 10*time.Second)
 	_ = os.Remove("/run/docker.sock")
 	return nil
 }
@@ -314,16 +500,35 @@ func (m *DaemonManager) Stop(ctx context.Context) error {
 func (m *DaemonManager) failStart(err error) error {
 	m.mu.Lock()
 	m.state = "error"
+	m.phase = ""
+	m.startingAt = time.Time{}
 	m.lastError = err.Error()
 	m.mu.Unlock()
 	return err
 }
 
-func (m *DaemonManager) isDockerAliveLocked() bool {
+func (m *DaemonManager) isDockerProcessAliveLocked() bool {
 	if m.dockerdCmd == nil || m.dockerdCmd.Process == nil {
 		return false
 	}
-	if m.dockerdCmd.ProcessState != nil && m.dockerdCmd.ProcessState.Exited() {
+	if m.dockerdExitCh != nil {
+		select {
+		case <-m.dockerdExitCh:
+			return false
+		default:
+		}
+	}
+	return syscall.Kill(m.dockerdCmd.Process.Pid, 0) == nil
+}
+
+func (m *DaemonManager) isDockerProcessAlive() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isDockerProcessAliveLocked()
+}
+
+func (m *DaemonManager) isDockerAliveLocked() bool {
+	if !m.isDockerProcessAliveLocked() {
 		return false
 	}
 	client := NewEngineClient(m.socketPath)
@@ -381,19 +586,133 @@ func waitForUnixSocket(ctx context.Context, sock string, timeout time.Duration) 
 	return fmt.Errorf("timeout waiting for %s", sock)
 }
 
-func waitForDockerPing(ctx context.Context, sock string, timeout time.Duration) error {
+func ensureBoltDBNoCoW(dir, dbFilename string) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	_ = exec.Command("chattr", "+C", dir).Run()
+	dbPath := filepath.Join(dir, dbFilename)
+	marker := filepath.Join(dir, "."+dbFilename+".nocow")
+	if _, err := os.Stat(marker); err == nil {
+		return
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		_ = os.WriteFile(marker, []byte("1\n"), 0o644)
+		return
+	}
+	src, err := os.Open(dbPath)
+	if err != nil {
+		return
+	}
+	tmpPath := dbPath + ".nocow.tmp"
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		_ = src.Close()
+		return
+	}
+	_, copyErr := io.Copy(dst, src)
+	_ = src.Close()
+	if copyErr == nil {
+		copyErr = dst.Sync()
+	}
+	_ = dst.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, dbPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = os.WriteFile(marker, []byte("1\n"), 0o644)
+}
+
+func (m *DaemonManager) waitForDockerReady(ctx context.Context) error {
+	m.mu.Lock()
+	sock := m.socketPath
+	exitCh := m.dockerdExitCh
+	m.mu.Unlock()
+
 	client := NewEngineClient(sock)
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := client.Ping(ctx); err == nil {
+		if exitCh != nil {
+			select {
+			case waitErr := <-exitCh:
+				return fmt.Errorf("%w: %v", errDockerdExitedEarly, waitErr)
+			default:
+			}
+		}
+		if phase := inferDockerStartupPhase(); phase != "" {
+			m.setPhase(phase)
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		err := client.Ping(pCtx)
+		cancel()
+		if err == nil {
 			return nil
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
-	return errors.New("dockerd did not respond to _ping before timeout")
+}
+
+func readDockerdLogTail(maxBytes int64) string {
+	f, err := os.Open("/var/log/puqnas/dockerd.log")
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	if st.Size() > maxBytes {
+		_, _ = f.Seek(st.Size()-maxBytes, io.SeekStart)
+	}
+	buf := make([]byte, maxBytes)
+	n, _ := io.ReadFull(f, buf)
+	return string(buf[:n])
+}
+
+func inferDockerStartupPhase() string {
+	tail := readDockerdLogTail(4096)
+	if tail == "" {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(tail), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := lines[i]
+		switch {
+		case strings.Contains(ln, "Loading containers: start"):
+			return "Loading containers..."
+		case strings.Contains(ln, "Unable to complete atomic operation") ||
+			strings.Contains(ln, "deleting object [endpoint") ||
+			strings.Contains(ln, "Failed to delete conntrack state"):
+			return "Cleaning up stale network endpoints from unclean shutdown..."
+		case strings.Contains(ln, "stale sandbox"):
+			return "Cleaning up stale sandboxes..."
+		case strings.Contains(ln, "network controller") || strings.Contains(ln, "Default bridge"):
+			return "Initializing network controller..."
+		case strings.Contains(ln, "overlay2"):
+			return "Mounting overlay2 storage..."
+		case strings.Contains(ln, "Starting up"):
+			return "Starting dockerd..."
+		}
+	}
+	return ""
+}
+
+func isNetworkControllerBridgeConflict() bool {
+	tail := readDockerdLogTail(8192)
+	return strings.Contains(tail, "Error initializing network controller") &&
+		strings.Contains(tail, "networks have same bridge name")
 }
 
 func terminateCmd(ctx context.Context, cmd *exec.Cmd, grace time.Duration) {

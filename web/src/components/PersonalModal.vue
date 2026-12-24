@@ -173,6 +173,7 @@ const subErr = ref<string | null>(null)
 const curPass = ref('')
 const newPass = ref('')
 const confirmPass = ref('')
+const pwTotpCode = ref('')
 
 // 2FA setup/disable form
 const totpSetup = ref<{ secret: string; otpauth_url: string } | null>(null)
@@ -432,6 +433,7 @@ function openSubModal(kind: typeof subModal.value) {
   curPass.value = ''
   newPass.value = ''
   confirmPass.value = ''
+  pwTotpCode.value = ''
   totpSetup.value = null
   totpQrDataUrl.value = ''
   totpSecretCopied.value = false
@@ -487,12 +489,21 @@ async function submitPassword() {
     subErr.value = 'Passwords do not match'
     return
   }
+  const normalizedPwTotp = normalizeTotpCode(pwTotpCode.value)
+  if (personalData.value?.profile.two_fa_enabled && normalizedPwTotp.length !== 6) {
+    subErr.value = 'Enter the 6-digit 2FA verification code'
+    return
+  }
   subSaving.value = true
   try {
     const res = await fetch('/api/v1/auth/change-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ current_password: curPass.value, new_password: newPass.value }),
+      body: JSON.stringify({
+        current_password: curPass.value,
+        new_password: newPass.value,
+        totp_code: normalizedPwTotp || undefined,
+      }),
     })
     const body = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
@@ -563,6 +574,35 @@ async function revokeOwnSession(id: string) {
     await loadAll()
   } catch (err) {
     subErr.value = err instanceof Error ? err.message : 'Failed to disconnect session'
+  } finally {
+    subSaving.value = false
+  }
+}
+
+async function revokeOtherOwnSessions() {
+  subErr.value = null
+  subSaving.value = true
+  try {
+    const res = await fetch('/api/v1/user/personal/sessions/revoke-others', { method: 'POST' })
+    const body = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    await loadAll()
+  } catch (err) {
+    subErr.value = err instanceof Error ? err.message : 'Failed to disconnect other sessions'
+  } finally {
+    subSaving.value = false
+  }
+}
+
+async function signOutAllOwnSessions() {
+  subErr.value = null
+  subSaving.value = true
+  try {
+    await fetch('/api/v1/user/personal/sessions/revoke-others', { method: 'POST' })
+    await fetch('/api/v1/auth/logout', { method: 'POST' })
+    window.location.assign('/')
+  } catch (err) {
+    subErr.value = err instanceof Error ? err.message : 'Failed to sign out'
   } finally {
     subSaving.value = false
   }
@@ -1212,6 +1252,10 @@ function removeEmailAccount(id: string) {
               <span>Confirm new password</span>
               <input v-model="confirmPass" type="password" class="w-full rounded-lg border px-3 py-1.5" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border-strong);" />
             </label>
+            <label v-if="personalData?.profile.two_fa_enabled" class="block space-y-1">
+              <span>2FA verification code (6 digits)</span>
+              <input v-model="pwTotpCode" type="text" inputmode="numeric" maxlength="7" placeholder="000000" class="w-full rounded-lg border px-3 py-1.5 font-mono tracking-widest" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border-strong);" />
+            </label>
             <div class="flex justify-end gap-2 pt-2">
               <button type="button" class="rounded-md border px-3.5 py-1.5 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="subModal = null">Cancel</button>
               <button type="submit" class="rounded-md bg-[#0077e6] px-4 py-1.5 text-white font-semibold cursor-pointer">Save</button>
@@ -1238,7 +1282,24 @@ function removeEmailAccount(id: string) {
                 No recent login events recorded in this boot session.
               </div>
             </div>
-            <div class="flex justify-end">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="(personalData?.active_sessions || []).some((s) => !s.is_current)"
+                  type="button"
+                  class="rounded-md border border-rose-500/40 px-3 py-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  @click="revokeOtherOwnSessions"
+                >
+                  Sign Out Other Sessions
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md border border-rose-500/40 px-3 py-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  @click="signOutAllOwnSessions"
+                >
+                  Sign Out All
+                </button>
+              </div>
               <button type="button" class="rounded-md border px-4 py-1.5 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="subModal = null">Close</button>
             </div>
           </div>
@@ -1266,7 +1327,24 @@ function removeEmailAccount(id: string) {
                 </button>
               </div>
             </div>
-            <div class="flex justify-end">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="(personalData?.active_sessions || []).some((s) => !s.is_current)"
+                  type="button"
+                  class="rounded-md border border-rose-500/40 px-3 py-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  @click="revokeOtherOwnSessions"
+                >
+                  Sign Out Other Sessions
+                </button>
+                <button
+                  type="button"
+                  class="rounded-md border border-rose-500/40 px-3 py-1.5 text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                  @click="signOutAllOwnSessions"
+                >
+                  Sign Out All
+                </button>
+              </div>
               <button type="button" class="rounded-md border px-4 py-1.5 cursor-pointer" style="border-color: var(--puq-border-strong);" @click="subModal = null">Close</button>
             </div>
           </div>

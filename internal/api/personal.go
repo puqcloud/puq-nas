@@ -31,6 +31,7 @@ func (s *Server) registerSystemPersonalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/user/personal/2fa/setup", s.handlePersonal2FASetup)
 	mux.HandleFunc("POST /api/v1/user/personal/2fa/verify", s.handlePersonal2FAVerify)
 	mux.HandleFunc("POST /api/v1/user/personal/2fa/disable", s.handlePersonal2FADisable)
+	mux.HandleFunc("POST /api/v1/user/personal/sessions/revoke-others", s.handlePersonalRevokeOtherSessions)
 }
 
 func (s *Server) registerStoragePersonalRoutes(mux *http.ServeMux) {
@@ -131,10 +132,12 @@ func (s *Server) handlePersonal2FAVerify(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
-	if err := s.runtime.VerifyAndEnablePersonal2FA(info.Username, req.Code); err != nil {
+	if err := s.runtime.VerifyAndEnablePersonal2FAWithSession(info.Username, req.Code, readSessionToken(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.events.Publish("sessions.changed", map[string]string{"username": info.Username})
+	s.emitAuditLog(info.Username, "2fa_enabled", "personal 2FA enabled")
 	writeJSON(w, http.StatusOK, map[string]bool{"two_fa_enabled": true})
 }
 
@@ -159,6 +162,16 @@ func (s *Server) handlePersonal2FADisable(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"two_fa_enabled": false})
+}
+
+func (s *Server) handlePersonalRevokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	info, ok := s.requireSessionInfo(w, r, false)
+	if !ok {
+		return
+	}
+	revoked := s.runtime.RevokeOtherUserSessions(info.Username, readSessionToken(r))
+	s.events.Publish("sessions.changed", map[string]string{"username": info.Username})
+	writeJSON(w, http.StatusOK, map[string]int{"revoked_sessions": revoked})
 }
 
 func (s *Server) handlePersonalQuotaGet(w http.ResponseWriter, r *http.Request) {

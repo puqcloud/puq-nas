@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/puqcloud/puq-nas/internal/version"
 )
@@ -55,8 +56,12 @@ func main() {
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	imagePath := fs.String("image", "", "Path to Boot USB image or block device")
+	bootImgAlias := fs.String("boot-img", "", "Alias for --image")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*imagePath) == "" && strings.TrimSpace(*bootImgAlias) != "" {
+		*imagePath = *bootImgAlias
 	}
 	if *imagePath == "" {
 		return errors.New("--image is required")
@@ -126,11 +131,16 @@ func verifyImage(path string) (verifyReport, error) {
 func runFlash(args []string) error {
 	fs := flag.NewFlagSet("flash", flag.ContinueOnError)
 	bootImg := fs.String("boot-img", "", "Path to Boot USB raw image")
+	imageAlias := fs.String("image", "", "Alias for --boot-img")
 	target := fs.String("target", "", "Target USB block device or output image path")
 	osImg := fs.String("os-img", "", "Optional OS SquashFS/bundle image path")
 	yes := fs.Bool("yes", false, "Skip interactive confirmation prompt")
+	progress := fs.Bool("progress", false, "Emit machine-readable PROGRESS lines while writing")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*bootImg) == "" && strings.TrimSpace(*imageAlias) != "" {
+		*bootImg = *imageAlias
 	}
 	if *bootImg == "" || *target == "" {
 		return errors.New("--boot-img and --target are required")
@@ -160,7 +170,7 @@ func runFlash(args []string) error {
 		}
 	}
 
-	if err := writeRawImage(*bootImg, *target); err != nil {
+	if err := writeRawImageWithProgress(*bootImg, *target, srcStat.Size(), *progress); err != nil {
 		return err
 	}
 	fmt.Printf("Wrote Boot USB image (%d MiB) to %s\n", srcStat.Size()/(1024*1024), *target)
@@ -177,7 +187,7 @@ func runFlash(args []string) error {
 	return nil
 }
 
-func writeRawImage(srcPath, dstPath string) error {
+func writeRawImageWithProgress(srcPath, dstPath string, totalBytes int64, emitProgress bool) error {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -190,8 +200,63 @@ func writeRawImage(srcPath, dstPath string) error {
 	}
 	defer dst.Close()
 
-	if _, err := io.CopyBuffer(dst, src, make([]byte, 1024*1024)); err != nil {
-		return err
+	const chunkSize = 4 * 1024 * 1024
+	buf := make([]byte, chunkSize)
+	var written int64
+	started := time.Now()
+	lastPct := -1
+
+	for {
+		nr, rErr := io.ReadFull(src, buf)
+		if nr > 0 {
+			nw, wErr := dst.Write(buf[:nr])
+			if wErr != nil {
+				return wErr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+			if sErr := dst.Sync(); sErr != nil {
+				return sErr
+			}
+			written += int64(nw)
+
+			if emitProgress && totalBytes > 0 {
+				pct := int((written * 100) / totalBytes)
+				if pct > 100 {
+					pct = 100
+				}
+				if pct != lastPct || written >= totalBytes {
+					lastPct = pct
+					elapsed := time.Since(started).Seconds()
+					var speedBps int64
+					var etaSec int64
+					if elapsed > 0.05 {
+						speedBps = int64(float64(written) / elapsed)
+						if speedBps > 0 && written < totalBytes {
+							etaSec = (totalBytes - written) / speedBps
+						}
+					}
+					fmt.Printf("PROGRESS written=%d total=%d percent=%d speed_bps=%d eta_sec=%d\n",
+						written, totalBytes, pct, speedBps, etaSec)
+				}
+			}
+		}
+		if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rErr != nil {
+			return rErr
+		}
+	}
+	if emitProgress && totalBytes > 0 && lastPct < 100 {
+		elapsed := time.Since(started).Seconds()
+		var speedBps int64
+		if elapsed > 0.05 {
+			speedBps = int64(float64(written) / elapsed)
+		}
+		fmt.Printf("PROGRESS written=%d total=%d percent=100 speed_bps=%d eta_sec=0\n",
+			written, totalBytes, speedBps)
 	}
 	return dst.Sync()
 }

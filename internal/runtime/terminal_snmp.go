@@ -3,13 +3,17 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -17,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -113,25 +118,58 @@ type TerminalSNMPStatus struct {
 }
 
 type managedDaemon struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	running bool
-	lastErr string
-	sigKey  string
+	opMu       sync.Mutex // serializes start, reload, and stop lifecycle operations
+	mu         sync.Mutex // guards status fields for non-blocking reads
+	cmd        *exec.Cmd
+	doneCh     chan error
+	running    bool
+	lastErr    string
+	sigKey     string
+	restartKey string
+}
+
+func (d *managedDaemon) isProcessAliveLocked() bool {
+	if !d.running || d.cmd == nil || d.cmd.Process == nil {
+		return false
+	}
+	if err := syscall.Kill(d.cmd.Process.Pid, 0); err != nil {
+		return false
+	}
+	return true
+}
+
+func (d *managedDaemon) status() (bool, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.running && !d.isProcessAliveLocked() {
+		d.running = false
+	}
+	return d.running, d.lastErr
 }
 
 func (d *managedDaemon) isRunning() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.running
+	running, _ := d.status()
+	return running
 }
 
 func (d *managedDaemon) stop() {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	d.stopLocked(true)
+}
+
+func (d *managedDaemon) stopLocked(clearErr bool) {
 	d.mu.Lock()
 	cmd := d.cmd
+	doneCh := d.doneCh
 	d.cmd = nil
+	d.doneCh = nil
 	d.running = false
 	d.sigKey = ""
+	d.restartKey = ""
+	if clearErr {
+		d.lastErr = ""
+	}
 	d.mu.Unlock()
 
 	if cmd != nil && cmd.Process != nil {
@@ -141,28 +179,135 @@ func (d *managedDaemon) stop() {
 		} else {
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 		}
-		time.Sleep(150 * time.Millisecond)
-		if pgid > 0 {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		exited := false
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+				exited = true
+			case <-time.After(1500 * time.Millisecond):
+			}
 		} else {
-			_ = cmd.Process.Kill()
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !exited {
+			if err == nil && pgid > 0 {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			} else {
+				_ = cmd.Process.Kill()
+			}
+			if doneCh != nil {
+				select {
+				case <-doneCh:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
 		}
 	}
 }
 
-func (d *managedDaemon) startOrReload(bin string, args []string, logFile string, sigKey string) error {
-	d.mu.Lock()
-	if d.running && d.sigKey == sigKey {
-		d.mu.Unlock()
-		return nil
+func formatDaemonStartError(binBase, logExcerpt string, waitErr error) string {
+	msg := strings.TrimSpace(logExcerpt)
+	if msg == "" {
+		msg = fmt.Sprintf("%s exited immediately: %v", binBase, waitErr)
 	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "cannot bind any address") ||
+		strings.Contains(lower, "error opening specified endpoint") {
+		if strings.Contains(binBase, "sshd") {
+			msg += " — Hint: port is already in use; choose a different SSH port (e.g. 2222 if SFTP occupies 22) or stop the conflicting service."
+		} else if strings.Contains(binBase, "snmpd") {
+			msg += " — Hint: UDP port 161 is already in use; stop the conflicting SNMP agent."
+		}
+	}
+	return msg
+}
+
+func readLogSince(path string, offset int64, maxBytes int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	size := info.Size()
+	if offset < 0 || offset > size {
+		offset = 0
+	}
+	if size-offset > maxBytes {
+		offset = size - maxBytes
+	}
+	if _, err := f.Seek(offset, 0); err != nil {
+		return readLogTail(path, maxBytes)
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return readLogTail(path, maxBytes)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	return strings.TrimSpace(strings.Join(lines, " | "))
+}
+
+func (d *managedDaemon) startOrReload(bin string, args []string, logFile string, restartKey string, sigKey string) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	d.mu.Lock()
+	alive := d.isProcessAliveLocked()
+	curSig := d.sigKey
+	curRestart := d.restartKey
+	curCmd := d.cmd
+	curDone := d.doneCh
 	d.mu.Unlock()
 
-	d.stop()
+	if alive && curSig == sigKey {
+		return nil
+	}
+	if alive && restartKey != "" && curRestart == restartKey && curCmd != nil && curCmd.Process != nil {
+		if err := curCmd.Process.Signal(syscall.SIGHUP); err == nil {
+			reloaded := true
+			if curDone != nil {
+				select {
+				case <-curDone:
+					reloaded = false
+				case <-time.After(150 * time.Millisecond):
+				}
+			} else {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if reloaded && syscall.Kill(curCmd.Process.Pid, 0) == nil {
+				d.mu.Lock()
+				if d.cmd == curCmd {
+					d.sigKey = sigKey
+					d.lastErr = ""
+				}
+				d.mu.Unlock()
+				return nil
+			}
+		}
+	}
+
+	d.stopLocked(false)
 
 	_ = os.MkdirAll(filepath.Dir(logFile), 0o755)
+	var logOffset int64
+	if st, err := os.Stat(logFile); err == nil {
+		logOffset = st.Size()
+	}
 	lf, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		d.mu.Lock()
+		d.lastErr = err.Error()
+		d.mu.Unlock()
 		return err
 	}
 
@@ -180,22 +325,38 @@ func (d *managedDaemon) startOrReload(bin string, args []string, logFile string,
 
 	doneCh := make(chan error, 1)
 	go func() {
-		err := cmd.Wait()
+		waitErr := cmd.Wait()
 		_ = lf.Close()
-		doneCh <- err
+		doneCh <- waitErr
+		close(doneCh)
+		d.mu.Lock()
+		if d.cmd == cmd {
+			d.running = false
+			d.cmd = nil
+			d.doneCh = nil
+			d.sigKey = ""
+			d.restartKey = ""
+			if waitErr != nil {
+				d.lastErr = waitErr.Error()
+			}
+		}
+		d.mu.Unlock()
 	}()
 
 	// Wait briefly to catch immediate bind/config failures (e.g., port already in use).
 	select {
 	case waitErr := <-doneCh:
-		tail := readLogTail(logFile, 400)
-		msg := fmt.Sprintf("%s exited immediately: %v", filepath.Base(bin), waitErr)
-		if tail != "" {
-			msg = tail
+		excerpt := readLogSince(logFile, logOffset, 1024)
+		if excerpt == "" {
+			excerpt = readLogTail(logFile, 400)
 		}
+		msg := formatDaemonStartError(filepath.Base(bin), excerpt, waitErr)
 		d.mu.Lock()
 		d.cmd = nil
+		d.doneCh = nil
 		d.running = false
+		d.sigKey = ""
+		d.restartKey = ""
 		d.lastErr = msg
 		d.mu.Unlock()
 		return errors.New(msg)
@@ -204,24 +365,12 @@ func (d *managedDaemon) startOrReload(bin string, args []string, logFile string,
 
 	d.mu.Lock()
 	d.cmd = cmd
+	d.doneCh = doneCh
 	d.running = true
 	d.lastErr = ""
 	d.sigKey = sigKey
+	d.restartKey = restartKey
 	d.mu.Unlock()
-
-	go func() {
-		waitErr := <-doneCh
-		d.mu.Lock()
-		if d.cmd == cmd {
-			d.running = false
-			d.cmd = nil
-			d.sigKey = ""
-			if waitErr != nil {
-				d.lastErr = waitErr.Error()
-			}
-		}
-		d.mu.Unlock()
-	}()
 	return nil
 }
 
@@ -263,6 +412,80 @@ func defaultTerminalSNMPConfig(hostname string) TerminalSNMPConfig {
 	}
 }
 
+var (
+	openSSHTokenRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+@=-]*$`)
+	sshQueryCacheMu     sync.Mutex
+	sshQueryCacheByKind = map[string]map[string]bool{}
+)
+
+func querySupportedSSHAlgorithms(kind string) map[string]bool {
+	sshQueryCacheMu.Lock()
+	if cached, ok := sshQueryCacheByKind[kind]; ok {
+		sshQueryCacheMu.Unlock()
+		return cached
+	}
+	sshQueryCacheMu.Unlock()
+
+	sshBin, err := exec.LookPath("ssh")
+	if err != nil {
+		return nil
+	}
+	out, err := exec.Command(sshBin, "-Q", kind).CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	set := make(map[string]bool)
+	for _, ln := range strings.Split(string(out), "\n") {
+		tok := strings.TrimSpace(ln)
+		if tok != "" {
+			set[tok] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	sshQueryCacheMu.Lock()
+	sshQueryCacheByKind[kind] = set
+	sshQueryCacheMu.Unlock()
+	return set
+}
+
+func validateOpenSSHAlgorithmList(field, raw, queryKind string, enforceQuery bool) (string, error) {
+	cleaned, err := ValidateSingleLineField(field, raw, 1024)
+	if err != nil {
+		return "", err
+	}
+	if cleaned == "" {
+		return "", nil
+	}
+	supported := querySupportedSSHAlgorithms(queryKind)
+	parts := strings.Split(cleaned, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		tok := strings.TrimSpace(p)
+		if tok == "" {
+			return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains an empty algorithm entry", field)}
+		}
+		if !openSSHTokenRe.MatchString(tok) {
+			return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains invalid OpenSSH algorithm token %q", field, tok)}
+		}
+		if enforceQuery && len(supported) > 0 && !supported[tok] {
+			return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains unsupported OpenSSH %s %q", field, queryKind, tok)}
+		}
+		out = append(out, tok)
+	}
+	return strings.Join(out, ","), nil
+}
+
+func hasAnySpaceOrQuote(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '"' || r == '\'' {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateTerminalSNMPConfig validates and normalizes SSH and SNMP settings.
 func ValidateTerminalSNMPConfig(in TerminalSNMPConfig) (TerminalSNMPConfig, error) {
 	cfg := in
@@ -270,7 +493,10 @@ func ValidateTerminalSNMPConfig(in TerminalSNMPConfig) (TerminalSNMPConfig, erro
 		cfg.SSHPort = 22
 	}
 	if cfg.SSHPort < 1 || cfg.SSHPort > 65535 {
-		return cfg, errors.New("SSH port must be between 1 and 65535")
+		return cfg, &FieldValidationError{Field: "ssh_port", Message: "SSH port must be between 1 and 65535"}
+	}
+	if ContainsControlChars(cfg.SSHCipherProfile) {
+		return cfg, &FieldValidationError{Field: "ssh_cipher_profile", Message: "ssh_cipher_profile must not contain control characters"}
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.SSHCipherProfile)) {
 	case "", "high":
@@ -278,28 +504,65 @@ func ValidateTerminalSNMPConfig(in TerminalSNMPConfig) (TerminalSNMPConfig, erro
 	case "medium", "custom":
 		cfg.SSHCipherProfile = strings.ToLower(strings.TrimSpace(cfg.SSHCipherProfile))
 	default:
-		return cfg, fmt.Errorf("invalid SSH security level %q", cfg.SSHCipherProfile)
+		return cfg, &FieldValidationError{Field: "ssh_cipher_profile", Message: fmt.Sprintf("invalid SSH security level %q", cfg.SSHCipherProfile)}
 	}
-	cfg.SSHCiphers = strings.TrimSpace(cfg.SSHCiphers)
-	cfg.SSHKexAlgorithms = strings.TrimSpace(cfg.SSHKexAlgorithms)
-	cfg.SSHMACs = strings.TrimSpace(cfg.SSHMACs)
 
-	cfg.SNMPCommunity = strings.TrimSpace(cfg.SNMPCommunity)
-	cfg.SNMPv3Username = strings.TrimSpace(cfg.SNMPv3Username)
-	cfg.DeviceName = strings.TrimSpace(cfg.DeviceName)
-	cfg.DeviceLocation = strings.TrimSpace(cfg.DeviceLocation)
-	cfg.DeviceContact = strings.TrimSpace(cfg.DeviceContact)
+	var err error
+	enforceSSHQ := cfg.SSHCipherProfile == "custom"
+	if cfg.SSHCiphers, err = validateOpenSSHAlgorithmList("ssh_ciphers", cfg.SSHCiphers, "cipher", enforceSSHQ); err != nil {
+		return cfg, err
+	}
+	if cfg.SSHKexAlgorithms, err = validateOpenSSHAlgorithmList("ssh_kex_algorithms", cfg.SSHKexAlgorithms, "kex", enforceSSHQ); err != nil {
+		return cfg, err
+	}
+	if cfg.SSHMACs, err = validateOpenSSHAlgorithmList("ssh_macs", cfg.SSHMACs, "mac", enforceSSHQ); err != nil {
+		return cfg, err
+	}
+
+	if cfg.SNMPCommunity, err = ValidateSingleLineField("snmp_community", cfg.SNMPCommunity, 128); err != nil {
+		return cfg, err
+	}
+	if cfg.SNMPCommunity != "" && hasAnySpaceOrQuote(cfg.SNMPCommunity) {
+		return cfg, &FieldValidationError{Field: "snmp_community", Message: "SNMP community must not contain spaces or quotes"}
+	}
+	if cfg.SNMPv3Username, err = ValidateSingleLineField("snmp_v3_username", cfg.SNMPv3Username, 128); err != nil {
+		return cfg, err
+	}
+	if cfg.SNMPv3Username != "" && hasAnySpaceOrQuote(cfg.SNMPv3Username) {
+		return cfg, &FieldValidationError{Field: "snmp_v3_username", Message: "SNMPv3 username must not contain spaces or quotes"}
+	}
+	if ContainsControlChars(cfg.SNMPv3AuthProtocol) {
+		return cfg, &FieldValidationError{Field: "snmp_v3_auth_protocol", Message: "snmp_v3_auth_protocol must not contain control characters"}
+	}
+	if ContainsControlChars(cfg.SNMPv3AuthPassword) {
+		return cfg, &FieldValidationError{Field: "snmp_v3_auth_password", Message: "SNMPv3 authentication password must not contain control characters"}
+	}
+	if ContainsControlChars(cfg.SNMPv3PrivProtocol) {
+		return cfg, &FieldValidationError{Field: "snmp_v3_priv_protocol", Message: "snmp_v3_priv_protocol must not contain control characters"}
+	}
+	if ContainsControlChars(cfg.SNMPv3PrivPassword) {
+		return cfg, &FieldValidationError{Field: "snmp_v3_priv_password", Message: "SNMPv3 privacy password must not contain control characters"}
+	}
+	if cfg.DeviceName, err = ValidateSingleLineField("device_name", cfg.DeviceName, 128); err != nil {
+		return cfg, err
+	}
+	if cfg.DeviceLocation, err = ValidateSingleLineField("device_location", cfg.DeviceLocation, 255); err != nil {
+		return cfg, err
+	}
+	if cfg.DeviceContact, err = ValidateSingleLineField("device_contact", cfg.DeviceContact, 255); err != nil {
+		return cfg, err
+	}
 
 	if cfg.SNMPEnabled {
 		if !cfg.SNMPv1v2Enabled && !cfg.SNMPv3Enabled {
-			return cfg, errors.New("enable at least one SNMP protocol version (v1/v2c or v3)")
+			return cfg, &FieldValidationError{Field: "snmp_enabled", Message: "enable at least one SNMP protocol version (v1/v2c or v3)"}
 		}
 		if cfg.SNMPv1v2Enabled && cfg.SNMPCommunity == "" {
-			return cfg, errors.New("SNMPv1/v2c community string is required")
+			return cfg, &FieldValidationError{Field: "snmp_community", Message: "SNMPv1/v2c community string is required"}
 		}
 		if cfg.SNMPv3Enabled {
 			if cfg.SNMPv3Username == "" {
-				return cfg, errors.New("SNMPv3 username is required")
+				return cfg, &FieldValidationError{Field: "snmp_v3_username", Message: "SNMPv3 username is required"}
 			}
 			switch strings.ToUpper(strings.TrimSpace(cfg.SNMPv3AuthProtocol)) {
 			case "", "SHA256":
@@ -307,10 +570,10 @@ func ValidateTerminalSNMPConfig(in TerminalSNMPConfig) (TerminalSNMPConfig, erro
 			case "MD5", "SHA1":
 				cfg.SNMPv3AuthProtocol = strings.ToUpper(strings.TrimSpace(cfg.SNMPv3AuthProtocol))
 			default:
-				return cfg, fmt.Errorf("unsupported SNMPv3 auth protocol %q", cfg.SNMPv3AuthProtocol)
+				return cfg, &FieldValidationError{Field: "snmp_v3_auth_protocol", Message: fmt.Sprintf("unsupported SNMPv3 auth protocol %q", cfg.SNMPv3AuthProtocol)}
 			}
 			if len(cfg.SNMPv3AuthPassword) < 8 {
-				return cfg, errors.New("SNMPv3 authentication password must be at least 8 characters")
+				return cfg, &FieldValidationError{Field: "snmp_v3_auth_password", Message: "SNMPv3 authentication password must be at least 8 characters"}
 			}
 			if cfg.SNMPv3PrivacyEnabled {
 				switch strings.ToUpper(strings.TrimSpace(cfg.SNMPv3PrivProtocol)) {
@@ -319,10 +582,10 @@ func ValidateTerminalSNMPConfig(in TerminalSNMPConfig) (TerminalSNMPConfig, erro
 				case "DES":
 					cfg.SNMPv3PrivProtocol = "DES"
 				default:
-					return cfg, fmt.Errorf("unsupported SNMPv3 privacy protocol %q", cfg.SNMPv3PrivProtocol)
+					return cfg, &FieldValidationError{Field: "snmp_v3_priv_protocol", Message: fmt.Sprintf("unsupported SNMPv3 privacy protocol %q", cfg.SNMPv3PrivProtocol)}
 				}
 				if len(cfg.SNMPv3PrivPassword) < 8 {
-					return cfg, errors.New("SNMPv3 privacy password must be at least 8 characters")
+					return cfg, &FieldValidationError{Field: "snmp_v3_priv_password", Message: "SNMPv3 privacy password must be at least 8 characters"}
 				}
 			}
 		}
@@ -507,7 +770,26 @@ func (m *Manager) loadTerminalSNMPConfigLocked() TerminalSNMPConfig {
 				if parsed.DeviceName == "" {
 					parsed.DeviceName = m.hostname
 				}
-				cfg = parsed
+				if norm, vErr := ValidateTerminalSNMPConfig(parsed); vErr == nil {
+					cfg = norm
+				} else {
+					log.Printf("[WARN] puqnas-system: migrating invalid persisted terminal/SNMP config (%v)", vErr)
+					parsed.DeviceName = stripControlChars(parsed.DeviceName)
+					parsed.DeviceLocation = stripControlChars(parsed.DeviceLocation)
+					parsed.DeviceContact = stripControlChars(parsed.DeviceContact)
+					parsed.SNMPCommunity = stripControlChars(parsed.SNMPCommunity)
+					if parsed.SNMPCommunity == "" || hasAnySpaceOrQuote(parsed.SNMPCommunity) {
+						parsed.SNMPCommunity = "public"
+					}
+					parsed.SNMPv3Username = stripControlChars(parsed.SNMPv3Username)
+					parsed.SSHCiphers = stripControlChars(parsed.SSHCiphers)
+					parsed.SSHKexAlgorithms = stripControlChars(parsed.SSHKexAlgorithms)
+					parsed.SSHMACs = stripControlChars(parsed.SSHMACs)
+					if parsed.SSHCipherProfile != "high" && parsed.SSHCipherProfile != "medium" && parsed.SSHCipherProfile != "custom" {
+						parsed.SSHCipherProfile = "high"
+					}
+					cfg = parsed
+				}
 			}
 			shouldCache = true
 		} else if errors.Is(err, os.ErrNotExist) {
@@ -557,16 +839,10 @@ func (m *Manager) GetTerminalSNMPStatus() (TerminalSNMPStatus, error) {
 		RootSSHKeyCount: len(m.listRootKeysBestEffort()),
 	}
 	if sshProc != nil {
-		st.SSHRunning = sshProc.isRunning()
-		sshProc.mu.Lock()
-		st.SSHError = sshProc.lastErr
-		sshProc.mu.Unlock()
+		st.SSHRunning, st.SSHError = sshProc.status()
 	}
 	if snmpProc != nil {
-		st.SNMPRunning = snmpProc.isRunning()
-		snmpProc.mu.Lock()
-		st.SNMPError = snmpProc.lastErr
-		snmpProc.mu.Unlock()
+		st.SNMPRunning, st.SNMPError = snmpProc.status()
 	}
 	return st, nil
 }
@@ -580,6 +856,9 @@ func (m *Manager) SaveTerminalSNMPConfig(raw TerminalSNMPConfig) (TerminalSNMPSt
 	if err := m.ensureIdentityLoaded(); err != nil {
 		return TerminalSNMPStatus{}, err
 	}
+
+	m.termSNMPOpMu.Lock()
+	defer m.termSNMPOpMu.Unlock()
 
 	m.mu.Lock()
 	if m.locked {
@@ -614,9 +893,23 @@ func (m *Manager) SaveTerminalSNMPConfig(raw TerminalSNMPConfig) (TerminalSNMPSt
 	if hook == nil {
 		_ = m.MaterializeAuthorizedKeys()
 		SyncPasswdShadowFiles(usersSnap, groupsSnap)
-		if cfg.SSHEnabled {
+		if cfg.SSHEnabled || cfg.SSHCipherProfile == "custom" {
 			if err := m.ensureSSHHostKey(); err != nil {
 				return TerminalSNMPStatus{}, err
+			}
+			if sshdBin, err := exec.LookPath("sshd"); err == nil {
+				_ = os.MkdirAll("/run/sshd", 0o755)
+				tmpConf := sshConfPath + ".validate"
+				if wErr := os.WriteFile(tmpConf, []byte(RenderSSHConfigWithRoot(cfg, allowed, hasRootKeys)), 0o600); wErr == nil {
+					out, tErr := exec.Command(sshdBin, "-t", "-f", tmpConf).CombinedOutput()
+					_ = os.Remove(tmpConf)
+					if tErr != nil {
+						return TerminalSNMPStatus{}, &FieldValidationError{
+							Field:   "ssh_cipher_profile",
+							Message: fmt.Sprintf("invalid sshd_config: %s", strings.TrimSpace(string(out))),
+						}
+					}
+				}
 			}
 		}
 	}
@@ -658,6 +951,12 @@ func (m *Manager) SaveTerminalSNMPConfig(raw TerminalSNMPConfig) (TerminalSNMPSt
 }
 
 func (m *Manager) applyPersistedTerminalSNMPOnUnlock() {
+	m.termSNMPOpMu.Lock()
+	defer func() {
+		m.terminalUnlockApplied.Store(true)
+		m.termSNMPOpMu.Unlock()
+	}()
+
 	_ = m.ensureIdentityLoaded()
 	m.mu.Lock()
 	if m.locked {
@@ -706,6 +1005,16 @@ func (m *Manager) ReconcileTerminalSNMPIfEnabled() error {
 	if err := m.ensureIdentityLoaded(); err != nil {
 		return err
 	}
+	if !m.terminalUnlockApplied.Load() {
+		m.mu.Lock()
+		hasHook := m.applyTerminalSNMPHook != nil
+		m.mu.Unlock()
+		if !hasHook {
+			return nil
+		}
+	}
+	m.termSNMPOpMu.Lock()
+	defer m.termSNMPOpMu.Unlock()
 	m.mu.Lock()
 	if m.locked {
 		m.mu.Unlock()
@@ -921,9 +1230,17 @@ func applyTerminalSNMPToOS(cfg TerminalSNMPConfig, allowedUsers []string, hasRoo
 			_ = os.Remove(tmpConf)
 			return false, "", false, "", err
 		}
-		sigKey := fmt.Sprintf("ssh:%d:%s", cfg.SSHPort, confText)
-		if err := sshProc.startOrReload(sshdBin, []string{"-D", "-e", "-f", sshConfPath}, sshLogPath, sigKey); err != nil {
-			return false, "", false, "", fmt.Errorf("failed to start SSH daemon on port %d: %w", cfg.SSHPort, err)
+		hostKeyDigest := ""
+		if kb, kErr := os.ReadFile(sshHostKeyPath); kErr == nil && len(kb) > 0 {
+			sum := sha256.Sum256(kb)
+			hostKeyDigest = hex.EncodeToString(sum[:8])
+		}
+		restartKey := fmt.Sprintf("ssh:%s:%d:%s", sshdBin, cfg.SSHPort, hostKeyDigest)
+		sigKey := fmt.Sprintf("%s:%s", restartKey, confText)
+		if err := sshProc.startOrReload(sshdBin, []string{"-D", "-e", "-f", sshConfPath}, sshLogPath, restartKey, sigKey); err != nil {
+			sshRun, sshErr := sshProc.status()
+			snmpRun, snmpErr := snmpProc.status()
+			return sshRun, sshErr, snmpRun, snmpErr, fmt.Errorf("failed to start SSH daemon on port %d: %w", cfg.SSHPort, err)
 		}
 	} else {
 		sshProc.stop()
@@ -932,18 +1249,25 @@ func applyTerminalSNMPToOS(cfg TerminalSNMPConfig, allowedUsers []string, hasRoo
 	if cfg.SNMPEnabled {
 		snmpdBin, err := exec.LookPath("snmpd")
 		if err != nil {
-			return sshProc.isRunning(), sshErr, false, "", errors.New("snmpd is not installed in this OS image")
+			sshRun, sshErr := sshProc.status()
+			return sshRun, sshErr, false, "", errors.New("snmpd is not installed in this OS image")
 		}
 		for _, dir := range []string{snmpRunDir, "/var/lib/snmp", "/var/log/puqnas"} {
 			_ = os.MkdirAll(dir, 0o755)
 		}
 		confText := RenderSNMPConfig(cfg)
 		if err := os.WriteFile(snmpConfPath, []byte(confText), 0o600); err != nil {
-			return sshProc.isRunning(), sshErr, false, "", err
+			sshRun, sshErr := sshProc.status()
+			return sshRun, sshErr, false, "", err
 		}
-		sigKey := "snmp:" + confText
-		if err := snmpProc.startOrReload(snmpdBin, []string{"-f", "-Lo", "-C", "-c", snmpConfPath}, snmpLogPath, sigKey); err != nil {
-			return sshProc.isRunning(), sshErr, false, "", fmt.Errorf("failed to start SNMP daemon: %w", err)
+		restartKey := fmt.Sprintf("snmp:%s:%v:%s:%s:%s:%v:%s:%s",
+			snmpdBin, cfg.SNMPv3Enabled, cfg.SNMPv3Username, cfg.SNMPv3AuthProtocol,
+			cfg.SNMPv3AuthPassword, cfg.SNMPv3PrivacyEnabled, cfg.SNMPv3PrivProtocol, cfg.SNMPv3PrivPassword)
+		sigKey := restartKey + ":" + confText
+		if err := snmpProc.startOrReload(snmpdBin, []string{"-f", "-Lo", "-C", "-c", snmpConfPath}, snmpLogPath, restartKey, sigKey); err != nil {
+			sshRun, sshErr := sshProc.status()
+			snmpRun, snmpErr := snmpProc.status()
+			return sshRun, sshErr, snmpRun, snmpErr, fmt.Errorf("failed to start SNMP daemon: %w", err)
 		}
 	} else {
 		snmpProc.stop()
@@ -953,5 +1277,7 @@ func applyTerminalSNMPToOS(cfg TerminalSNMPConfig, allowedUsers []string, hasRoo
 		_ = exec.Command("systemctl", "mask", "serial-getty@ttyS0.service").Run()
 	}
 
-	return sshProc.isRunning(), sshErr, snmpProc.isRunning(), snmpErr, nil
+	sshRun, sshErr := sshProc.status()
+	snmpRun, snmpErr := snmpProc.status()
+	return sshRun, sshErr, snmpRun, snmpErr, nil
 }

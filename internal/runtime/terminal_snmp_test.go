@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -174,5 +175,136 @@ func TestTerminalSNMPValidationConfigRenderingAndCleanRoomMIB(t *testing.T) {
 	}
 	if !stRecovered.Config.SSHEnabled || stRecovered.Config.SSHPort != 2222 {
 		t.Fatalf("expected persisted config SSHEnabled=true SSHPort=2222 after transient error clears, got %+v", stRecovered.Config)
+	}
+}
+
+func TestManagedDaemonConcurrentStartReloadAndRestart(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "sshd.log")
+	daemon := &managedDaemon{}
+	defer daemon.stop()
+
+	script := `trap "exit 0" TERM INT; trap ":" HUP; while :; do sleep 1; done`
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- daemon.startOrReload("/bin/sh", []string{"-c", script}, logPath, "rk-1", "sk-1")
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent startOrReload failed: %v", err)
+		}
+	}
+
+	daemon.mu.Lock()
+	if daemon.cmd == nil || daemon.cmd.Process == nil {
+		daemon.mu.Unlock()
+		t.Fatal("expected running daemon process")
+	}
+	pid1 := daemon.cmd.Process.Pid
+	daemon.mu.Unlock()
+
+	// Same restartKey + different sigKey -> SIGHUP reload keeps the same PID.
+	if err := daemon.startOrReload("/bin/sh", []string{"-c", script}, logPath, "rk-1", "sk-2"); err != nil {
+		t.Fatalf("SIGHUP reload failed: %v", err)
+	}
+	daemon.mu.Lock()
+	pid2 := daemon.cmd.Process.Pid
+	daemon.mu.Unlock()
+	if pid2 != pid1 {
+		t.Fatalf("expected SIGHUP reload to preserve PID %d, got %d", pid1, pid2)
+	}
+
+	// Changed restartKey -> clean stop & restart with a new PID.
+	if err := daemon.startOrReload("/bin/sh", []string{"-c", script}, logPath, "rk-2", "sk-3"); err != nil {
+		t.Fatalf("restart failed: %v", err)
+	}
+	daemon.mu.Lock()
+	pid3 := daemon.cmd.Process.Pid
+	daemon.mu.Unlock()
+	if pid3 == pid1 {
+		t.Fatalf("expected restart to spawn new PID, still got %d", pid3)
+	}
+
+	// Immediate exit with bind conflict populates lastErr with hint and marks running=false.
+	daemon.stop()
+	err := daemon.startOrReload("/usr/sbin/sshd", nil, logPath, "rk-bad", "sk-bad")
+	if err == nil {
+		// Force a deterministic bind-error simulation using /bin/sh writing Address already in use.
+		err = daemon.startOrReload("/bin/sh", []string{"-c", "echo 'Bind to port 22 on :: failed: Address already in use.' >&2; exit 255"}, logPath, "rk-bind", "sk-bind")
+	} else {
+		// Also test formatDaemonStartError directly.
+		msg := formatDaemonStartError("sshd", "Bind to port 22 on :: failed: Address already in use.", err)
+		if !strings.Contains(msg, "Hint:") {
+			t.Fatalf("expected port conflict hint in %q", msg)
+		}
+	}
+	if err == nil {
+		t.Fatal("expected immediate exit error")
+	}
+	if running, lastErr := daemon.status(); running || lastErr == "" {
+		t.Fatalf("expected running=false and non-empty lastErr, got running=%v lastErr=%q", running, lastErr)
+	}
+}
+
+func TestTerminalSNMPValidationHardening(t *testing.T) {
+	badCases := []struct {
+		name  string
+		field string
+		mut   func(*TerminalSNMPConfig)
+	}{
+		{"device_name_newline", "device_name", func(c *TerminalSNMPConfig) { c.DeviceName = "puqnas\nrwcommunity pwned default" }},
+		{"device_location_tab", "device_location", func(c *TerminalSNMPConfig) { c.DeviceLocation = "lab\nfoo\tbar" }},
+		{"device_contact_cr", "device_contact", func(c *TerminalSNMPConfig) { c.DeviceContact = "ops@example.com\r" }},
+		{"snmp_community_newline", "snmp_community", func(c *TerminalSNMPConfig) { c.SNMPCommunity = "public\nrwcommunity backdoor default" }},
+		{"snmp_community_space", "snmp_community", func(c *TerminalSNMPConfig) { c.SNMPCommunity = "public rw" }},
+		{"custom_cipher_newline", "ssh_ciphers", func(c *TerminalSNMPConfig) {
+			c.SSHCipherProfile = "custom"
+			c.SSHCiphers = "aes256-gcm@openssh.com\nPermitRootLogin yes"
+		}},
+		{"custom_cipher_space", "ssh_ciphers", func(c *TerminalSNMPConfig) {
+			c.SSHCipherProfile = "custom"
+			c.SSHCiphers = "aes256-gcm@openssh.com bad"
+		}},
+		{"custom_kex_bad_token", "ssh_kex_algorithms", func(c *TerminalSNMPConfig) {
+			c.SSHCipherProfile = "custom"
+			c.SSHKexAlgorithms = "curve25519-sha256;id"
+		}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := TerminalSNMPConfig{SSHPort: 22, SSHCipherProfile: "high", SNMPCommunity: "public"}
+			tc.mut(&cfg)
+			_, err := ValidateTerminalSNMPConfig(cfg)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			var fe *FieldValidationError
+			if !errors.As(err, &fe) || fe.Field != tc.field {
+				t.Fatalf("expected FieldValidationError field=%q, got %T (%v)", tc.field, err, err)
+			}
+		})
+	}
+
+	// Valid Unicode + whitespace trimming succeeds.
+	okCfg, err := ValidateTerminalSNMPConfig(TerminalSNMPConfig{
+		SSHPort:          0, // backward compat: 0 -> 22
+		SSHCipherProfile: "high",
+		DeviceName:       "  PUQ-NAS-Ünicode  ",
+		DeviceLocation:   "  Rack №1  ",
+		DeviceContact:    "  admin@puqsoftware.com  ",
+		SNMPCommunity:    "  puq-ro  ",
+	})
+	if err != nil {
+		t.Fatalf("expected valid unicode config to pass: %v", err)
+	}
+	if okCfg.SSHPort != 22 || okCfg.DeviceName != "PUQ-NAS-Ünicode" || okCfg.SNMPCommunity != "puq-ro" {
+		t.Fatalf("unexpected normalized config: %+v", okCfg)
 	}
 }

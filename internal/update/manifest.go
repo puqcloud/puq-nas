@@ -38,6 +38,7 @@ type Manifest struct {
 	Channel        string     `json:"channel"`
 	PublishedAt    string     `json:"published_at"`
 	MinUpgradeFrom string     `json:"min_upgrade_from,omitempty"`
+	MinBootVersion string     `json:"min_boot_version,omitempty"`
 	Changelog      string     `json:"changelog"`
 	OSBundle       *AssetInfo `json:"os_bundle,omitempty"`
 	BootUSB        *AssetInfo `json:"boot_usb,omitempty"`

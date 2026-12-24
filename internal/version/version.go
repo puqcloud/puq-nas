@@ -5,7 +5,7 @@ package version
 // Build-time variables populated via -ldflags.
 var (
 	OSVersion      = "0.1.0-dev"
-	BootVersion    = "0.1.0-dev"
+	BootVersion    = "0.2.0"
 	MinBootVersion = "0.1.0-dev"
 	Commit         = "unknown"
 	BuildDate      = "unknown"

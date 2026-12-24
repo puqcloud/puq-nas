@@ -275,3 +275,72 @@ func TestResolveWritebackParametersAdaptiveAndExplicit(t *testing.T) {
 		t.Fatalf("expected 10GbE flash adaptive -> throughput 1 GiB, got %+v", wb10G)
 	}
 }
+
+func TestDesiredMaxMapCountAndOverwriteDetection(t *testing.T) {
+	if got := DesiredMaxMapCount(ProfileCompact); got != "1048576" {
+		t.Fatalf("compact max_map_count expected 1048576, got %q", got)
+	}
+	if got := DesiredMaxMapCount(ProfileStandard); got != "1048576" {
+		t.Fatalf("standard max_map_count expected 1048576, got %q", got)
+	}
+	if got := DesiredMaxMapCount(ProfileHighPerformance); got != "2097152" {
+		t.Fatalf("high_performance max_map_count expected 2097152, got %q", got)
+	}
+
+	tmp := t.TempDir()
+	procSys := filepath.Join(tmp, "proc", "sys")
+	sysDir := filepath.Join(tmp, "sys")
+	meminfo := filepath.Join(tmp, "meminfo")
+	// 8 GiB -> compact profile
+	if err := os.WriteFile(meminfo, []byte("MemTotal:        8388608 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	maxMapPath := filepath.Join(procSys, "vm", "max_map_count")
+	if err := os.MkdirAll(filepath.Dir(maxMapPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(maxMapPath, []byte("262144\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := TuningOptions{
+		ProcSysDir:      procSys,
+		SysDir:          sysDir,
+		ProcMeminfoPath: meminfo,
+		NumCPU:          4,
+		ApplyRlimit:     false,
+	}
+	applied := ApplyKernelTuning(opts)
+	if applied.Profile != ProfileCompact || applied.MismatchCount != 0 {
+		t.Fatalf("expected compact profile with 0 mismatches, got profile=%s mismatches=%d", applied.Profile, applied.MismatchCount)
+	}
+	gotVal, _ := os.ReadFile(maxMapPath)
+	if strings.TrimSpace(string(gotVal)) != "1048576" {
+		t.Fatalf("expected vm/max_map_count=1048576, got %q", string(gotVal))
+	}
+
+	// Simulate external overwrite after boot tuning and verify InspectKernelTuning reports overwrite_source.
+	if err := os.WriteFile(maxMapPath, []byte("65530\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inspected := InspectKernelTuning(opts)
+	if inspected.MismatchCount != 1 {
+		t.Fatalf("expected 1 mismatch after external overwrite, got %d", inspected.MismatchCount)
+	}
+	var found *TunedParamResult
+	for i := range inspected.Parameters {
+		if strings.HasSuffix(inspected.Parameters[i].Path, "vm/max_map_count") {
+			found = &inspected.Parameters[i]
+			break
+		}
+	}
+	if found == nil || found.OverwriteSource == "" {
+		t.Fatalf("expected overwrite_source on mismatched max_map_count, got %+v", found)
+	}
+
+	// Reapply restores 1048576 cleanly.
+	reapplied := ApplyKernelTuning(opts)
+	if reapplied.MismatchCount != 0 {
+		t.Fatalf("expected 0 mismatches after reapply, got %d", reapplied.MismatchCount)
+	}
+}

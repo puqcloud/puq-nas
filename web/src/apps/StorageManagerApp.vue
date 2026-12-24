@@ -47,6 +47,7 @@ import DriveChassisGrid from '../components/DriveChassisGrid.vue'
 import BenchmarkResultCards from '../components/BenchmarkResultCards.vue'
 import { onServerEvent } from '../desktop/useEventStream'
 import { formatStorageSpeed } from '../desktop/format'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type {
   AppId,
   DiskWriteCacheStatus,
@@ -91,8 +92,11 @@ const activeSection = ref<NavSection>('overview')
 const storageTreeOpen = ref(true)
 const overview = ref<StorageOverview | null>(props.overviewProp || null)
 const initialLoading = ref(props.overviewProp ? false : true)
+const isRefreshingOverview = ref(false)
 const postMutationRefreshing = ref(false)
 const loadErr = ref<string | null>(null)
+let overviewInFlight: Promise<void> | null = null
+let lastOverviewSSEAt = 0
 const busyAction = ref<string | null>(null)
 const actionErr = ref<string | null>(null)
 const actionMsg = ref<string | null>(null)
@@ -745,7 +749,7 @@ function scheduleNextPoll() {
   const activeCaches = (overview.value?.ssd_caches || []).some((c) => Boolean(c.active_job?.busy))
   const activeSysSync = Boolean(overview.value?.system_sync_job?.busy)
   if (activeVols || activePools || activeCaches || activeSysSync) {
-    pollTimer = window.setTimeout(() => loadOverview(true), 1500)
+    pollTimer = window.setTimeout(() => loadOverview(true), 3500)
   }
 }
 
@@ -1013,6 +1017,8 @@ function storageStateLabel(state: string): string {
       return 'Removing'
     case 'degraded':
       return 'Degraded'
+    case 'warning':
+      return 'System Swap Degraded'
     case 'critical':
       return 'Crashed'
     default:
@@ -1049,26 +1055,34 @@ function volumeStateLabel(vol: VolumeView): string {
 }
 
 async function loadOverview(silent = false) {
+  if (overviewInFlight) {
+    return overviewInFlight
+  }
   if (!silent) {
     initialLoading.value = true
     loadErr.value = null
   }
-  try {
-    const res = await fetch('/api/v1/storage/overview')
-    if (!res.ok) throw new Error(`Storage overview HTTP ${res.status}`)
-    const data = (await res.json()) as StorageOverview
-    loadErr.value = null
-    applyOverviewPayload(data)
-    void loadLocationsOverview()
-  } catch (err) {
-    if (!silent) {
+  isRefreshingOverview.value = true
+  overviewInFlight = (async () => {
+    try {
+      const res = await fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 8000)
+      if (!res.ok) throw new Error(`Storage overview HTTP ${res.status}`)
+      const data = (await res.json()) as StorageOverview
+      loadErr.value = null
+      applyOverviewPayload(data)
+    } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load storage overview'
-      loadErr.value = msg
-      actionErr.value = msg
+      if (!silent || overview.value === null) {
+        loadErr.value = msg
+        actionErr.value = msg
+      }
+    } finally {
+      if (!silent) initialLoading.value = false
+      isRefreshingOverview.value = false
+      overviewInFlight = null
     }
-  } finally {
-    if (!silent) initialLoading.value = false
-  }
+  })()
+  return overviewInFlight
 }
 
 async function runMutation<T>(actionKey: string, fn: () => Promise<T>, successMsg?: string): Promise<T | null> {
@@ -2157,9 +2171,15 @@ async function removeSSDCache() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirm_password: m.password, force: m.force }),
     })
-    const payload = (await res.json()) as { error?: string }
+    const payload = (await res.json()) as { error?: string; accepted?: boolean }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    actionMsg.value = m.force ? 'SSD cache force-removed (dirty cache discarded).' : 'SSD cache flushed and removed.'
+    if (res.status === 202 || payload.accepted) {
+      actionMsg.value = m.force
+        ? 'Force removal of SSD cache started in the background.'
+        : 'SSD cache flush and removal started in the background.'
+    } else {
+      actionMsg.value = m.force ? 'SSD cache force-removed (dirty cache discarded).' : 'SSD cache flushed and removed.'
+    }
     ssdCacheRemove.value = null
     await loadOverview(true)
     emit('refresh')
@@ -2555,11 +2575,21 @@ onMounted(() => {
     if (volumeDedupModal.value) {
       void refreshVolumeDedupState(volumeDedupModal.value.volume.id)
     }
-    void loadOverview(true)
+    const now = Date.now()
+    if (now - lastOverviewSSEAt >= 2000) {
+      lastOverviewSSEAt = now
+      void loadOverview(true)
+    }
   })
   unsubJobSSE = onServerEvent('job.progress', () => {
-    void loadOverview(true)
-    void fetchWipeJobs()
+    const now = Date.now()
+    if (now - lastOverviewSSEAt >= 2500) {
+      lastOverviewSSEAt = now
+      void loadOverview(true)
+    }
+    if (activeSection.value === 'drives' || wipeJobs.value.length > 0) {
+      void fetchWipeJobs()
+    }
   })
 })
 
@@ -2856,6 +2886,32 @@ onBeforeUnmount(() => {
           <ActionButton v-if="issue.actionLabel" size="xs" @click="openStorageIssue(issue)">{{ issue.actionLabel }}</ActionButton>
         </div>
       </div>
+      <div v-if="overview && (overview.stale || overview.degraded || overview.initializing || isRefreshingOverview)" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[11px]"
+        :class="overview.stale || overview.degraded ? 'border-amber-500/40 bg-amber-500/10 text-amber-200' : 'border-sky-500/30 bg-sky-500/10 text-sky-200'"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <Loader2 v-if="isRefreshingOverview || overview.initializing" class="h-3.5 w-3.5 animate-spin shrink-0" />
+          <AlertTriangle v-else class="h-3.5 w-3.5 shrink-0" />
+          <span class="truncate">
+            {{
+              overview.initializing
+                ? (overview.init_phase || 'Initializing storage overview...')
+                : (overview.stale_warning || (isRefreshingOverview ? 'Updating storage status...' : 'Showing cached storage snapshot.'))
+            }}
+            <template v-if="overview.lvm_locked && overview.lvm_operation">
+              ({{ overview.lvm_operation }})
+            </template>
+          </span>
+        </div>
+        <button
+          type="button"
+          class="shrink-0 rounded-md border border-current/30 px-2 py-0.5 text-[11px] font-medium hover:bg-white/10 cursor-pointer"
+          @click="loadOverview(false)"
+        >
+          Retry
+        </button>
+      </div>
+
       <div v-if="actionErr" class="flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-rose-200">
         <span>{{ actionErr }}</span>
         <button type="button" class="text-rose-300 hover:opacity-75 cursor-pointer" @click="actionErr = null"><X class="h-3.5 w-3.5" /></button>
@@ -2954,6 +3010,14 @@ onBeforeUnmount(() => {
               @click="modalErr = null; confirmInitAll = true"
             >
               Initialize All ({{ overview?.unsynced_system_disks.length }})
+            </ActionButton>
+            <ActionButton
+              v-else-if="(overview?.system_storage?.md0_sync_status?.includes('_') || overview?.system_storage?.md1_sync_status?.includes('_')) && !overview?.system_sync_job?.busy"
+              variant="primary"
+              :loading="busyAction === 'sync-all'"
+              @click="executeInitAll"
+            >
+              Repair System RAID
             </ActionButton>
             <ActionButton variant="primary" @click="openCreatePoolModal">
               <Plus class="h-3.5 w-3.5" /> Create Pool

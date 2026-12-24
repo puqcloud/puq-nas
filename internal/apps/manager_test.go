@@ -240,6 +240,7 @@ func TestAppIconSettingsCatalogAndPreferencesEndpoints(t *testing.T) {
 	// Icon endpoint with CSP
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/apps/hello-puq-app/icon", nil)
 	req.Header.Set("X-PUQ-User", "alice")
+	req.Header.Set("X-PUQ-Allowed-Apps", "app_center")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
@@ -249,6 +250,7 @@ func TestAppIconSettingsCatalogAndPreferencesEndpoints(t *testing.T) {
 	// Catalog endpoint
 	reqCat := httptest.NewRequest(http.MethodGet, "/api/v1/apps/catalog", nil)
 	reqCat.Header.Set("X-PUQ-User", "admin")
+	reqCat.Header.Set("X-PUQ-Is-Admin", "true")
 	recCat := httptest.NewRecorder()
 	h.ServeHTTP(recCat, reqCat)
 	if recCat.Code != http.StatusOK || !strings.Contains(recCat.Body.String(), `"hello-puq-app"`) {
@@ -302,6 +304,7 @@ func TestAppIconSettingsCatalogAndPreferencesEndpoints(t *testing.T) {
 		}
 		ri := httptest.NewRequest(http.MethodGet, u, nil)
 		ri.Header.Set("X-PUQ-User", "alice")
+		ri.Header.Set("X-PUQ-Allowed-Apps", "app_center")
 		rci := httptest.NewRecorder()
 		h.ServeHTTP(rci, ri)
 		if rci.Code != http.StatusOK || !strings.Contains(rci.Body.String(), expectSub) {
@@ -443,6 +446,7 @@ func TestAppOperationProgressEndpointsAndNotFoundStatus(t *testing.T) {
 
 	reqOp := httptest.NewRequest(http.MethodGet, "/api/v1/apps/sample-app/operation", nil)
 	reqOp.Header.Set("X-PUQ-User", "admin")
+	reqOp.Header.Set("X-PUQ-Is-Admin", "true")
 	recOp := httptest.NewRecorder()
 	h.ServeHTTP(recOp, reqOp)
 	if recOp.Code != http.StatusOK {
@@ -458,6 +462,7 @@ func TestAppOperationProgressEndpointsAndNotFoundStatus(t *testing.T) {
 
 	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/apps/operations", nil)
 	reqList.Header.Set("X-PUQ-User", "admin")
+	reqList.Header.Set("X-PUQ-Is-Admin", "true")
 	recList := httptest.NewRecorder()
 	h.ServeHTTP(recList, reqList)
 	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), `"sample-app"`) {
@@ -522,5 +527,130 @@ func TestSharedMultiContainerGPUAssignmentAndValidation(t *testing.T) {
 	v2, err := mgr.UpdateAppGPUs(context.Background(), "app-two", []string{"nvidia.com/gpu=0", "nvidia.com/gpu=1"})
 	if err != nil || len(v2.AssignedGPUs) != 2 {
 		t.Fatalf("UpdateAppGPUs app-two: %v %+v", err, v2)
+	}
+}
+
+func TestAppCenterAndContainerManagerRBAC(t *testing.T) {
+	mgr := NewManager("", "", "", t.TempDir(), t.TempDir())
+	mgr.mu.Lock()
+	mgr.installed["sample-app"] = &InstalledApp{
+		ID:     "sample-app",
+		Name:   "Sample App",
+		Status: "running",
+		Manifest: AppManifest{
+			ID:             "sample-app",
+			Name:           "Sample App",
+			Version:        "1.0.0",
+			Category:       "Utilities",
+			PrimaryService: "web",
+			ExecutionMode:  "shared-service",
+			Windows: []WindowSpec{
+				{ID: "main", Title: "Main", Path: "/", Role: "user"},
+				{ID: "admin", Title: "Admin", Path: "/admin", Role: "admin"},
+			},
+		},
+		Icons: map[string]AppIconAsset{
+			"package": {Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), MediaType: "image/svg+xml"},
+		},
+	}
+	mgr.mu.Unlock()
+	srv := NewServer(mgr)
+	h := srv.Handler()
+
+	// 1. Unauthenticated requests -> 401
+	for _, path := range []string{"/api/v1/apps/catalog", "/api/v1/apps", "/api/v1/docker/overview"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET %s expected 401, got %d", path, rec.Code)
+		}
+	}
+
+	// 2. Non-admin without app_center -> 404 on App Center endpoints
+	appCenterEndpoints := []string{
+		"/api/v1/apps/catalog",
+		"/api/v1/apps/seeds",
+		"/api/v1/apps/licenses",
+		"/api/v1/apps/images",
+		"/api/v1/apps/operations",
+		"/api/v1/apps/gpus",
+		"/api/v1/apps/catalog/sample-app/eula",
+		"/api/v1/apps/catalog/sample-app/icon",
+		"/api/v1/apps/sample-app/icon",
+		"/api/v1/apps/sample-app/tray-icon",
+	}
+	for _, path := range appCenterEndpoints {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-PUQ-User", "alice")
+		req.Header.Set("X-PUQ-Is-Admin", "false")
+		req.Header.Set("X-PUQ-Allowed-Apps", "web_ui,file_manager")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("non-admin without app_center GET %s expected 404, got %d (%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Non-admin with app_center -> 200 on reads, 403 on admin-only install/uninstall
+	reqSeeds := httptest.NewRequest(http.MethodGet, "/api/v1/apps/seeds", nil)
+	reqSeeds.Header.Set("X-PUQ-User", "alice")
+	reqSeeds.Header.Set("X-PUQ-Is-Admin", "false")
+	reqSeeds.Header.Set("X-PUQ-Allowed-Apps", "web_ui,app_center")
+	recSeeds := httptest.NewRecorder()
+	h.ServeHTTP(recSeeds, reqSeeds)
+	if recSeeds.Code != http.StatusOK {
+		t.Fatalf("non-admin with app_center GET /api/v1/apps/seeds expected 200, got %d", recSeeds.Code)
+	}
+
+	reqInst := httptest.NewRequest(http.MethodPost, "/api/v1/apps/install", strings.NewReader(`{"seed_id":"sample-app"}`))
+	reqInst.Header.Set("X-PUQ-User", "alice")
+	reqInst.Header.Set("X-PUQ-Is-Admin", "false")
+	reqInst.Header.Set("X-PUQ-Allowed-Apps", "web_ui,app_center")
+	recInst := httptest.NewRecorder()
+	h.ServeHTTP(recInst, reqInst)
+	if recInst.Code != http.StatusForbidden {
+		t.Fatalf("non-admin POST /api/v1/apps/install expected 403, got %d", recInst.Code)
+	}
+
+	// 4. Non-admin GET /api/v1/apps filters out unpermitted apps and admin windows
+	reqAppsNone := httptest.NewRequest(http.MethodGet, "/api/v1/apps", nil)
+	reqAppsNone.Header.Set("X-PUQ-User", "alice")
+	reqAppsNone.Header.Set("X-PUQ-Is-Admin", "false")
+	reqAppsNone.Header.Set("X-PUQ-Allowed-Apps", "web_ui")
+	recAppsNone := httptest.NewRecorder()
+	h.ServeHTTP(recAppsNone, reqAppsNone)
+	if recAppsNone.Code != http.StatusOK || strings.Contains(recAppsNone.Body.String(), `"sample-app"`) {
+		t.Fatalf("expected empty filtered apps for alice without app perm, got %d %s", recAppsNone.Code, recAppsNone.Body.String())
+	}
+
+	reqAppsWin := httptest.NewRequest(http.MethodGet, "/api/v1/apps", nil)
+	reqAppsWin.Header.Set("X-PUQ-User", "alice")
+	reqAppsWin.Header.Set("X-PUQ-Is-Admin", "false")
+	reqAppsWin.Header.Set("X-PUQ-Allowed-Apps", "web_ui,app:sample-app:main")
+	recAppsWin := httptest.NewRecorder()
+	h.ServeHTTP(recAppsWin, reqAppsWin)
+	if recAppsWin.Code != http.StatusOK || !strings.Contains(recAppsWin.Body.String(), `"sample-app"`) || strings.Contains(recAppsWin.Body.String(), `"/admin"`) {
+		t.Fatalf("expected only main window for alice, got %d %s", recAppsWin.Code, recAppsWin.Body.String())
+	}
+
+	// 5. requireContainerManagerOrAdmin must reject empty X-PUQ-Allowed-Apps for non-admin
+	reqCM := httptest.NewRequest(http.MethodGet, "/api/v1/docker/overview", nil)
+	reqCM.Header.Set("X-PUQ-User", "alice")
+	reqCM.Header.Set("X-PUQ-Is-Admin", "false")
+	recCM := httptest.NewRecorder()
+	h.ServeHTTP(recCM, reqCM)
+	if recCM.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-PUQ-Allowed-Apps is empty for non-admin, got %d", recCM.Code)
+	}
+
+	// 6. Guest mutations rejected
+	reqGuest := httptest.NewRequest(http.MethodPost, "/api/v1/docker/projects", strings.NewReader(`{}`))
+	reqGuest.Header.Set("X-PUQ-User", "guest")
+	reqGuest.Header.Set("X-PUQ-Is-Admin", "false")
+	reqGuest.Header.Set("X-PUQ-Allowed-Apps", "container_manager")
+	recGuest := httptest.NewRecorder()
+	h.ServeHTTP(recGuest, reqGuest)
+	if recGuest.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for guest mutation, got %d", recGuest.Code)
 	}
 }

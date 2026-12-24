@@ -252,9 +252,11 @@ function openSenderSetup() {
 
 function saveSenderSetup() {
   if (!draft.value) return
+  const rawPort = Number(senderDraft.value.smtp_port)
+  const validPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 587
   draft.value.email.sender_enabled = senderDraft.value.sender_enabled
   draft.value.email.smtp_server = senderDraft.value.smtp_server.trim()
-  draft.value.email.smtp_port = senderDraft.value.smtp_port || 587
+  draft.value.email.smtp_port = validPort
   draft.value.email.encryption = senderDraft.value.encryption
   draft.value.email.auth_enabled = senderDraft.value.auth_enabled
   draft.value.email.username = senderDraft.value.username.trim()

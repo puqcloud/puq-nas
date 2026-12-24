@@ -310,18 +310,36 @@ func evaluateStorageHealth(arrays []system.MDArrayInfo, pools []PoolView, vols [
 		}
 	}
 
-	degradedArrays := 0
-	for _, arr := range arrays {
-		if sysSyncBusy && (arr.Name == "md0" || arr.Name == "md1") {
+	degradedDataArrays := 0
+	var md0Array, md1Array *system.MDArrayInfo
+	sysActionRunning := false
+	for i := range arrays {
+		arr := arrays[i]
+		isSystem := arr.Name == "md0" || arr.Name == "md1"
+		if isSystem && (sysSyncBusy || strings.TrimSpace(arr.SyncAction) != "") {
+			sysActionRunning = true
+			continue
+		}
+		if arr.Name == "md0" {
+			cp := arr
+			md0Array = &cp
+			continue
+		}
+		if arr.Name == "md1" {
+			cp := arr
+			md1Array = &cp
 			continue
 		}
 		if strings.Contains(arr.SyncStatus, "_") {
-			degradedArrays++
+			degradedDataArrays++
 		}
 	}
 
-	if degradedPools > 0 || degradedArrays > 0 {
-		return "degraded", fmt.Sprintf("Critical: %d storage pool(s) / %d RAID array(s) degraded. Repair or inspect HDD/SSD.", maxInt(degradedPools, 0), degradedArrays)
+	if degradedPools > 0 || degradedDataArrays > 0 {
+		return "degraded", fmt.Sprintf("Critical: %d storage pool(s) / %d data RAID array(s) degraded. Repair or inspect HDD/SSD.", maxInt(degradedPools, 0), degradedDataArrays)
+	}
+	if md0Array != nil && strings.Contains(md0Array.SyncStatus, "_") {
+		return "degraded", fmt.Sprintf("System OS RAID mirror (md0) is degraded (%s) — all data storage pools are healthy.", md0Array.SyncStatus)
 	}
 
 	expandingCount := 0
@@ -335,7 +353,7 @@ func evaluateStorageHealth(arrays []system.MDArrayInfo, pools []PoolView, vols [
 		}
 	}
 
-	if sysSyncBusy {
+	if sysSyncBusy || sysActionRunning {
 		return "syncing", "Synchronizing 12 GiB system RAID mirror (md0/md1)."
 	}
 	if syncingPools > 0 {
@@ -349,6 +367,9 @@ func evaluateStorageHealth(arrays []system.MDArrayInfo, pools []PoolView, vols [
 	}
 	if scrubOrDefrag > 0 {
 		return "syncing", fmt.Sprintf("Running background filesystem maintenance on %d volume(s).", scrubOrDefrag)
+	}
+	if md1Array != nil && strings.Contains(md1Array.SyncStatus, "_") {
+		return "warning", fmt.Sprintf("Encrypted system swap mirror (md1) is degraded (%s) — all data storage pools are healthy.", md1Array.SyncStatus)
 	}
 
 	unmountedCount := 0
@@ -998,11 +1019,19 @@ func (m *Manager) RemoveVolume(volID string) error {
 	if assigned := m.AssignedRolesForVolume(volID); len(assigned) > 0 {
 		return formatAssignedRolesRemovalError("volume", cfg.Volumes[idx].Name, assigned)
 	}
+	releaseLVM, err := m.beginLVMOp("", "Removing Volume")
+	if err != nil {
+		return err
+	}
+	defer releaseLVM()
+	m.setDeletingVolume(volID, true)
+	defer m.setDeletingVolume(volID, false)
+
 	for _, cache := range cfg.Caches {
 		if cache.VolumeID == volID {
-			if err := m.RemoveSSDCache(cache.ID); err != nil {
+			if err := m.removeSSDCacheWithRecord(cache.ID, cache, cfg, nil); err != nil {
 				// Deleting the volume is destructive; discard a broken cache so cleanup can proceed.
-				_ = m.ForceRemoveSSDCache(cache.ID)
+				_ = m.forceRemoveSSDCacheWithRecord(cache.ID, cache, cfg, nil)
 			}
 			cfg, err = m.loadConfig()
 			if err != nil {
@@ -1099,6 +1128,15 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		if assigned := m.AssignedRolesForVolumes(childIDs); len(assigned) > 0 {
 			return formatAssignedRolesRemovalError("storage pool", cfg.Pools[idx].Name, assigned)
 		}
+	}
+	releaseLVM, err := m.beginLVMOp(cfg.Pools[idx].VGName, "Removing Storage Pool")
+	if err != nil {
+		return err
+	}
+	defer releaseLVM()
+	for _, cv := range childVols {
+		m.setDeletingVolume(cv.ID, true)
+		defer m.setDeletingVolume(cv.ID, false)
 	}
 	var poolCaches []SSDCacheRecord
 	sysForCaches := system.CollectSystemInfo()

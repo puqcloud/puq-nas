@@ -46,7 +46,7 @@ import DriverManagerPanel from '../components/DriverManagerPanel.vue'
 import ABUpdateWorkflow from '../components/ABUpdateWorkflow.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import { onServerEvent } from '../desktop/useEventStream'
-import type { AppId, DiskInfo, OnlineUpdateStatus, RuntimeState, StorageDiskView, StorageOverview, SystemInfo, TelemetrySnapshot } from '../desktop/types'
+import type { AppId, BootUSBFlashProgress, DiskInfo, OnlineUpdateDownloadProgress, OnlineUpdateStatus, RuntimeState, StorageDiskView, StorageOverview, SystemInfo, TelemetrySnapshot } from '../desktop/types'
 
 const props = defineProps<{
   state: RuntimeState
@@ -69,6 +69,9 @@ const usbImgFile = ref<File | null>(null)
 const usbUpdating = ref(false)
 const usbMsg = ref<string | null>(null)
 const usbErr = ref<string | null>(null)
+const usbProgress = ref<BootUSBFlashProgress | null>(null)
+let usbPollTimer: number | null = null
+let unsubUSBProgressEvent: (() => void) | null = null
 
 const onlineUpdate = ref<OnlineUpdateStatus | null>(null)
 const onlineLoading = ref(false)
@@ -81,6 +84,83 @@ const clearingPending = ref(false)
 const clearPendingMsg = ref<string | null>(null)
 let unsubUpdateEvent: (() => void) | null = null
 let onlinePollTimer: number | null = null
+
+const ONLINE_ACTIVE_STATES = ['downloading', 'verifying', 'decompressing', 'staging', 'verifying_image', 'flashing', 'verifying_flash', 'syncing_metadata']
+const ONLINE_CANCELLABLE_STATES = ['downloading', 'verifying', 'decompressing', 'staging', 'verifying_image']
+
+function isOnlineDownloadActive(dl: OnlineUpdateDownloadProgress | null | undefined): boolean {
+  return Boolean(dl && ONLINE_ACTIVE_STATES.includes(dl.state))
+}
+
+const onlineDownloadActive = computed(() => isOnlineDownloadActive(onlineUpdate.value?.download))
+const onlineDownloadCancellable = computed(() =>
+  Boolean(onlineUpdate.value?.download && ONLINE_CANCELLABLE_STATES.includes(onlineUpdate.value.download.state)),
+)
+
+const onlineDownloadStageLabel = computed(() => {
+  const dl = onlineUpdate.value?.download
+  if (!dl) return ''
+  const prefix =
+    dl.operation === 'combined_boot_usb'
+      ? '[Step 1/2 · Boot USB] '
+      : dl.operation === 'combined_os_bundle'
+        ? '[Step 2/2 · OS Slot] '
+        : ''
+  switch (dl.state) {
+    case 'downloading':
+      return `${prefix}Downloading ${dl.filename}...`
+    case 'verifying':
+      return `${prefix}Verifying SHA-256...`
+    case 'decompressing':
+      return `${prefix}Decompressing ${dl.filename}...`
+    case 'staging':
+      return dl.operation === 'boot_usb' || dl.operation === 'combined_boot_usb'
+        ? `${prefix}Preparing Boot USB image...`
+        : `${prefix}Staging OS update...`
+    case 'verifying_image':
+      return `${prefix}Verifying Boot USB image...`
+    case 'flashing':
+      return `${prefix}Writing Boot USB...`
+    case 'verifying_flash':
+      return `${prefix}Verifying flash...`
+    case 'syncing_metadata':
+      return `${prefix}Refreshing Boot USB version...`
+    case 'completed':
+      return `${prefix}Done`
+    default:
+      return `${prefix}${dl.state}`
+  }
+})
+
+const onlineBootUSBStatusLabel = computed(() => {
+  switch (onlineUpdate.value?.boot_usb_status) {
+    case 'up_to_date':
+      return 'Up to date'
+    case 'update_available':
+      return `Update available (${onlineUpdate.value?.boot_usb_current_version || onlineUpdate.value?.current_boot_version || 'current'} → ${onlineUpdate.value?.boot_usb_latest_version || onlineUpdate.value?.latest?.boot_usb?.version || 'latest'})`
+    case 'update_required':
+      return `Update required by OS (min ${onlineUpdate.value?.boot_usb_min_required || 'newer'})`
+    case 'no_boot_usb':
+      return 'No Boot USB detected'
+    case 'read_only':
+      return 'Read-only media'
+    default:
+      return 'Unknown'
+  }
+})
+
+const onlineBootUSBStatusTone = computed(() => {
+  switch (onlineUpdate.value?.boot_usb_status) {
+    case 'up_to_date':
+      return 'bg-emerald-500/15 text-emerald-300'
+    case 'update_available':
+      return 'bg-amber-500/15 text-amber-300'
+    case 'update_required':
+      return 'bg-rose-500/15 text-rose-300'
+    default:
+      return 'bg-slate-700/60 text-slate-300'
+  }
+})
 
 function startOnlinePolling() {
   if (onlinePollTimer !== null) return
@@ -528,24 +608,151 @@ function onUSBFileChange(evt: Event) {
   usbErr.value = null
 }
 
+function stopUSBPolling() {
+  if (usbPollTimer !== null) {
+    window.clearInterval(usbPollTimer)
+    usbPollTimer = null
+  }
+}
+
+function handleUSBProgressUpdate(p: BootUSBFlashProgress) {
+  usbProgress.value = p
+  if (p.active) {
+    usbUpdating.value = true
+    return
+  }
+  stopUSBPolling()
+  usbUpdating.value = false
+  if (p.stage === 'completed') {
+    usbMsg.value = p.message || 'Boot USB updated cleanly.'
+    usbErr.value = null
+    emit('refresh')
+    void fetchOnlineUpdate(true)
+  } else if (p.stage === 'failed' && p.error) {
+    usbErr.value = p.error
+  }
+}
+
+async function pollUSBProgressOnce() {
+  try {
+    const res = await fetch('/api/v1/system/boot-usb/progress', { cache: 'no-store' })
+    if (!res.ok) return
+    const p = (await res.json()) as BootUSBFlashProgress
+    if (p && p.stage) {
+      handleUSBProgressUpdate(p)
+    }
+  } catch {
+    // Ignore transient polling failure.
+  }
+}
+
+function startUSBPolling() {
+  if (usbPollTimer !== null) return
+  usbPollTimer = window.setInterval(() => {
+    void pollUSBProgressOnce()
+  }, 400)
+}
+
+const usbStepIndex = computed(() => {
+  switch (usbProgress.value?.stage) {
+    case 'uploading':
+      return 0
+    case 'decompressing':
+    case 'verifying_image':
+      return 1
+    case 'flashing':
+      return 2
+    case 'verifying_flash':
+    case 'syncing_metadata':
+    case 'completed':
+      return 3
+    default:
+      return 0
+  }
+})
+
 async function applyBootUSBUpdate() {
-  if (!usbImgFile.value) return
+  const file = usbImgFile.value
+  if (!file || usbUpdating.value) return
   usbUpdating.value = true
   usbMsg.value = null
   usbErr.value = null
+  usbProgress.value = {
+    active: true,
+    stage: 'uploading',
+    stage_label: 'Uploading Boot USB image...',
+    filename: file.name,
+    written_bytes: 0,
+    total_bytes: file.size,
+    percent: 0,
+    speed_bps: 0,
+    eta_sec: 0,
+  }
   try {
     const fd = new FormData()
-    fd.append('image', usbImgFile.value)
-    const res = await fetch('/api/v1/system/boot-usb/update', { method: 'POST', body: fd })
-    const payload = await res.json()
-    if (!res.ok) {
-      throw new Error((payload as { error?: string }).error || `Boot USB HTTP ${res.status}`)
-    }
-    usbMsg.value = (payload as { message?: string }).message || 'Boot USB updated cleanly.'
+    fd.append('image', file)
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/v1/system/boot-usb/update?async=1')
+      const startedAt = Date.now()
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return
+        const pct = Math.min(100, Math.round((ev.loaded * 100) / ev.total))
+        const elapsed = Math.max(0.1, (Date.now() - startedAt) / 1000)
+        const speed = Math.round(ev.loaded / elapsed)
+        const eta = speed > 0 && ev.loaded < ev.total ? Math.round((ev.total - ev.loaded) / speed) : 0
+        usbProgress.value = {
+          active: true,
+          stage: 'uploading',
+          stage_label: 'Uploading Boot USB image...',
+          filename: file.name,
+          written_bytes: ev.loaded,
+          total_bytes: ev.total,
+          percent: pct,
+          speed_bps: speed,
+          eta_sec: eta,
+        }
+      }
+      xhr.onload = () => {
+        let payload: BootUSBFlashProgress & { error?: string; message?: string } = {
+          active: false,
+          stage: '',
+          written_bytes: 0,
+          total_bytes: 0,
+          percent: 0,
+          speed_bps: 0,
+          eta_sec: 0,
+        }
+        try {
+          payload = JSON.parse(xhr.responseText || '{}')
+        } catch {
+          // ignore
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(payload.error || `Boot USB HTTP ${xhr.status}`))
+          return
+        }
+        if (payload.stage) {
+          handleUSBProgressUpdate(payload)
+        }
+        if (xhr.status === 202 || payload.active) {
+          startUSBPolling()
+        } else if (payload.message) {
+          usbMsg.value = payload.message
+          usbUpdating.value = false
+          emit('refresh')
+          void fetchOnlineUpdate(true)
+        }
+        resolve()
+      }
+      xhr.onerror = () => reject(new Error('Network error while uploading Boot USB image'))
+      xhr.send(fd)
+    })
   } catch (err) {
-    usbErr.value = err instanceof Error ? err.message : 'Boot USB update failed'
-  } finally {
+    stopUSBPolling()
     usbUpdating.value = false
+    usbProgress.value = null
+    usbErr.value = err instanceof Error ? err.message : 'Boot USB update failed'
   }
 }
 
@@ -558,7 +765,7 @@ async function fetchOnlineUpdate(silent = false) {
     const prevState = onlineUpdate.value?.download?.state
     onlineUpdate.value = st
     const dlState = st.download?.state
-    if (dlState === 'downloading' || dlState === 'verifying' || dlState === 'staging') {
+    if (isOnlineDownloadActive(st.download)) {
       startOnlinePolling()
     } else {
       stopOnlinePolling()
@@ -636,6 +843,21 @@ async function downloadAndFlashBootUSB() {
   }
 }
 
+async function downloadAllUpdates() {
+  onlineError.value = null
+  confirmOnlineOS.value = false
+  clearPendingMsg.value = null
+  try {
+    const res = await fetch('/api/v1/system/update/online/download-all', { method: 'POST' })
+    const payload = await res.json()
+    if (!res.ok) throw new Error((payload as { error?: string }).error || `HTTP ${res.status}`)
+    onlineUpdate.value = payload as OnlineUpdateStatus
+    startOnlinePolling()
+  } catch (err) {
+    onlineError.value = err instanceof Error ? err.message : 'Failed to start combined Boot USB + OS update'
+  }
+}
+
 async function clearPendingSlot() {
   clearingPending.value = true
   onlineError.value = null
@@ -693,15 +915,25 @@ onMounted(() => {
       }
     }
   })
+  unsubUSBProgressEvent = onServerEvent('system.boot_usb_progress', (payload) => {
+    if (payload && typeof payload === 'object') {
+      handleUSBProgressUpdate(payload as BootUSBFlashProgress)
+    }
+  })
 })
 
 onBeforeUnmount(() => {
   stopServicesPolling()
   stopInfoPolling()
   stopOnlinePolling()
+  stopUSBPolling()
   if (unsubUpdateEvent) {
     unsubUpdateEvent()
     unsubUpdateEvent = null
+  }
+  if (unsubUSBProgressEvent) {
+    unsubUSBProgressEvent()
+    unsubUSBProgressEvent = null
   }
   if (liveTickerTimer !== null) {
     window.clearInterval(liveTickerTimer)
@@ -1032,7 +1264,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Update & Restore -->
-      <div v-else-if="activeSection === 'update'" class="relative flex-1 min-h-full p-5 flex flex-col space-y-4">
+      <div v-else-if="activeSection === 'update'" class="relative flex-1 min-h-full p-5 pb-8 flex flex-col space-y-4">
         <div class="grid gap-3 sm:grid-cols-2 text-xs">
           <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-1.5">
             <div class="flex items-center gap-2 font-semibold text-slate-200">
@@ -1145,6 +1377,20 @@ onBeforeUnmount(() => {
             {{ onlineError || onlineUpdate?.last_error }}
           </div>
 
+          <div v-if="onlineUpdate && !onlineUpdate.latest" class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-slate-200">Boot USB Update Status</span>
+              <span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="onlineBootUSBStatusTone">
+                {{ onlineBootUSBStatusLabel }}
+              </span>
+            </div>
+            <div class="grid gap-1 sm:grid-cols-2 font-mono text-[11px] text-slate-300">
+              <div>Current: {{ onlineUpdate.boot_usb_current_version || onlineUpdate.current_boot_version || state.boot_version || '—' }}</div>
+              <div v-if="onlineUpdate.boot_usb_device">Device: {{ onlineUpdate.boot_usb_device }}</div>
+              <div v-if="onlineUpdate.boot_usb_min_required">Minimum required: {{ onlineUpdate.boot_usb_min_required }}</div>
+            </div>
+          </div>
+
           <div v-if="onlineUpdate?.latest" class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-2.5 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="space-x-2">
@@ -1169,24 +1415,24 @@ onBeforeUnmount(() => {
             <pre v-if="showReleaseNotes && onlineUpdate.latest.changelog" class="max-h-64 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-300 whitespace-pre-wrap font-sans">{{ onlineUpdate.latest.changelog }}</pre>
 
             <div
-              v-if="onlineUpdate.download && (onlineUpdate.download.state === 'downloading' || onlineUpdate.download.state === 'verifying' || onlineUpdate.download.state === 'staging')"
+              v-if="onlineDownloadActive && onlineUpdate.download"
               class="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-2.5"
             >
               <div class="flex items-center justify-between gap-2">
                 <span class="font-medium text-sky-300">
-                  {{ onlineUpdate.download.state === 'verifying' ? 'Verifying SHA-256...' : onlineUpdate.download.state === 'staging' ? 'Staging update...' : `Downloading ${onlineUpdate.download.filename}...` }}
+                  {{ onlineDownloadStageLabel }}
                 </span>
                 <div class="flex items-center gap-2">
                   <span class="font-mono text-slate-300">
                     {{ onlineUpdate.download.percent }}% &middot; {{ (onlineUpdate.download.downloaded_bytes / (1024 * 1024)).toFixed(1) }} / {{ (onlineUpdate.download.total_bytes / (1024 * 1024)).toFixed(1) }} MiB
-                    <template v-if="onlineUpdate.download.speed_bps > 0">
+                    <template v-if="onlineUpdate.download.speed_bps > 0 && (onlineUpdate.download.state === 'downloading' || onlineUpdate.download.state === 'flashing')">
                       &middot; {{ (onlineUpdate.download.speed_bps / (1024 * 1024)).toFixed(2) }} MB/s
                     </template>
-                    <template v-if="onlineUpdate.download.eta_sec > 0">
+                    <template v-if="onlineUpdate.download.eta_sec > 0 && (onlineUpdate.download.state === 'downloading' || onlineUpdate.download.state === 'flashing')">
                       &middot; ETA {{ Math.floor(Math.max(0, Math.floor(onlineUpdate.download.eta_sec)) / 60) }}m {{ Math.max(0, Math.floor(onlineUpdate.download.eta_sec)) % 60 }}s
                     </template>
                   </span>
-                  <button type="button" class="text-rose-300 hover:text-rose-200" title="Cancel download" @click="cancelOnlineDownload">
+                  <button v-if="onlineDownloadCancellable" type="button" class="text-rose-300 hover:text-rose-200" title="Cancel download" @click="cancelOnlineDownload">
                     <X class="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -1199,15 +1445,54 @@ onBeforeUnmount(() => {
               {{ onlineUpdate.download.error }}
             </div>
             <div v-else-if="onlineUpdate.download?.state === 'completed'" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2 text-emerald-200">
-              {{ onlineUpdate.download.operation === 'boot_usb' ? 'Boot USB image downloaded, verified, and flashed.' : 'OS update downloaded, verified, and staged to pending slot. Reboot manually when ready.' }}
+              {{
+                onlineUpdate.download.operation === 'boot_usb'
+                  ? 'Boot USB image downloaded, verified, and flashed.'
+                  : onlineUpdate.download.operation === 'combined_os_bundle'
+                    ? 'Boot USB updated and OS update staged to pending slot. Reboot manually when ready.'
+                    : 'OS update downloaded, verified, and staged to pending slot. Reboot manually when ready.'
+              }}
+            </div>
+
+            <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-2 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold text-slate-200">Boot USB Update Status</span>
+                <span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="onlineBootUSBStatusTone">
+                  {{ onlineBootUSBStatusLabel }}
+                </span>
+              </div>
+              <div class="grid gap-1 sm:grid-cols-2 font-mono text-[11px] text-slate-300">
+                <div>Current: {{ onlineUpdate.boot_usb_current_version || onlineUpdate.current_boot_version || state.boot_version || '—' }}</div>
+                <div>Available: {{ onlineUpdate.boot_usb_latest_version || onlineUpdate.latest.boot_usb?.version || '—' }}</div>
+                <div v-if="onlineUpdate.boot_usb_min_required">Minimum required: {{ onlineUpdate.boot_usb_min_required }}</div>
+                <div v-if="onlineUpdate.boot_usb_device">Device: {{ onlineUpdate.boot_usb_device }}</div>
+              </div>
+              <div v-if="onlineUpdate.boot_usb_status === 'read_only'" class="text-[11px] text-amber-300">
+                Boot USB is read-only media; in-place flashing is not available.
+              </div>
+              <div v-if="onlineUpdate.latest.boot_usb" class="text-[11px] text-slate-400">
+                Image: <span class="font-mono">{{ onlineUpdate.latest.boot_usb.filename }}</span> ({{ formatSize(onlineUpdate.latest.boot_usb.size_bytes) }})
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                v-if="onlineUpdate.update_available && onlineUpdate.boot_usb_update_available && onlineUpdate.latest.os_bundle && onlineUpdate.latest.boot_usb && !onlineUpdate.boot_usb_read_only && onlineUpdate.boot_usb_status !== 'no_boot_usb'"
+                type="button"
+                :disabled="!onlineUpdate.signature_verified || onlineDownloadActive"
+                class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                @click="downloadAllUpdates"
+              >
+                <Download class="h-3.5 w-3.5" />
+                Download &amp; Update Boot USB (v{{ onlineUpdate.latest.boot_usb.version }}) + OS (v{{ onlineUpdate.latest.version }})
+              </button>
+
               <template v-if="onlineUpdate.update_available && onlineUpdate.latest.os_bundle">
                 <button
                   v-if="!confirmOnlineOS"
                   type="button"
-                  :disabled="!onlineUpdate.signature_verified || onlineUpdate.download?.state === 'downloading' || onlineUpdate.download?.state === 'staging'"
+                  :disabled="!onlineUpdate.signature_verified || onlineDownloadActive || onlineUpdate.boot_usb_status === 'update_required'"
+                  :title="onlineUpdate.boot_usb_status === 'update_required' ? 'Update Boot USB first before staging this OS release' : ''"
                   class="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
                   @click="confirmOnlineOS = true"
                 >
@@ -1234,14 +1519,15 @@ onBeforeUnmount(() => {
               </template>
 
               <button
-                v-if="onlineUpdate.boot_usb_update_available && onlineUpdate.latest.boot_usb"
+                v-if="(onlineUpdate.boot_usb_update_available || onlineUpdate.boot_usb_status === 'update_required' || onlineUpdate.boot_usb_status === 'update_available') && onlineUpdate.latest.boot_usb"
                 type="button"
-                :disabled="!onlineUpdate.signature_verified || onlineUpdate.download?.state === 'downloading' || onlineUpdate.download?.state === 'staging'"
+                :disabled="!onlineUpdate.signature_verified || onlineDownloadActive || onlineUpdate.boot_usb_status === 'read_only' || onlineUpdate.boot_usb_status === 'no_boot_usb'"
                 class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-40"
                 @click="downloadAndFlashBootUSB"
               >
                 <Download class="h-3.5 w-3.5" />
-                Download &amp; Update Boot USB (v{{ onlineUpdate.latest.boot_usb.version }})
+                <span v-if="onlineUpdate.boot_usb_status === 'update_required'">Update Boot USB (required: v{{ onlineUpdate.latest.boot_usb.version }})</span>
+                <span v-else>Download &amp; Update Boot USB (v{{ onlineUpdate.latest.boot_usb.version }})</span>
               </button>
             </div>
           </div>
@@ -1250,16 +1536,45 @@ onBeforeUnmount(() => {
         <ABUpdateWorkflow :state="props.state" @refresh="emit('refresh')" />
 
         <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3">
-          <div class="text-sm font-medium text-slate-200">Update Boot USB Image (Local .img)</div>
+          <div class="text-sm font-medium text-slate-200">Update Boot USB Image (Local .img or .img.gz)</div>
           <p class="text-xs text-slate-400">
             Verifies GPT + PUQBOOT partition and refreshes the physical Boot USB drive in-place via <span class="font-mono">puqnas-usb</span>.
           </p>
-          <div v-if="usbErr" class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">{{ usbErr }}</div>
-          <div v-if="usbMsg" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">{{ usbMsg }}</div>
-          <div class="flex flex-wrap items-center gap-3">
+          <div v-if="usbErr" class="mb-1 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs leading-relaxed text-rose-200">{{ usbErr }}</div>
+          <div v-if="usbMsg" class="mb-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs leading-relaxed text-emerald-200">{{ usbMsg }}</div>
+          <div v-if="usbProgress && usbProgress.active" class="space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-medium text-sky-300">{{ usbProgress.stage_label || 'Updating Boot USB...' }}</span>
+              <span class="font-mono text-slate-300">
+                {{ usbProgress.percent }}%
+                <template v-if="usbProgress.total_bytes > 0">
+                  &middot; {{ (usbProgress.written_bytes / (1024 * 1024)).toFixed(1) }} / {{ (usbProgress.total_bytes / (1024 * 1024)).toFixed(1) }} MiB
+                </template>
+                <template v-if="usbProgress.speed_bps > 0">
+                  &middot; {{ (usbProgress.speed_bps / (1024 * 1024)).toFixed(2) }} MB/s
+                </template>
+                <template v-if="usbProgress.eta_sec > 0">
+                  &middot; ETA {{ Math.floor(usbProgress.eta_sec / 60) }}m {{ usbProgress.eta_sec % 60 }}s
+                </template>
+              </span>
+            </div>
+            <div class="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                class="h-full bg-sky-500 transition-all duration-150"
+                :style="{ width: `${usbProgress.stage === 'uploading' || usbProgress.stage === 'flashing' || usbProgress.stage === 'verifying_flash' || usbProgress.stage === 'syncing_metadata' ? Math.max(3, usbProgress.percent) : 100}%` }"
+              />
+            </div>
+            <div class="grid grid-cols-4 gap-1.5 text-[10px] font-medium">
+              <span :class="usbStepIndex >= 0 ? 'text-sky-300' : 'text-slate-500'">1. Upload</span>
+              <span :class="usbStepIndex >= 1 ? 'text-sky-300' : 'text-slate-500'">2. Verify Image</span>
+              <span :class="usbStepIndex >= 2 ? 'text-sky-300' : 'text-slate-500'">3. Write USB</span>
+              <span :class="usbStepIndex >= 3 ? 'text-emerald-300' : 'text-slate-500'">4. Verify &amp; Sync</span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 pt-0.5">
             <input
               type="file"
-              accept=".img"
+              accept=".img,.gz,.img.gz"
               :disabled="usbUpdating"
               class="text-xs text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-200 hover:file:bg-slate-700"
               @change="onUSBFileChange"

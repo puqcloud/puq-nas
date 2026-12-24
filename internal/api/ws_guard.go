@@ -20,6 +20,7 @@ type guardedConn struct {
 	token    string
 	username string
 	cancel   func()
+	check    func()
 }
 
 type sessionConnGuard struct {
@@ -35,6 +36,10 @@ func newSessionConnGuard() *sessionConnGuard {
 }
 
 func (g *sessionConnGuard) Register(token, username string, cancel func()) uint64 {
+	return g.RegisterWithCheck(token, username, cancel, nil)
+}
+
+func (g *sessionConnGuard) RegisterWithCheck(token, username string, cancel, check func()) uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.nextID++
@@ -43,8 +48,23 @@ func (g *sessionConnGuard) Register(token, username string, cancel func()) uint6
 		token:    token,
 		username: username,
 		cancel:   cancel,
+		check:    check,
 	}
 	return id
+}
+
+func (g *sessionConnGuard) RevalidateAll() {
+	g.mu.Lock()
+	checks := make([]func(), 0, len(g.conns))
+	for _, gc := range g.conns {
+		if gc.check != nil {
+			checks = append(checks, gc.check)
+		}
+	}
+	g.mu.Unlock()
+	for _, fn := range checks {
+		go fn()
+	}
 }
 
 func (g *sessionConnGuard) Unregister(id uint64) {
@@ -117,15 +137,28 @@ func (g *Gateway) startSessionWatchdog(token, username, clientIP, requiredApp st
 		})
 	}
 
+	checkOnce := func() {
+		if token == "" || g.systemClient == nil {
+			return
+		}
+		vs := g.systemClient.ValidateSessionInfoWithIP(token, clientIP)
+		if !vs.Authenticated ||
+			vs.MustChangePassword ||
+			(username != "" && vs.Username != username) ||
+			(requiredApp != "" && !vs.IsAdmin && !vs.HasAnyApp(requiredApp)) {
+			triggerRevoke()
+		}
+	}
+
 	var regID uint64
 	if g.connGuard != nil {
-		regID = g.connGuard.Register(token, username, triggerRevoke)
+		regID = g.connGuard.RegisterWithCheck(token, username, triggerRevoke, checkOnce)
 	}
 
 	done := make(chan struct{})
 	if token != "" && g.systemClient != nil {
 		go func() {
-			ticker := time.NewTicker(3 * time.Second)
+			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {

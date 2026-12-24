@@ -30,11 +30,16 @@ type VaultStore interface {
 
 // VersionSnapshot describes currently running OS and Boot USB versions.
 type VersionSnapshot struct {
-	OSVersion      string
-	BootVersion    string
-	RunningSlot    string
-	PendingSlot    string
-	PendingVersion string
+	OSVersion       string
+	MinBootVersion  string
+	BootVersion     string
+	BootUSBVersion  string
+	BootUSBPresent  bool
+	BootUSBReadOnly bool
+	BootUSBDevice   string
+	RunningSlot     string
+	PendingSlot     string
+	PendingVersion  string
 }
 
 // Config holds persisted online update check preferences.
@@ -62,44 +67,64 @@ type Status struct {
 	Latest                 *Manifest         `json:"latest,omitempty"`
 	UpdateAvailable        bool              `json:"update_available"`
 	BootUSBUpdateAvailable bool              `json:"boot_usb_update_available"`
+	BootUSBStatus          string            `json:"boot_usb_status"`
+	BootUSBCurrentVersion  string            `json:"boot_usb_current_version,omitempty"`
+	BootUSBLatestVersion   string            `json:"boot_usb_latest_version,omitempty"`
+	BootUSBMinRequired     string            `json:"boot_usb_min_required,omitempty"`
+	BootUSBReadOnly        bool              `json:"boot_usb_read_only,omitempty"`
+	BootUSBDevice          string            `json:"boot_usb_device,omitempty"`
 	SignatureVerified      bool              `json:"signature_verified"`
 	LastNotifiedVersion    string            `json:"last_notified_version,omitempty"`
+	LastNotifiedBootUSBVer string            `json:"last_notified_boot_usb_version,omitempty"`
 	Download               *DownloadProgress `json:"download,omitempty"`
 }
 
 type persistedState struct {
-	Config              Config    `json:"config"`
-	LastCheckedAt       string    `json:"last_checked_at,omitempty"`
-	LastError           string    `json:"last_error,omitempty"`
-	ETag                string    `json:"etag,omitempty"`
-	Latest              *Manifest `json:"latest,omitempty"`
-	SignatureVerified   bool      `json:"signature_verified"`
-	LastNotifiedVersion string    `json:"last_notified_version,omitempty"`
+	Config                     Config    `json:"config"`
+	LastCheckedAt              string    `json:"last_checked_at,omitempty"`
+	LastError                  string    `json:"last_error,omitempty"`
+	ETag                       string    `json:"etag,omitempty"`
+	Latest                     *Manifest `json:"latest,omitempty"`
+	SignatureVerified          bool      `json:"signature_verified"`
+	LastNotifiedVersion        string    `json:"last_notified_version,omitempty"`
+	LastNotifiedBootUSBVersion string    `json:"last_notified_boot_usb_version,omitempty"`
+}
+
+// FlashProgressDetail reports live Boot USB verification, flashing, and sync progress.
+type FlashProgressDetail struct {
+	Stage        string
+	WrittenBytes int64
+	TotalBytes   int64
+	Percent      int
+	SpeedBps     int64
+	ETASec       int64
 }
 
 // ManagerOptions configures the online update manager.
 type ManagerOptions struct {
-	Vault             VaultStore
-	HTTPClient        *http.Client
-	PublicKeyHex      string
-	NodeIDFn          func() string
-	CurrentVersionsFn func() VersionSnapshot
-	ResolveTempDirFn  func() string
-	StageOSBundleFn   func(bundlePath, origFilename string) error
-	FlashBootUSBFn    func(imgPath string) (string, error)
-	OnNotifyFn        func(version, title, message, details string)
-	OnEventFn         func(payload any)
-	NowFn             func() time.Time
+	Vault                    VaultStore
+	HTTPClient               *http.Client
+	PublicKeyHex             string
+	NodeIDFn                 func() string
+	CurrentVersionsFn        func() VersionSnapshot
+	ResolveTempDirFn         func() string
+	StageOSBundleFn          func(bundlePath, origFilename string) error
+	FlashBootUSBFn           func(imgPath string) (string, error)
+	FlashBootUSBWithProgress func(imgPath string, onStage func(string)) (string, error)
+	FlashBootUSBDetailed     func(imgPath string, onProgress func(FlashProgressDetail)) (string, error)
+	OnNotifyFn               func(version, title, message, details string)
+	OnEventFn                func(payload any)
+	NowFn                    func() time.Time
 }
 
 // Manager coordinates manual-only GitHub Release checks, notifications, and downloads.
 type Manager struct {
-	mu      sync.Mutex
-	opts    ManagerOptions
-	state   persistedState
-	dl      *DownloadProgress
+	mu       sync.Mutex
+	opts     ManagerOptions
+	state    persistedState
+	dl       *DownloadProgress
 	dlCancel context.CancelFunc
-	loaded  bool
+	loaded   bool
 }
 
 // NewManager creates an online update Manager.
@@ -200,17 +225,47 @@ func (m *Manager) buildStatusLocked() Status {
 	var latestCopy *Manifest
 	updateAvail := false
 	bootAvail := false
+	bootRequired := false
+	bootCurrent := strings.TrimSpace(vers.BootUSBVersion)
+	if bootCurrent == "" {
+		bootCurrent = strings.TrimSpace(vers.BootVersion)
+	}
+	bootLatest := ""
 	if m.state.Latest != nil {
 		cp := *m.state.Latest
 		latestCopy = &cp
 		if vers.OSVersion != "" && CompareSemVer(cp.Version, vers.OSVersion) > 0 {
 			updateAvail = true
 		}
-		if cp.BootUSB != nil && cp.BootUSB.Version != "" && vers.BootVersion != "" &&
-			CompareSemVer(cp.BootUSB.Version, vers.BootVersion) > 0 {
-			bootAvail = true
+		if cp.BootUSB != nil {
+			bootLatest = strings.TrimSpace(cp.BootUSB.Version)
+			if bootLatest != "" && bootCurrent != "" && CompareSemVer(bootLatest, bootCurrent) > 0 {
+				bootAvail = true
+			}
 		}
 	}
+	effectiveMinBoot := strings.TrimSpace(vers.MinBootVersion)
+	if m.state.Latest != nil && strings.TrimSpace(m.state.Latest.MinBootVersion) != "" {
+		latMin := strings.TrimSpace(m.state.Latest.MinBootVersion)
+		if effectiveMinBoot == "" || CompareSemVer(latMin, effectiveMinBoot) > 0 {
+			effectiveMinBoot = latMin
+		}
+	}
+	if effectiveMinBoot != "" && bootCurrent != "" && CompareSemVer(bootCurrent, effectiveMinBoot) < 0 {
+		bootRequired = true
+	}
+	bootStatus := "up_to_date"
+	switch {
+	case !vers.BootUSBPresent:
+		bootStatus = "no_boot_usb"
+	case bootRequired:
+		bootStatus = "update_required"
+	case vers.BootUSBReadOnly:
+		bootStatus = "read_only"
+	case bootAvail:
+		bootStatus = "update_available"
+	}
+	bootUpdateAvailable := bootAvail || bootRequired
 	var dlCopy *DownloadProgress
 	if m.dl != nil {
 		cp := *m.dl
@@ -224,7 +279,7 @@ func (m *Manager) buildStatusLocked() Status {
 		PolicyNotice:           PolicyNotice,
 		Config:                 m.state.Config,
 		CurrentOSVersion:       vers.OSVersion,
-		CurrentBootVersion:     vers.BootVersion,
+		CurrentBootVersion:     bootCurrent,
 		RunningSlot:            vers.RunningSlot,
 		PendingSlot:            vers.PendingSlot,
 		PendingVersion:         vers.PendingVersion,
@@ -234,9 +289,16 @@ func (m *Manager) buildStatusLocked() Status {
 		ETag:                   m.state.ETag,
 		Latest:                 latestCopy,
 		UpdateAvailable:        updateAvail,
-		BootUSBUpdateAvailable: bootAvail,
+		BootUSBUpdateAvailable: bootUpdateAvailable,
+		BootUSBStatus:          bootStatus,
+		BootUSBCurrentVersion:  bootCurrent,
+		BootUSBLatestVersion:   bootLatest,
+		BootUSBMinRequired:     effectiveMinBoot,
+		BootUSBReadOnly:        vers.BootUSBReadOnly,
+		BootUSBDevice:          vers.BootUSBDevice,
 		SignatureVerified:      m.state.SignatureVerified,
 		LastNotifiedVersion:    m.state.LastNotifiedVersion,
+		LastNotifiedBootUSBVer: m.state.LastNotifiedBootUSBVersion,
 		Download:               dlCopy,
 	}
 }
@@ -349,23 +411,61 @@ func (m *Manager) CheckNow(ctx context.Context, trigger string) (Status, error) 
 	}
 
 	st := m.buildStatusLocked()
-	var notifyVer, notifyTitle, notifyMsg, notifyDetails string
+	type pendingNotify struct {
+		version, title, message, details string
+	}
+	var notifications []pendingNotify
 	if st.UpdateAvailable && manifest.Version != m.state.LastNotifiedVersion {
 		m.state.LastNotifiedVersion = manifest.Version
-		notifyVer = manifest.Version
-		notifyTitle = fmt.Sprintf("PUQ-NAS OS %s Available", manifest.Version)
-		notifyMsg = fmt.Sprintf("A new PUQ-NAS OS release (%s) is available for manual review and installation.", manifest.Version)
-		notifyDetails = manifest.Changelog
+		notifications = append(notifications, pendingNotify{
+			version: manifest.Version,
+			title:   fmt.Sprintf("PUQ-NAS OS %s Available", manifest.Version),
+			message: fmt.Sprintf("A new PUQ-NAS OS release (%s) is available for manual review and installation.", manifest.Version),
+			details: manifest.Changelog,
+		})
+	}
+	bootLatest := ""
+	if manifest.BootUSB != nil {
+		bootLatest = strings.TrimSpace(manifest.BootUSB.Version)
+	}
+	if bootLatest != "" && st.BootUSBUpdateAvailable && bootLatest != m.state.LastNotifiedBootUSBVersion {
+		m.state.LastNotifiedBootUSBVersion = bootLatest
+		title := fmt.Sprintf("PUQ-NAS Boot USB %s Available", bootLatest)
+		message := fmt.Sprintf("A new Boot USB image (%s) is available to download and flash from Update & Restore.", bootLatest)
+		if st.BootUSBStatus == "update_required" {
+			title = "PUQ-NAS Boot USB Update Required"
+			message = fmt.Sprintf("The attached Boot USB (v%s) is older than the minimum required v%s. Update it from Update & Restore.", st.BootUSBCurrentVersion, st.BootUSBMinRequired)
+		}
+		if st.BootUSBStatus == "read_only" {
+			message = fmt.Sprintf("Boot USB v%s is attached as read-only media; update to v%s requires a writable Boot USB device.", st.BootUSBCurrentVersion, bootLatest)
+		}
+		notifications = append(notifications, pendingNotify{
+			version: bootLatest,
+			title:   title,
+			message: message,
+			details: manifest.Changelog,
+		})
 	}
 	_ = m.saveLocked()
 	st = m.buildStatusLocked()
 	m.mu.Unlock()
 
-	if notifyVer != "" && m.opts.OnNotifyFn != nil {
-		m.opts.OnNotifyFn(notifyVer, notifyTitle, notifyMsg, notifyDetails)
+	if m.opts.OnNotifyFn != nil {
+		for _, n := range notifications {
+			m.opts.OnNotifyFn(n.version, n.title, n.message, n.details)
+		}
 	}
 	m.emitEvent(st)
 	return st, nil
+}
+
+func isDownloadActiveState(state string) bool {
+	switch state {
+	case "downloading", "verifying", "decompressing", "staging", "verifying_image", "flashing", "verifying_flash", "syncing_metadata":
+		return true
+	default:
+		return false
+	}
 }
 
 // StartOSDownloadAndStage downloads the latest OS bundle to temp storage and stages it into the inactive A/B slot.
@@ -375,7 +475,7 @@ func (m *Manager) StartOSDownloadAndStage(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	if m.dl != nil && (m.dl.State == "downloading" || m.dl.State == "verifying" || m.dl.State == "staging") {
+	if m.dl != nil && isDownloadActiveState(m.dl.State) {
 		m.mu.Unlock()
 		return errors.New("an online update download is already in progress")
 	}
@@ -444,7 +544,7 @@ func (m *Manager) StartBootUSBDownloadAndFlash(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	if m.dl != nil && (m.dl.State == "downloading" || m.dl.State == "verifying" || m.dl.State == "staging") {
+	if m.dl != nil && isDownloadActiveState(m.dl.State) {
 		m.mu.Unlock()
 		return errors.New("an online update download is already in progress")
 	}
@@ -456,6 +556,17 @@ func (m *Manager) StartBootUSBDownloadAndFlash(ctx context.Context) error {
 	if strings.TrimSpace(asset.URL) == "" {
 		m.mu.Unlock()
 		return errors.New("manifest Boot USB URL is empty")
+	}
+	if m.opts.CurrentVersionsFn != nil {
+		vers := m.opts.CurrentVersionsFn()
+		if !vers.BootUSBPresent && strings.TrimSpace(vers.BootUSBDevice) == "" {
+			m.mu.Unlock()
+			return errors.New("no attached Boot USB device detected")
+		}
+		if vers.BootUSBReadOnly {
+			m.mu.Unlock()
+			return errors.New("Boot USB is read-only media and cannot be flashed in-place")
+		}
 	}
 
 	dlCtx, cancel := context.WithCancel(context.Background())
@@ -474,48 +585,193 @@ func (m *Manager) StartBootUSBDownloadAndFlash(ctx context.Context) error {
 
 	go func() {
 		defer cancel()
+		err := m.executeBootUSBDownloadAndFlash(dlCtx, "boot_usb", asset)
+		m.finishProgress("boot_usb", asset.Filename, err)
+	}()
+
+	return nil
+}
+
+// StartCombinedOSAndBootUSBUpdate updates the attached Boot USB (when an update is available/required)
+// and then downloads and stages the OS bundle into the inactive A/B slot.
+func (m *Manager) StartCombinedOSAndBootUSBUpdate(ctx context.Context) error {
+	m.mu.Lock()
+	if err := m.loadLocked(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if m.dl != nil && isDownloadActiveState(m.dl.State) {
+		m.mu.Unlock()
+		return errors.New("an online update download is already in progress")
+	}
+	if m.state.Latest == nil || m.state.Latest.OSBundle == nil {
+		m.mu.Unlock()
+		return errors.New("no release manifest with an OS bundle has been fetched yet")
+	}
+	osAsset := *m.state.Latest.OSBundle
+	if strings.TrimSpace(osAsset.URL) == "" {
+		m.mu.Unlock()
+		return errors.New("manifest OS bundle URL is empty")
+	}
+	st := m.buildStatusLocked()
+	needUSB := st.BootUSBUpdateAvailable && m.state.Latest.BootUSB != nil && strings.TrimSpace(m.state.Latest.BootUSB.URL) != ""
+	var usbAsset AssetInfo
+	if needUSB {
+		usbAsset = *m.state.Latest.BootUSB
+		if m.opts.CurrentVersionsFn != nil {
+			vers := m.opts.CurrentVersionsFn()
+			if !vers.BootUSBPresent && strings.TrimSpace(vers.BootUSBDevice) == "" {
+				m.mu.Unlock()
+				return errors.New("no attached Boot USB device detected")
+			}
+			if vers.BootUSBReadOnly {
+				m.mu.Unlock()
+				return errors.New("Boot USB is read-only media and cannot be flashed in-place")
+			}
+		}
+	}
+
+	dlCtx, cancel := context.WithCancel(context.Background())
+	m.dlCancel = cancel
+	nowISO := m.opts.NowFn().UTC().Format(time.RFC3339)
+	if needUSB {
+		m.dl = &DownloadProgress{
+			Operation:  "combined_boot_usb",
+			State:      "downloading",
+			Filename:   usbAsset.Filename,
+			TotalBytes: usbAsset.SizeBytes,
+			StartedAt:  nowISO,
+			UpdatedAt:  nowISO,
+		}
+	} else {
+		m.dl = &DownloadProgress{
+			Operation:  "combined_os_bundle",
+			State:      "downloading",
+			Filename:   osAsset.Filename,
+			TotalBytes: osAsset.SizeBytes,
+			StartedAt:  nowISO,
+			UpdatedAt:  nowISO,
+		}
+	}
+	m.mu.Unlock()
+	m.emitEvent(m.Status())
+
+	go func() {
+		defer cancel()
+		if needUSB {
+			if err := m.executeBootUSBDownloadAndFlash(dlCtx, "combined_boot_usb", usbAsset); err != nil {
+				m.finishProgress("combined_boot_usb", usbAsset.Filename, err)
+				return
+			}
+		}
+
 		tmpDir := "/tmp/puqnas-update"
 		if m.opts.ResolveTempDirFn != nil {
 			if d := strings.TrimSpace(m.opts.ResolveTempDirFn()); d != "" {
 				tmpDir = filepath.Join(d, "puqnas-online-update")
 			}
 		}
-		dstPath := filepath.Join(tmpDir, filepath.Base(asset.Filename))
-		err := DownloadResumable(dlCtx, m.opts.HTTPClient, asset.URL, dstPath, asset.SizeBytes, asset.SHA256, func(p DownloadProgress) {
-			p.Operation = "boot_usb"
+		osDstPath := filepath.Join(tmpDir, filepath.Base(osAsset.Filename))
+		err := DownloadResumable(dlCtx, m.opts.HTTPClient, osAsset.URL, osDstPath, osAsset.SizeBytes, osAsset.SHA256, func(p DownloadProgress) {
+			p.Operation = "combined_os_bundle"
 			m.setProgress(&p)
 		})
 		if err != nil {
-			m.finishProgress("boot_usb", asset.Filename, err)
+			m.finishProgress("combined_os_bundle", osAsset.Filename, err)
 			return
 		}
-		defer os.Remove(dstPath)
+		defer os.Remove(osDstPath)
 
-		imgPath := dstPath
-		if strings.HasSuffix(strings.ToLower(dstPath), ".gz") {
-			m.setStageState("boot_usb", asset.Filename, "staging", asset.SizeBytes)
-			unpacked := strings.TrimSuffix(dstPath, ".gz")
-			if err := gunzipFile(dstPath, unpacked); err != nil {
-				m.finishProgress("boot_usb", asset.Filename, fmt.Errorf("decompress Boot USB image: %w", err))
-				return
-			}
-			defer os.Remove(unpacked)
-			imgPath = unpacked
-		}
-
-		m.setStageState("boot_usb", asset.Filename, "staging", asset.SizeBytes)
-		if m.opts.FlashBootUSBFn == nil {
-			m.finishProgress("boot_usb", asset.Filename, errors.New("Boot USB flash callback is not configured"))
+		m.setStageState("combined_os_bundle", osAsset.Filename, "staging", osAsset.SizeBytes)
+		if m.opts.StageOSBundleFn == nil {
+			m.finishProgress("combined_os_bundle", osAsset.Filename, errors.New("OS staging callback is not configured"))
 			return
 		}
-		if _, err := m.opts.FlashBootUSBFn(imgPath); err != nil {
-			m.finishProgress("boot_usb", asset.Filename, err)
+		if err := m.opts.StageOSBundleFn(osDstPath, osAsset.Filename); err != nil {
+			m.finishProgress("combined_os_bundle", osAsset.Filename, err)
 			return
 		}
-		m.finishProgress("boot_usb", asset.Filename, nil)
+		m.finishProgress("combined_os_bundle", osAsset.Filename, nil)
 	}()
 
 	return nil
+}
+
+func (m *Manager) executeBootUSBDownloadAndFlash(dlCtx context.Context, opName string, asset AssetInfo) error {
+	tmpDir := "/tmp/puqnas-update"
+	if m.opts.ResolveTempDirFn != nil {
+		if d := strings.TrimSpace(m.opts.ResolveTempDirFn()); d != "" {
+			tmpDir = filepath.Join(d, "puqnas-online-update")
+		}
+	}
+	dstPath := filepath.Join(tmpDir, filepath.Base(asset.Filename))
+	err := DownloadResumable(dlCtx, m.opts.HTTPClient, asset.URL, dstPath, asset.SizeBytes, asset.SHA256, func(p DownloadProgress) {
+		p.Operation = opName
+		m.setProgress(&p)
+	})
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dstPath)
+
+	imgPath := dstPath
+	if strings.HasSuffix(strings.ToLower(dstPath), ".gz") {
+		m.setStageState(opName, asset.Filename, "decompressing", asset.SizeBytes)
+		unpacked := strings.TrimSuffix(dstPath, ".gz")
+		if err := gunzipFile(dstPath, unpacked); err != nil {
+			return fmt.Errorf("decompress Boot USB image: %w", err)
+		}
+		defer os.Remove(unpacked)
+		imgPath = unpacked
+	}
+
+	m.setStageState(opName, asset.Filename, "verifying_image", asset.SizeBytes)
+	switch {
+	case m.opts.FlashBootUSBDetailed != nil:
+		_, err = m.opts.FlashBootUSBDetailed(imgPath, func(d FlashProgressDetail) {
+			if d.Stage == "" {
+				return
+			}
+			if d.Stage == "flashing" && d.TotalBytes > 0 {
+				started := m.opts.NowFn().UTC().Format(time.RFC3339)
+				m.mu.Lock()
+				if m.dl != nil && m.dl.StartedAt != "" {
+					started = m.dl.StartedAt
+				}
+				m.mu.Unlock()
+				m.setProgress(&DownloadProgress{
+					Operation:       opName,
+					State:           "flashing",
+					Filename:        asset.Filename,
+					DownloadedBytes: d.WrittenBytes,
+					TotalBytes:      d.TotalBytes,
+					Percent:         d.Percent,
+					SpeedBps:        d.SpeedBps,
+					ETASec:          d.ETASec,
+					StartedAt:       started,
+					UpdatedAt:       m.opts.NowFn().UTC().Format(time.RFC3339),
+				})
+				return
+			}
+			m.setStageState(opName, asset.Filename, d.Stage, asset.SizeBytes)
+		})
+		return err
+	case m.opts.FlashBootUSBWithProgress != nil:
+		_, err = m.opts.FlashBootUSBWithProgress(imgPath, func(stage string) {
+			if stage != "" {
+				m.setStageState(opName, asset.Filename, stage, asset.SizeBytes)
+			}
+		})
+		return err
+	case m.opts.FlashBootUSBFn != nil:
+		if _, err := m.opts.FlashBootUSBFn(imgPath); err != nil {
+			return err
+		}
+		m.setStageState(opName, asset.Filename, "verifying_flash", asset.SizeBytes)
+		return nil
+	default:
+		return errors.New("Boot USB flash callback is not configured")
+	}
 }
 
 // CancelDownload aborts an active online update download.
@@ -533,7 +789,7 @@ func (m *Manager) CancelDownload() bool {
 // ClearDownloadStatus clears finished/failed download telemetry and notifies listeners.
 func (m *Manager) ClearDownloadStatus() {
 	m.mu.Lock()
-	if m.dl != nil && (m.dl.State == "downloading" || m.dl.State == "verifying" || m.dl.State == "staging") {
+	if m.dl != nil && isDownloadActiveState(m.dl.State) {
 		m.mu.Unlock()
 		return
 	}

@@ -46,23 +46,43 @@ func main() {
 	go func() {
 		defer srv.SetStartupStatus(false, "")
 		backoff := 2 * time.Second
-		for attempt := 0; ; attempt++ {
-			if bootCtx.Err() != nil {
+		lastErrMsg := ""
+		attempt := 0
+		for bootCtx.Err() == nil && !mgr.IsShuttingDown() {
+			if mgr.EngineStatus(bootCtx).State == "running" {
+				srv.SetStartupStatus(false, "")
+				backoff = 2 * time.Second
+				lastErrMsg = ""
+				attempt = 0
+				select {
+				case <-bootCtx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
+				continue
+			}
+
+			err := mgr.Bootstrap(bootCtx)
+			if bootCtx.Err() != nil || mgr.IsShuttingDown() {
 				return
 			}
-			ctx, cancel := context.WithTimeout(bootCtx, 45*time.Second)
-			err := mgr.Bootstrap(ctx)
-			cancel()
 			if err == nil {
-				return
+				srv.SetStartupStatus(false, "")
+				backoff = 2 * time.Second
+				lastErrMsg = ""
+				attempt = 0
+				continue
 			}
-			if bootCtx.Err() != nil {
-				return
+
+			errMsg := err.Error()
+			if errMsg != lastErrMsg || attempt%5 == 0 {
+				log.Printf("puqnas-apps bootstrap attempt %d: %v", attempt+1, err)
+				lastErrMsg = errMsg
 			}
-			log.Printf("puqnas-apps bootstrap attempt %d: %v", attempt+1, err)
+			attempt++
 			if attempt >= 2 {
 				// After initial transient retries, do not hold the global startup banner indefinitely,
-				// while continuing background reconciliation until storage is ready.
+				// while continuing background supervision until storage is ready.
 				srv.SetStartupStatus(false, "")
 			}
 			select {
@@ -70,10 +90,10 @@ func main() {
 				return
 			case <-time.After(backoff):
 			}
-			if backoff < 15*time.Second {
+			if backoff < 10*time.Second {
 				backoff *= 2
-				if backoff > 15*time.Second {
-					backoff = 15 * time.Second
+				if backoff > 10*time.Second {
+					backoff = 10 * time.Second
 				}
 			}
 		}
@@ -83,6 +103,7 @@ func main() {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	apps.AttachUnixPeerCredConnContext(httpSrv)
 
 	ln, err := svc.ListenUnix(*sock, 0o660)
 	if err != nil {

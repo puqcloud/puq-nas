@@ -1041,6 +1041,13 @@ func (m *Manager) is2FAEnforcedForUserLocked(user *UserRecord, iu *IdentityUser)
 	}
 }
 
+func trusted2FASecretMaterial(iu *IdentityUser) string {
+	if iu == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", iu.TwoFASecret, iu.Trusted2FAGen)
+}
+
 // BuildTrusted2FATokenForUser issues a trusted-device 2FA token if username has 2FA enabled.
 func (m *Manager) BuildTrusted2FATokenForUser(username string) (string, bool) {
 	_ = m.ensureIdentityLoaded()
@@ -1050,7 +1057,7 @@ func (m *Manager) BuildTrusted2FATokenForUser(username string) (string, bool) {
 	if iu == nil || !iu.TwoFAEnabled || iu.TwoFASecret == "" {
 		return "", false
 	}
-	return m.BuildTrusted2FAToken(iu.Username, iu.TwoFASecret), true
+	return m.BuildTrusted2FAToken(iu.Username, trusted2FASecretMaterial(iu)), true
 }
 
 // BuildTrusted2FAToken computes a signed cookie token allowing a user to skip 2FA on a trusted device.

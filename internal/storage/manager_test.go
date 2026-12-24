@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/puqcloud/puq-nas/internal/runtime"
@@ -60,6 +61,18 @@ System,DUP: Size:16777216, Used:16384 (0.10%)
 	if st != "degraded" {
 		t.Fatalf("expected degraded status, got %s", st)
 	}
+	stMD1Warn, msgMD1Warn := evaluateStorageHealth([]system.MDArrayInfo{{Name: "md0", SyncStatus: "[4/4] [UUUU]"}, {Name: "md1", SyncStatus: "[4/2] [U__U]"}}, nil, nil, nil, false)
+	if stMD1Warn != "warning" || !strings.Contains(msgMD1Warn, "md1") {
+		t.Fatalf("expected md1 degraded to yield warning naming md1, got %s (%s)", stMD1Warn, msgMD1Warn)
+	}
+	stMD1Resync, _ := evaluateStorageHealth([]system.MDArrayInfo{{Name: "md0", SyncStatus: "[4/4] [UUUU]"}, {Name: "md1", SyncStatus: "[4/2] [U__U]", SyncAction: "recover"}}, nil, nil, nil, false)
+	if stMD1Resync != "syncing" {
+		t.Fatalf("expected md1 active recover to yield syncing, got %s", stMD1Resync)
+	}
+	stMD0Deg, msgMD0Deg := evaluateStorageHealth([]system.MDArrayInfo{{Name: "md0", SyncStatus: "[4/3] [UUU_]"}, {Name: "md1", SyncStatus: "[4/4] [UUUU]"}}, nil, nil, nil, false)
+	if stMD0Deg != "degraded" || !strings.Contains(msgMD0Deg, "md0") {
+		t.Fatalf("expected md0 degraded to yield degraded naming md0, got %s (%s)", stMD0Deg, msgMD0Deg)
+	}
 	stSync, _ := evaluateStorageHealth([]system.MDArrayInfo{{Name: "md0", SyncStatus: "[7/6] [UUUUUU_]"}}, nil, nil, nil, true)
 	if stSync != "syncing" {
 		t.Fatalf("expected syncing status during active system sync, got %s", stSync)
@@ -79,6 +92,13 @@ System,DUP: Size:16777216, Used:16384 (0.10%)
 	pf := mgr.PowerPreflight()
 	if !pf.CanPowerAction || len(pf.CriticalTasks) != 0 {
 		t.Fatalf("expected idle power preflight to allow action, got %+v", pf)
+	}
+	// Verify foreign probe cache remains race-safe when invalidated concurrently.
+	mgr.InvalidateForeignProbeCache()
+	_ = mgr.discoverForeignVolumesCached(nil, map[string]PoolRecord{}, map[string]bool{}, map[string]ForeignVolume{})
+	fbOpts := btrfsMountFallbackOptions("noatime", 30, false)
+	if len(fbOpts) < 4 || !strings.Contains(fbOpts[1], "degraded,") {
+		t.Fatalf("expected degraded fallback mount option, got %+v", fbOpts)
 	}
 }
 

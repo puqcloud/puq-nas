@@ -45,7 +45,7 @@ func (s *Server) handleSystemTerminalSNMPPut(w http.ResponseWriter, r *http.Requ
 	}
 	st, err := s.runtime.SaveTerminalSNMPConfig(req.TerminalSNMPConfig)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeValidationOrBadRequest(w, err)
 		return
 	}
 	if s.notifications != nil && (req.RootSSHKeyLogin != prevSt.Config.RootSSHKeyLogin || req.SSHDisablePasswordAuth != prevSt.Config.SSHDisablePasswordAuth) {

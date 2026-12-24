@@ -223,3 +223,85 @@ func TestWebhookSSRFProtection(t *testing.T) {
 		}
 	}
 }
+
+func TestNotificationSettingsValidationHardening(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	badMutators := []struct {
+		name  string
+		field string
+		mut   func(*NotificationSettings)
+	}{
+		{"port_zero", "email.smtp_port", func(s *NotificationSettings) { s.Email.SMTPPort = 0 }},
+		{"port_negative", "email.smtp_port", func(s *NotificationSettings) { s.Email.SMTPPort = -25 }},
+		{"port_too_large", "email.smtp_port", func(s *NotificationSettings) { s.Email.SMTPPort = 70000 }},
+		{"smtp_server_crlf", "email.smtp_server", func(s *NotificationSettings) { s.Email.SMTPServer = "smtp.example.com\r\nBcc: a@b.com" }},
+		{"smtp_server_spaces", "email.smtp_server", func(s *NotificationSettings) { s.Email.SMTPServer = "smtp example com" }},
+		{"sender_email_bad", "email.sender_email", func(s *NotificationSettings) { s.Email.SenderEmail = "not-an-email" }},
+		{"sender_email_crlf", "email.sender_email", func(s *NotificationSettings) { s.Email.SenderEmail = "nas@example.com\r\nBcc: a@b.com" }},
+		{"sender_name_crlf", "email.sender_name", func(s *NotificationSettings) { s.Email.SenderName = "PUQ\r\nX-Injected: 1" }},
+		{"subject_prefix_crlf", "email.subject_prefix", func(s *NotificationSettings) { s.Email.SubjectPrefix = "[PUQ]\r\nX-Injected: 1" }},
+		{"recipient_bad", "email.recipients", func(s *NotificationSettings) {
+			s.Email.Recipients = []EmailRecipientProfile{{ID: "r1", Email: "bad-addr", RuleID: "rule-all", Enabled: true}}
+		}},
+		{"webhook_method_get", "webhooks.method", func(s *NotificationSettings) {
+			s.Webhooks = []WebhookConfig{{ID: "w1", Name: "wh", URL: "https://hooks.example.com/1", Method: "GET", RuleID: "rule-all"}}
+		}},
+		{"webhook_header_crlf", "webhooks.headers", func(s *NotificationSettings) {
+			s.Webhooks = []WebhookConfig{{ID: "w1", Name: "wh", URL: "https://hooks.example.com/1", Method: "POST", Headers: map[string]string{"X-Test": "ok\r\nEvil: 1"}, RuleID: "rule-all"}}
+		}},
+		{"webhook_header_bad_name", "webhooks.headers", func(s *NotificationSettings) {
+			s.Webhooks = []WebhookConfig{{ID: "w1", Name: "wh", URL: "https://hooks.example.com/1", Method: "POST", Headers: map[string]string{"Bad Header": "ok"}, RuleID: "rule-all"}}
+		}},
+		{"webhook_private_ip", "webhooks.url", func(s *NotificationSettings) {
+			s.Webhooks = []WebhookConfig{{ID: "w1", Name: "wh", URL: "http://192.168.1.10/hook", Method: "POST", RuleID: "rule-all"}}
+		}},
+	}
+	SetAllowLoopbackWebhookForTest(false)
+	for _, tc := range badMutators {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultNotificationSettings()
+			tc.mut(&cfg)
+			_, err := store.UpdateSettings(cfg)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			var fe *FieldValidationError
+			if !errors.As(err, &fe) || fe.Field != tc.field {
+				t.Fatalf("expected FieldValidationError field=%q, got %T (%v)", tc.field, err, err)
+			}
+		})
+	}
+
+	// Valid Display Name <addr>, multi-recipient, IDN domain, and IPv6 SMTP server pass.
+	okCfg := DefaultNotificationSettings()
+	okCfg.Email.SenderEnabled = true
+	okCfg.Email.SMTPServer = "[2001:db8::1]"
+	okCfg.Email.SMTPPort = 587
+	okCfg.Email.SenderEmail = "PUQ NAS <nas@bücher.example>"
+	okCfg.Email.Recipients = []EmailRecipientProfile{
+		{ID: "r1", Email: "Ops Team <ops@example.com>; sec@example.org", RuleID: "rule-all", Enabled: true},
+	}
+	okCfg.Webhooks = []WebhookConfig{
+		{ID: "w1", Name: "Hook", URL: "https://hooks.example.com/notify", Method: "PUT", Headers: map[string]string{"X-Custom-Token": "abc123"}, RuleID: "rule-all", Enabled: true},
+	}
+	if _, err := store.UpdateSettings(okCfg); err != nil {
+		t.Fatalf("expected valid notification settings to pass: %v", err)
+	}
+	addrs := ExtractEnvelopeEmails("Ops Team <ops@example.com>; sec@example.org")
+	if len(addrs) != 2 || addrs[0] != "ops@example.com" || addrs[1] != "sec@example.org" {
+		t.Fatalf("unexpected ExtractEnvelopeEmails result: %v", addrs)
+	}
+
+	// Legacy persisted settings with smtp_port=0 migrate on load without failing.
+	vault := &memVault{files: map[string][]byte{
+		settingsVaultFile: []byte(`{"email":{"smtp_port":0,"smtp_server":"smtp.example.com","sender_email":"nas@example.com"}}`),
+	}}
+	reloaded := NewStore(vault, nil)
+	if err := reloaded.LoadFromVault(); err != nil {
+		t.Fatalf("LoadFromVault failed on legacy settings: %v", err)
+	}
+	if reloaded.GetSettings().Email.SMTPPort != 587 {
+		t.Fatalf("expected migrated smtp_port 587, got %d", reloaded.GetSettings().Email.SMTPPort)
+	}
+}

@@ -19,6 +19,7 @@ import {
 import ActionButton from '../components/ActionButton.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type { LogCenterEntry, LogOverview } from '../desktop/types'
 
 const emit = defineEmits<{
@@ -31,7 +32,10 @@ const entries = ref<LogCenterEntry[]>([])
 const sources = ref<string[]>([])
 const totalMatches = ref(0)
 const loading = ref(true)
+const refreshing = ref(false)
+const syncing = ref(false)
 const err = ref('')
+let activeFetchSeq = 0
 
 const activeCategory = ref<string>('all')
 const activeSource = ref<string>('')
@@ -93,7 +97,9 @@ function levelClass(lvl: string): string {
 }
 
 async function fetchAll(quiet = false) {
-  if (!quiet) loading.value = true
+  const seq = ++activeFetchSeq
+  if (!quiet && overview.value === null) loading.value = true
+  refreshing.value = true
   err.value = ''
   try {
     const qs = new URLSearchParams({
@@ -106,8 +112,8 @@ async function fetchAll(quiet = false) {
     if (includeArchived.value) qs.set('include_archived', 'true')
 
     const [ovRes, entRes] = await Promise.all([
-      fetch('/api/v1/logs/overview', { cache: 'no-store' }),
-      fetch(`/api/v1/logs/entries?${qs.toString()}`, { cache: 'no-store' }),
+      fetchWithTimeout('/api/v1/logs/overview', { cache: 'no-store' }, 8000),
+      fetchWithTimeout(`/api/v1/logs/entries?${qs.toString()}`, { cache: 'no-store' }, 8000),
     ])
     const ovJson = (await ovRes.json()) as LogOverview & { error?: string }
     const entJson = (await entRes.json()) as {
@@ -116,6 +122,7 @@ async function fetchAll(quiet = false) {
       sources: string[]
       error?: string
     }
+    if (seq !== activeFetchSeq) return
     if (!ovRes.ok) throw new Error(ovJson.error || `Overview HTTP ${ovRes.status}`)
     if (!entRes.ok) throw new Error(entJson.error || `Entries HTTP ${entRes.status}`)
 
@@ -124,9 +131,28 @@ async function fetchAll(quiet = false) {
     totalMatches.value = entJson.total ?? entries.value.length
     sources.value = entJson.sources ?? []
   } catch (e) {
-    err.value = e instanceof Error ? e.message : 'Failed to load logs'
+    if (seq === activeFetchSeq) {
+      err.value = e instanceof Error ? e.message : 'Failed to load logs'
+    }
   } finally {
-    if (!quiet) loading.value = false
+    if (seq === activeFetchSeq) {
+      loading.value = false
+      refreshing.value = false
+    }
+  }
+}
+
+async function syncNow() {
+  if (syncing.value) return
+  syncing.value = true
+  err.value = ''
+  try {
+    await fetchWithTimeout('/api/v1/logs/sync', { method: 'POST' }, 8000)
+    await fetchAll(true)
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : 'Failed to synchronize logs'
+  } finally {
+    syncing.value = false
   }
 }
 
@@ -173,7 +199,7 @@ watch(autoRefresh, (enabled) => {
   if (enabled) {
     refreshTimer = window.setInterval(() => {
       void fetchAll(true)
-    }, 3000)
+    }, 4000)
   }
 })
 
@@ -233,7 +259,7 @@ onBeforeUnmount(() => {
           <input v-model="autoRefresh" type="checkbox" class="rounded" />
           <span>Auto-refresh</span>
         </label>
-        <ActionButton size="xs" :loading="loading" @click="fetchAll()">
+        <ActionButton size="xs" :loading="syncing || refreshing" @click="syncNow()">
           <RefreshCw class="h-3.5 w-3.5" />
           Refresh
         </ActionButton>
@@ -317,7 +343,7 @@ onBeforeUnmount(() => {
 
       <!-- Main Log Table -->
       <main class="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        <WindowLoaderOverlay :loading="loading" label="Querying centralized logs..." />
+        <WindowLoaderOverlay :loading="loading && overview === null" label="Querying centralized logs..." />
 
         <div
           v-if="overview?.fallback_active || overview?.storage_warning"
@@ -394,6 +420,7 @@ onBeforeUnmount(() => {
       <span v-if="overview" class="flex items-center gap-2">
         <ShieldCheck v-if="overview.configured" class="h-3.5 w-3.5 text-emerald-400" />
         <span>{{ overview.configured ? `@puq-logs on ${overview.volume_name || overview.volume_id}` : 'Volatile /var/log/puqnas' }}</span>
+        <span v-if="overview.last_sync_at" class="text-slate-500">· Synced {{ overview.last_sync_at }}</span>
         <span v-if="overview.settings.syslog.enabled" class="text-sky-400">· Syslog → {{ overview.settings.syslog.host }}:{{ overview.settings.syslog.port }}</span>
       </span>
     </div>

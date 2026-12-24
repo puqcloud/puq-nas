@@ -3,6 +3,8 @@
 package update
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,8 +16,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type memVault struct {
@@ -237,5 +241,419 @@ func TestManagerCheckNowDeduplicatesNotifications(t *testing.T) {
 	}
 	if !st2.UpdateAvailable || notifyCount != 1 {
 		t.Fatalf("expected deduplicated notification count=1, got %d", notifyCount)
+	}
+}
+
+func TestBootUSBStatusComputation(t *testing.T) {
+	cases := []struct {
+		name           string
+		vers           VersionSnapshot
+		latestBoot     string
+		wantStatus     string
+		wantUpdate     bool
+		wantCurrent    string
+		wantMinRequire string
+	}{
+		{
+			name:        "no-boot-usb",
+			vers:        VersionSnapshot{OSVersion: "0.13.0", BootVersion: "0.1.0", BootUSBVersion: "0.1.0", BootUSBPresent: false},
+			latestBoot:  "0.2.0",
+			wantStatus:  "no_boot_usb",
+			wantUpdate:  true,
+			wantCurrent: "0.1.0",
+		},
+		{
+			name:        "read-only",
+			vers:        VersionSnapshot{OSVersion: "0.13.0", BootUSBVersion: "0.1.0", BootUSBPresent: true, BootUSBReadOnly: true},
+			latestBoot:  "0.2.0",
+			wantStatus:  "read_only",
+			wantUpdate:  true,
+			wantCurrent: "0.1.0",
+		},
+		{
+			name:        "update-available",
+			vers:        VersionSnapshot{OSVersion: "0.13.0", BootUSBVersion: "0.1.0", BootUSBPresent: true},
+			latestBoot:  "0.2.0",
+			wantStatus:  "update_available",
+			wantUpdate:  true,
+			wantCurrent: "0.1.0",
+		},
+		{
+			name:           "up-to-date",
+			vers:           VersionSnapshot{OSVersion: "0.13.0", BootUSBVersion: "0.2.0", BootUSBPresent: true, MinBootVersion: "0.1.0"},
+			latestBoot:     "0.2.0",
+			wantStatus:     "up_to_date",
+			wantUpdate:     false,
+			wantCurrent:    "0.2.0",
+			wantMinRequire: "0.1.0",
+		},
+		{
+			name:           "update-required-by-os",
+			vers:           VersionSnapshot{OSVersion: "0.13.0", BootUSBVersion: "0.1.0", BootUSBPresent: true, MinBootVersion: "0.3.0"},
+			latestBoot:     "0.2.0",
+			wantStatus:     "update_required",
+			wantUpdate:     true,
+			wantCurrent:    "0.1.0",
+			wantMinRequire: "0.3.0",
+		},
+		{
+			name:        "prefers-boot-json-version",
+			vers:        VersionSnapshot{OSVersion: "0.13.0", BootVersion: "0.9.0", BootUSBVersion: "0.1.0", BootUSBPresent: true},
+			latestBoot:  "0.2.0",
+			wantStatus:  "update_available",
+			wantUpdate:  true,
+			wantCurrent: "0.1.0",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vers := tc.vers
+			mgr := NewManager(ManagerOptions{
+				Vault:             &memVault{},
+				CurrentVersionsFn: func() VersionSnapshot { return vers },
+				NodeIDFn:          func() string { return "node-test" },
+			})
+			mgr.mu.Lock()
+			_ = mgr.loadLocked()
+			mgr.state.Latest = &Manifest{
+				Version: "0.13.0",
+				Channel: "stable",
+				BootUSB: &AssetInfo{Version: tc.latestBoot, Filename: "boot.img", SizeBytes: 100, SHA256: "abc", URL: "https://example.invalid/boot.img"},
+			}
+			st := mgr.buildStatusLocked()
+			mgr.mu.Unlock()
+			if st.BootUSBStatus != tc.wantStatus {
+				t.Fatalf("BootUSBStatus = %q, want %q", st.BootUSBStatus, tc.wantStatus)
+			}
+			if st.BootUSBUpdateAvailable != tc.wantUpdate {
+				t.Fatalf("BootUSBUpdateAvailable = %v, want %v", st.BootUSBUpdateAvailable, tc.wantUpdate)
+			}
+			if st.BootUSBCurrentVersion != tc.wantCurrent || st.CurrentBootVersion != tc.wantCurrent {
+				t.Fatalf("current boot versions = (%q, %q), want %q", st.BootUSBCurrentVersion, st.CurrentBootVersion, tc.wantCurrent)
+			}
+			if st.BootUSBMinRequired != tc.wantMinRequire {
+				t.Fatalf("BootUSBMinRequired = %q, want %q", st.BootUSBMinRequired, tc.wantMinRequire)
+			}
+		})
+	}
+}
+
+func TestBootUSBNotificationDeduplicated(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{
+		Version:     "0.14.0",
+		Channel:     "stable",
+		PublishedAt: "2026-12-23T00:00:00Z",
+		Changelog:   "Release with new Boot USB",
+		BootUSB: &AssetInfo{
+			Version:   "0.2.0",
+			Filename:  "boot-usb-0.2.0.img.gz",
+			SizeBytes: 2048,
+			SHA256:    "deadbeef",
+			URL:       "https://example.invalid/boot-usb.img.gz",
+		},
+	}
+	if err := SignManifest(&m, hex.EncodeToString(priv)); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(m)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	var titles []string
+	mgr := NewManager(ManagerOptions{
+		Vault:        &memVault{},
+		HTTPClient:   srv.Client(),
+		PublicKeyHex: hex.EncodeToString(pub),
+		NodeIDFn:     func() string { return "node-test" },
+		CurrentVersionsFn: func() VersionSnapshot {
+			return VersionSnapshot{
+				OSVersion:      "0.13.0",
+				BootVersion:    "0.1.0",
+				BootUSBVersion: "0.1.0",
+				BootUSBPresent: true,
+			}
+		},
+		OnNotifyFn: func(_, title, _, _ string) {
+			titles = append(titles, title)
+		},
+	})
+	mgr.mu.Lock()
+	_ = mgr.loadLocked()
+	mgr.state.Config.ManifestURL = srv.URL
+	_ = mgr.saveLocked()
+	mgr.mu.Unlock()
+
+	st, err := mgr.CheckNow(context.Background(), "manual")
+	if err != nil {
+		t.Fatalf("CheckNow: %v", err)
+	}
+	if st.BootUSBStatus != "update_available" || !st.BootUSBUpdateAvailable || len(titles) != 2 {
+		t.Fatalf("expected OS + Boot USB notifications, status=%q titles=%v", st.BootUSBStatus, titles)
+	}
+	if _, err := mgr.CheckNow(context.Background(), "scheduled"); err != nil {
+		t.Fatalf("second CheckNow: %v", err)
+	}
+	if len(titles) != 2 {
+		t.Fatalf("expected deduplicated notifications, got %v", titles)
+	}
+}
+
+func TestStartBootUSBDownloadAndFlashStages(t *testing.T) {
+	payload := []byte("synthetic-boot-usb-image-payload-0123456789")
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	if _, err := gw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gzData := gz.Bytes()
+	sum := sha256.Sum256(gzData)
+	sumHex := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(gzData)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var progressStates []string
+	var flashStages []string
+	done := make(chan struct{})
+	mgr := NewManager(ManagerOptions{
+		Vault:    &memVault{},
+		NodeIDFn: func() string { return "node-test" },
+		CurrentVersionsFn: func() VersionSnapshot {
+			return VersionSnapshot{OSVersion: "0.13.0", BootUSBVersion: "0.1.0", BootUSBPresent: true}
+		},
+		ResolveTempDirFn: func() string { return t.TempDir() },
+		FlashBootUSBWithProgress: func(_ string, onStage func(string)) (string, error) {
+			for _, stage := range []string{"verifying_image", "flashing", "verifying_flash"} {
+				mu.Lock()
+				flashStages = append(flashStages, stage)
+				mu.Unlock()
+				onStage(stage)
+			}
+			return "/dev/sdz", nil
+		},
+		OnEventFn: func(payload any) {
+			st, ok := payload.(Status)
+			if !ok || st.Download == nil {
+				return
+			}
+			mu.Lock()
+			if len(progressStates) == 0 || progressStates[len(progressStates)-1] != st.Download.State {
+				progressStates = append(progressStates, st.Download.State)
+			}
+			state := st.Download.State
+			mu.Unlock()
+			if state == "completed" || state == "failed" || state == "cancelled" {
+				select {
+				case <-done:
+				default:
+					close(done)
+				}
+			}
+		},
+	})
+	mgr.mu.Lock()
+	_ = mgr.loadLocked()
+	mgr.state.Latest = &Manifest{
+		Version: "0.14.0",
+		Channel: "stable",
+		BootUSB: &AssetInfo{
+			Version:   "0.2.0",
+			Filename:  "boot-usb-0.2.0.img.gz",
+			SizeBytes: int64(len(gzData)),
+			SHA256:    sumHex,
+			URL:       srv.URL,
+		},
+	}
+	mgr.mu.Unlock()
+
+	if err := mgr.StartBootUSBDownloadAndFlash(context.Background()); err != nil {
+		t.Fatalf("StartBootUSBDownloadAndFlash: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Boot USB update stage completion")
+	}
+	st := mgr.Status()
+	if st.Download == nil || st.Download.State != "completed" || st.Download.Operation != "boot_usb" {
+		t.Fatalf("unexpected final download progress: %+v", st.Download)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	wantStages := []string{"verifying_image", "flashing", "verifying_flash"}
+	if len(flashStages) != len(wantStages) {
+		t.Fatalf("flash stages = %v, want %v", flashStages, wantStages)
+	}
+	for i := range wantStages {
+		if flashStages[i] != wantStages[i] {
+			t.Fatalf("flash stages = %v, want %v", flashStages, wantStages)
+		}
+	}
+	sawFlashing := false
+	for _, state := range progressStates {
+		if state == "flashing" {
+			sawFlashing = true
+		}
+	}
+	if !sawFlashing {
+		t.Fatalf("expected progress events to include flashing, got %v", progressStates)
+	}
+}
+
+func TestStartBootUSBRejectsMissingOrReadOnlyMedia(t *testing.T) {
+	makeMgr := func(vers VersionSnapshot) *Manager {
+		mgr := NewManager(ManagerOptions{
+			Vault:             &memVault{},
+			NodeIDFn:          func() string { return "node-test" },
+			CurrentVersionsFn: func() VersionSnapshot { return vers },
+		})
+		mgr.mu.Lock()
+		_ = mgr.loadLocked()
+		mgr.state.Latest = &Manifest{
+			Version: "0.14.0",
+			Channel: "stable",
+			BootUSB: &AssetInfo{Version: "0.2.0", Filename: "boot.img", SizeBytes: 10, SHA256: "abc", URL: "https://example.invalid/boot.img"},
+		}
+		mgr.mu.Unlock()
+		return mgr
+	}
+	roMgr := makeMgr(VersionSnapshot{OSVersion: "0.13.0", BootUSBPresent: true, BootUSBReadOnly: true})
+	if err := roMgr.StartBootUSBDownloadAndFlash(context.Background()); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("expected read-only media error, got %v", err)
+	}
+	missingMgr := makeMgr(VersionSnapshot{OSVersion: "0.13.0", BootUSBPresent: false})
+	if err := missingMgr.StartBootUSBDownloadAndFlash(context.Background()); err == nil || !strings.Contains(err.Error(), "no attached Boot USB") {
+		t.Fatalf("expected missing Boot USB error, got %v", err)
+	}
+}
+
+func TestManifestMinBootVersionSigningAndCombinedUpdate(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	privHex := hex.EncodeToString(priv)
+
+	osBytes := []byte("fake-os-bundle-content")
+	usbBytes := []byte("fake-boot-usb-image-content")
+	osSum := fmt.Sprintf("%x", sha256.Sum256(osBytes))
+	usbSum := fmt.Sprintf("%x", sha256.Sum256(usbBytes))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/boot.img":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(usbBytes)))
+			_, _ = w.Write(usbBytes)
+		case "/os.puqos":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(osBytes)))
+			_, _ = w.Write(osBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	m := Manifest{
+		Version:        "0.14.0",
+		Channel:        "stable",
+		PublishedAt:    "2026-12-24T00:00:00Z",
+		MinBootVersion: "0.2.0",
+		Changelog:      "Combined Boot USB + OS release",
+		OSBundle:       &AssetInfo{Filename: "os.puqos", SizeBytes: int64(len(osBytes)), SHA256: osSum, URL: srv.URL + "/os.puqos"},
+		BootUSB:        &AssetInfo{Version: "0.2.0", Filename: "boot.img", SizeBytes: int64(len(usbBytes)), SHA256: usbSum, URL: srv.URL + "/boot.img"},
+	}
+	if err := SignManifest(&m, privHex); err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+	if err := VerifyManifestSignature(m, pubHex); err != nil {
+		t.Fatalf("VerifyManifestSignature: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	var events []string
+	var order []string
+	var mu sync.Mutex
+	mgr := NewManager(ManagerOptions{
+		Vault:        &memVault{},
+		PublicKeyHex: pubHex,
+		NodeIDFn:     func() string { return "node-comb" },
+		CurrentVersionsFn: func() VersionSnapshot {
+			return VersionSnapshot{
+				OSVersion:      "0.13.1012",
+				BootVersion:    "0.1.0-dev",
+				BootUSBVersion: "0.1.0-dev",
+				MinBootVersion: "0.1.0-dev",
+				BootUSBPresent: true,
+				BootUSBDevice:  "/dev/sdz",
+			}
+		},
+		ResolveTempDirFn: func() string { return tmpDir },
+		FlashBootUSBDetailed: func(imgPath string, onProgress func(FlashProgressDetail)) (string, error) {
+			mu.Lock()
+			order = append(order, "flash")
+			mu.Unlock()
+			onProgress(FlashProgressDetail{Stage: "flashing", WrittenBytes: 12, TotalBytes: 24, Percent: 50, SpeedBps: 1024, ETASec: 1})
+			onProgress(FlashProgressDetail{Stage: "verifying_flash", WrittenBytes: 24, TotalBytes: 24, Percent: 100})
+			return "/dev/sdz", nil
+		},
+		StageOSBundleFn: func(bundlePath, origFilename string) error {
+			mu.Lock()
+			order = append(order, "stage_os")
+			mu.Unlock()
+			return nil
+		},
+		OnEventFn: func(payload any) {
+			if st, ok := payload.(Status); ok && st.Download != nil {
+				mu.Lock()
+				events = append(events, st.Download.Operation+":"+st.Download.State)
+				mu.Unlock()
+			}
+		},
+	})
+	mgr.mu.Lock()
+	_ = mgr.loadLocked()
+	mgr.state.Latest = &m
+	mgr.state.SignatureVerified = true
+	mgr.mu.Unlock()
+
+	st := mgr.Status()
+	if st.BootUSBStatus != "update_required" {
+		t.Fatalf("expected boot_usb_status=update_required from manifest min_boot_version, got %s", st.BootUSBStatus)
+	}
+	if err := mgr.StartCombinedOSAndBootUSBUpdate(context.Background()); err != nil {
+		t.Fatalf("StartCombinedOSAndBootUSBUpdate: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := mgr.Status()
+		if cur.Download != nil && cur.Download.State == "completed" && cur.Download.Operation == "combined_os_bundle" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	gotEvents := strings.Join(events, ",")
+	mu.Unlock()
+	if strings.Join(gotOrder, ",") != "flash,stage_os" {
+		t.Fatalf("expected flash then stage_os, got %v", gotOrder)
+	}
+	if !strings.Contains(gotEvents, "combined_boot_usb:flashing") || !strings.Contains(gotEvents, "combined_os_bundle:completed") {
+		t.Fatalf("expected combined flash & OS progress events, got: %s", gotEvents)
 	}
 }

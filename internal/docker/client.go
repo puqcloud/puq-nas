@@ -49,15 +49,26 @@ type SystemInfo struct {
 	Images     int    `json:"Images"`
 }
 
+// ContainerSummaryPort describes a port binding in /containers/json.
+type ContainerSummaryPort struct {
+	IP          string `json:"IP"`
+	PrivatePort uint16 `json:"PrivatePort"`
+	PublicPort  uint16 `json:"PublicPort"`
+	Type        string `json:"Type"`
+}
+
 // ContainerSummary represents a Docker container from /containers/json.
 type ContainerSummary struct {
-	ID              string            `json:"Id"`
-	Names           []string          `json:"Names"`
-	Image           string            `json:"Image"`
-	ImageID         string            `json:"ImageID"`
-	State           string            `json:"State"`
-	Status          string            `json:"Status"`
-	Labels          map[string]string `json:"Labels"`
+	ID              string                 `json:"Id"`
+	Names           []string               `json:"Names"`
+	Image           string                 `json:"Image"`
+	ImageID         string                 `json:"ImageID"`
+	Created         int64                  `json:"Created"`
+	State           string                 `json:"State"`
+	Status          string                 `json:"Status"`
+	Labels          map[string]string      `json:"Labels"`
+	Ports           []ContainerSummaryPort `json:"Ports"`
+	Mounts          []ContainerMountInfo   `json:"Mounts"`
 	NetworkSettings struct {
 		Networks map[string]struct {
 			NetworkID string `json:"NetworkID"`
@@ -249,8 +260,14 @@ func (c *EngineClient) LoadImageTar(ctx context.Context, tarBytes []byte) error 
 }
 
 // ComposeUp runs `docker compose -p <project> -f <composePath> up -d --remove-orphans`.
+// If a container references a missing network ID (e.g. after network DB recovery), it tears down and force-recreates once.
 func (c *EngineClient) ComposeUp(ctx context.Context, project, composePath string, env []string) error {
-	return c.runCompose(ctx, project, composePath, env, "up", "-d", "--remove-orphans")
+	err := c.runCompose(ctx, project, composePath, env, "up", "-d", "--remove-orphans")
+	if err != nil && strings.Contains(err.Error(), "network ") && strings.Contains(err.Error(), " not found") {
+		_ = c.ComposeDown(ctx, project, composePath, false)
+		return c.runCompose(ctx, project, composePath, env, "up", "-d", "--force-recreate", "--remove-orphans")
+	}
+	return err
 }
 
 // ComposeStop runs `docker compose -p <project> -f <composePath> stop`.

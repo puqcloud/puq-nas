@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/storage"
@@ -105,11 +106,26 @@ func (s *Server) initFilesServiceStage2() {
 	}
 }
 
+var (
+	maintLiveStateMu       sync.Mutex
+	maintLiveStateCached   storage.MaintLiveState
+	maintLiveStateCachedAt time.Time
+)
+
 func (s *Server) overlayMaintLiveState(ov *storage.StorageOverview) {
 	if ov == nil || s.mode != "core" {
 		return
 	}
-	c := svc.NewUnixHTTPClient(defaultStorageMaintSocket, 300*time.Millisecond)
+	maintLiveStateMu.Lock()
+	if !maintLiveStateCachedAt.IsZero() && time.Since(maintLiveStateCachedAt) < 1*time.Second {
+		st := maintLiveStateCached
+		maintLiveStateMu.Unlock()
+		storage.ApplyMaintLiveState(ov, st)
+		return
+	}
+	maintLiveStateMu.Unlock()
+
+	c := svc.NewUnixHTTPClient(defaultStorageMaintSocket, 250*time.Millisecond)
 	res, err := c.Get("http://unix/internal/v1/maint/live-state")
 	if err != nil {
 		return
@@ -120,6 +136,10 @@ func (s *Server) overlayMaintLiveState(ov *storage.StorageOverview) {
 	}
 	var st storage.MaintLiveState
 	if json.NewDecoder(io.LimitReader(res.Body, 512*1024)).Decode(&st) == nil {
+		maintLiveStateMu.Lock()
+		maintLiveStateCached = st
+		maintLiveStateCachedAt = time.Now()
+		maintLiveStateMu.Unlock()
 		storage.ApplyMaintLiveState(ov, st)
 	}
 }

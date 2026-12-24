@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/docker"
 	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
@@ -82,6 +83,10 @@ type TrimBatchResult struct {
 
 // ListQuotaVolumes returns all registered quota virtual disks with live usage stats and attached containers.
 func (m *Manager) ListQuotaVolumes(ctx context.Context) []CMQuotaVolume {
+	return m.listQuotaVolumesWithRows(ctx, nil, false)
+}
+
+func (m *Manager) listQuotaVolumesWithRows(ctx context.Context, rows []docker.ContainerSummary, hasRows bool) []CMQuotaVolume {
 	m.ensureCMLoaded()
 	m.cmMu.RLock()
 	out := make([]CMQuotaVolume, 0, len(m.cmVDisks))
@@ -110,46 +115,46 @@ func (m *Manager) ListQuotaVolumes(ctx context.Context) []CMQuotaVolume {
 		refreshQuotaVolumeStatsWithVolumes(&out[i], mountedPrefixes)
 	}
 
-	if m.engine != nil && len(out) > 0 {
-		if rows, err := m.engine.ListContainers(ctx, true, ""); err == nil {
-			for _, r := range rows {
-				if isAppScopedLabels(r.Labels) {
-					continue
-				}
-				ins, ierr := m.engine.InspectContainer(ctx, r.ID)
-				if ierr != nil {
-					continue
-				}
-				cname := ""
-				if len(r.Names) > 0 {
-					cname = strings.TrimPrefix(r.Names[0], "/")
-				}
-				if cname == "" {
-					cname = r.ID[:min(12, len(r.ID))]
-				}
-				cproj := r.Labels["puqnas.project"]
-				if cproj == "" {
-					cproj = r.Labels["com.docker.compose.project"]
-				}
-				if disp, ok := projDisplayByName[strings.ToLower(cproj)]; ok && disp != "" {
-					cproj = disp
-				}
-				ref := CMNetworkContainerRef{
-					ID:        r.ID,
-					ShortID:   r.ID[:min(12, len(r.ID))],
-					Name:      cname,
-					State:     r.State,
-					ProjectID: projByName[strings.ToLower(cproj)],
-					Project:   cproj,
-				}
-				for i := range out {
-					cleanPrefix := filepath.Clean(out[i].MountPoint)
-					for _, mnt := range ins.Mounts {
-						src := filepath.Clean(mnt.Source)
-						if src == cleanPrefix || strings.HasPrefix(src, cleanPrefix+"/") {
-							out[i].AttachedContainers = append(out[i].AttachedContainers, ref)
-							break
-						}
+	if !hasRows && m.engine != nil && len(out) > 0 {
+		if m.daemon == nil || m.daemon.Status(ctx).State == "running" {
+			rows, _ = m.engine.ListContainers(ctx, true, "")
+		}
+	}
+
+	if len(rows) > 0 && len(out) > 0 {
+		for _, r := range rows {
+			if isAppScopedLabels(r.Labels) {
+				continue
+			}
+			cname := ""
+			if len(r.Names) > 0 {
+				cname = strings.TrimPrefix(r.Names[0], "/")
+			}
+			if cname == "" {
+				cname = r.ID[:min(12, len(r.ID))]
+			}
+			cproj := r.Labels["puqnas.project"]
+			if cproj == "" {
+				cproj = r.Labels["com.docker.compose.project"]
+			}
+			if disp, ok := projDisplayByName[strings.ToLower(cproj)]; ok && disp != "" {
+				cproj = disp
+			}
+			ref := CMNetworkContainerRef{
+				ID:        r.ID,
+				ShortID:   r.ID[:min(12, len(r.ID))],
+				Name:      cname,
+				State:     r.State,
+				ProjectID: projByName[strings.ToLower(cproj)],
+				Project:   cproj,
+			}
+			for i := range out {
+				cleanPrefix := filepath.Clean(out[i].MountPoint)
+				for _, mnt := range r.Mounts {
+					src := filepath.Clean(mnt.Source)
+					if src == cleanPrefix || strings.HasPrefix(src, cleanPrefix+"/") {
+						out[i].AttachedContainers = append(out[i].AttachedContainers, ref)
+						break
 					}
 				}
 			}
@@ -166,14 +171,33 @@ func (m *Manager) ListQuotaVolumes(ctx context.Context) []CMQuotaVolume {
 }
 
 func (m *Manager) mountedVolumePrefixes(ctx context.Context) []string {
-	if m == nil || m.storageHTTP == nil {
-		return nil
+	var prefixes []string
+	if raw, err := os.ReadFile("/proc/mounts"); err == nil {
+		seen := map[string]bool{}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 3 || fields[2] != "btrfs" {
+				continue
+			}
+			mp := strings.TrimSpace(fields[1])
+			rel := strings.TrimPrefix(mp, "/mnt/volumes/")
+			if rel == mp || rel == "" || strings.Contains(rel, "/") {
+				continue
+			}
+			clean := filepath.Clean(mp)
+			if !seen[clean] {
+				seen[clean] = true
+				prefixes = append(prefixes, clean)
+			}
+		}
+	}
+	if len(prefixes) > 0 || m == nil || m.storageHTTP == nil {
+		return prefixes
 	}
 	locs, err := m.FetchStorageLocations(ctx)
 	if err != nil {
 		return nil
 	}
-	var prefixes []string
 	for _, v := range locs.Volumes {
 		if v.Mounted && strings.TrimSpace(v.MountPath) != "" {
 			prefixes = append(prefixes, filepath.Clean(v.MountPath))

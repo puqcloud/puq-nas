@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, reactive, ref } from 'vue'
 import { onServerEvent } from './useEventStream'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type { ClientImageImportItem, CMTaskItem } from './types'
 
 export type DockerTaskFilterTab = 'all' | 'active' | 'disks' | 'projects' | 'images'
@@ -27,7 +28,7 @@ let unsubSSE: (() => void) | null = null
 const prevRunning = new Map<string, CMTaskItem>()
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...init })
+  const res = await fetchWithTimeout(url, { credentials: 'include', ...init }, 10000)
   const text = await res.text()
   let parsed: any = null
   try {

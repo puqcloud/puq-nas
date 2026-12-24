@@ -4,6 +4,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -1153,7 +1154,7 @@ func (m *Manager) availableVolumeViews() ([]VolumeView, error) {
 	if hook != nil {
 		return hook()
 	}
-	ov, err := m.Overview()
+	ov, err := m.OverviewCached(context.Background())
 	if err != nil {
 		return nil, err
 	}

@@ -24,8 +24,8 @@ const (
 
 // DownloadProgress captures live download and verification telemetry.
 type DownloadProgress struct {
-	Operation       string `json:"operation"` // "os_bundle" | "boot_usb"
-	State           string `json:"state"`     // "downloading" | "verifying" | "staging" | "completed" | "failed" | "cancelled"
+	Operation       string `json:"operation"` // "os_bundle" | "boot_usb" | "combined_boot_usb" | "combined_os_bundle"
+	State           string `json:"state"`     // "downloading" | "verifying" | "decompressing" | "verifying_image" | "flashing" | "verifying_flash" | "syncing_metadata" | "staging" | "completed" | "failed" | "cancelled"
 	Filename        string `json:"filename"`
 	DownloadedBytes int64  `json:"downloaded_bytes"`
 	TotalBytes      int64  `json:"total_bytes"`

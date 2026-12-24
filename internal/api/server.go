@@ -3,7 +3,9 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -66,6 +68,8 @@ type Server struct {
 	tlsMux             *httpTLSMux
 	storageInitActive  atomic.Bool
 	storageInitPhase   atomic.Value
+	bootUSBMu          sync.Mutex
+	bootUSBProgress    BootUSBFlashProgress
 }
 
 // NewServer constructs a configured Server instance for installer, recovery, or runtime modes.
@@ -163,6 +167,9 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 				srv.storage.SetFilesPeerSocket(defaultFilesSocket)
 			} else if mode == "files" {
 				srv.storage.SetFileServicesRole("files")
+			}
+			if mode == "maint" || mode == "files" || mode == "logs" {
+				srv.storage.SetCorePeerSocket("/run/puqnas/sockets/storage.sock")
 			}
 			srv.notifications = notifications.NewStore(srv.runtime, func() {
 				srv.events.Publish("notifications.updated", nil)
@@ -330,6 +337,9 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("DELETE /internal/v1/storage/users/{username}/home", srv.handleInternalDeleteUserHome)
 			mux.HandleFunc("POST /internal/v1/notifications", srv.handleInternalNotificationAdd)
 			mux.HandleFunc("GET /internal/v1/storage/startup-status", srv.handleInternalStorageStartupStatus)
+			if mode == "core" || mode == "all" {
+				mux.HandleFunc("GET /internal/v1/storage/overview-cached", srv.handleInternalStorageOverviewCached)
+			}
 			if mode == "core" {
 				mux.HandleFunc("GET /internal/v1/storage/locations", srv.handleInternalStorageLocations)
 				mux.HandleFunc("POST /internal/v1/storage/jobs/run", srv.handleInternalStorageJobRun)
@@ -373,9 +383,11 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/system/update/online/check", srv.handleSystemOnlineUpdateCheck)
 			mux.HandleFunc("POST /api/v1/system/update/online/download-os", srv.handleSystemOnlineUpdateDownloadOS)
 			mux.HandleFunc("POST /api/v1/system/update/online/download-boot-usb", srv.handleSystemOnlineUpdateDownloadBootUSB)
+			mux.HandleFunc("POST /api/v1/system/update/online/download-all", srv.handleSystemOnlineUpdateDownloadAll)
 			mux.HandleFunc("POST /api/v1/system/update/online/cancel", srv.handleSystemOnlineUpdateCancel)
 			mux.HandleFunc("DELETE /api/v1/system/update/pending", srv.handleSystemPendingUpdateClear)
 			mux.HandleFunc("POST /api/v1/system/boot-usb/update", srv.handleBootUSBUpdate)
+			mux.HandleFunc("GET /api/v1/system/boot-usb/progress", srv.handleBootUSBProgress)
 			mux.HandleFunc("GET /api/v1/system/power/preflight", srv.handleSystemPowerPreflight)
 			mux.HandleFunc("POST /api/v1/system/reboot", srv.handleSystemReboot)
 			mux.HandleFunc("POST /api/v1/system/poweroff", srv.handleSystemPoweroff)
@@ -454,6 +466,9 @@ func (s *Server) startBackgroundWorkers() {
 			if s.mode == "all" || s.mode == "core" {
 				s.storage.StartWatcher(s.stopCh)
 			}
+			if s.mode == "all" || s.mode == "logs" {
+				s.storage.StartLogCenterWorker(s.stopCh)
+			}
 			if s.mode == "core" {
 				go s.initCoreStorageStage2()
 			} else if s.mode == "files" {
@@ -484,21 +499,23 @@ func (s *Server) handleInternalStorageStartupStatus(w http.ResponseWriter, _ *ht
 func (s *Server) initCoreStorageStage2() {
 	defer s.setStorageStartupPhase(false, "")
 	s.setStorageStartupPhase(true, "Waiting for Stage 2 encryption vault key...")
-	deadline := time.Now().Add(10 * time.Second)
+	bannerDeadline := time.Now().Add(15 * time.Second)
 	var key string
-	for time.Now().Before(deadline) {
-		if k, ok := s.runtime.MasterKey(); ok {
+	for {
+		if k, ok := s.runtime.MasterKey(); ok && k != "" {
 			key = k
 			break
+		}
+		waitStep := 250 * time.Millisecond
+		if time.Now().After(bannerDeadline) {
+			s.setStorageStartupPhase(false, "")
+			waitStep = 2 * time.Second
 		}
 		select {
 		case <-s.stopCh:
 			return
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(waitStep):
 		}
-	}
-	if key == "" {
-		return
 	}
 	if s.notifications != nil {
 		s.setStorageStartupPhase(true, "Loading encrypted storage & notification state...")
@@ -513,6 +530,11 @@ func (s *Server) initCoreStorageStage2() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		s.drivers.ActivateInstalledDrivers(ctx)
 		cancel()
+		go func() {
+			wCtx, wCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer wCancel()
+			_, _ = s.drivers.Overview(wCtx)
+		}()
 	}
 	if s.notifications != nil {
 		s.notifications.Add(
@@ -585,6 +607,13 @@ func (s *Server) SetSupervisorClient(client *supervisor.Client) {
 func (s *Server) SetExternalMonitor(enabled bool) {
 	if s.storage != nil {
 		s.storage.SetExternalMonitor(enabled)
+	}
+}
+
+// StartCoreBackgroundTasks launches storage-core-only startup reconciliation helpers.
+func (s *Server) StartCoreBackgroundTasks() {
+	if s.storage != nil {
+		go s.storage.HealDegradedSystemMD1()
 	}
 }
 
@@ -1054,6 +1083,9 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		if twoFAReq || strings.Contains(strings.ToLower(err.Error()), "two-factor") {
 			field = "totp_code"
 		}
+		if strings.TrimSpace(req.TOTPCode) != "" && !twoFAReq {
+			s.emitAuditLog(strings.TrimSpace(req.Username), "auth_2fa_failed", fmt.Sprintf("client_ip=%s status=%d", clientIP, status))
+		}
 		writeJSON(w, status, map[string]any{
 			"error":           err.Error(),
 			"field":           field,
@@ -1191,31 +1223,138 @@ func (s *Server) handleNotificationsClear(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
 }
 
+func (s *Server) emitAuditLog(actor, action, detail string) {
+	if s.storage != nil {
+		s.storage.AppendAuditLog(actor, action, detail)
+		return
+	}
+	if _, err := os.Stat(defaultLogsSocket); err != nil {
+		return
+	}
+	raw, _ := json.Marshal(map[string]string{
+		"actor":  actor,
+		"action": action,
+		"detail": detail,
+	})
+	go func() {
+		cli := svc.NewUnixHTTPClient(defaultLogsSocket, 2*time.Second)
+		req, err := http.NewRequest(http.MethodPost, "http://unix/internal/v1/logs/audit", bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if res, err := cli.Do(req); err == nil {
+			_ = res.Body.Close()
+		}
+	}()
+}
+
+func (s *Server) emitSystemNotification(category, event, severity, title, detail, appID, targetTab string) {
+	if s.notifications != nil {
+		s.notifications.Add(category, event, severity, title, detail, detail, appID, targetTab)
+		return
+	}
+	const storageSock = "/run/puqnas/sockets/storage.sock"
+	if _, err := os.Stat(storageSock); err != nil {
+		return
+	}
+	raw, _ := json.Marshal(map[string]string{
+		"category":   category,
+		"event":      event,
+		"severity":   severity,
+		"title":      title,
+		"detail":     detail,
+		"app_id":     appID,
+		"target_tab": targetTab,
+	})
+	go func() {
+		cli := svc.NewUnixHTTPClient(storageSock, 2*time.Second)
+		req, err := http.NewRequest(http.MethodPost, "http://unix/internal/v1/notifications", bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if res, err := cli.Do(req); err == nil {
+			_ = res.Body.Close()
+		}
+	}()
+}
+
 func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request) {
-	username, _, ok := s.runtime.ValidateSession(readSessionToken(r))
+	oldTok := readSessionToken(r)
+	username, _, ok := s.runtime.ValidateSession(oldTok)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	clientIP := clientIPFromRequest(r)
+	if !s.runtime.CheckVerifyPasswordAllowed(username, clientIP) {
+		writeFieldError(w, http.StatusTooManyRequests, "Too many failed verification attempts. Please wait a minute before retrying.", "current_password")
 		return
 	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		TOTPCode        string `json:"totp_code"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 3<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.runtime.ChangePassword(username, req.CurrentPassword, req.NewPassword); err != nil {
+	if err := s.runtime.ChangePasswordWithTOTP(username, req.CurrentPassword, req.NewPassword, req.TOTPCode); err != nil {
+		low := strings.ToLower(err.Error())
 		field := "new_password"
-		if strings.Contains(strings.ToLower(err.Error()), "current") {
+		if strings.Contains(low, "two-factor") {
+			field = "totp_code"
+			if strings.TrimSpace(req.TOTPCode) != "" {
+				s.runtime.RecordFailedVerifyPassword(username, clientIP)
+				s.emitAuditLog(username, "auth_2fa_failed", fmt.Sprintf("client_ip=%s action=change_password", clientIP))
+			}
+		} else if strings.Contains(low, "current") {
 			field = "current_password"
+			s.runtime.RecordFailedVerifyPassword(username, clientIP)
 		}
 		writeFieldError(w, http.StatusBadRequest, err.Error(), field)
 		return
 	}
+	s.runtime.ClearFailedVerifyPassword(username, clientIP)
+
+	activeTok := oldTok
+	if newTok, staySignedIn, _, rotErr := s.runtime.RotateSessionAndRevokeOthers(username, oldTok, clientIP); rotErr == nil && newTok != "" {
+		activeTok = newTok
+		maxAge := 43200
+		if staySignedIn {
+			maxAge = 7 * 86400
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    newTok,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			Secure:   isSecureRequest(r),
+			MaxAge:   maxAge,
+		})
+	} else {
+		s.runtime.RevokeOtherUserSessions(username, oldTok)
+	}
+	if _, cErr := r.Cookie(runtime.Trusted2FACookieName); cErr == nil {
+		http.SetCookie(w, &http.Cookie{
+			Name:     runtime.Trusted2FACookieName,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			Secure:   isSecureRequest(r),
+			MaxAge:   -1,
+		})
+	}
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
-	writeJSON(w, http.StatusOK, s.runtime.State(readSessionToken(r)))
+	s.events.Publish("sessions.changed", map[string]string{"username": username})
+	s.emitAuditLog(username, "password_changed", fmt.Sprintf("client_ip=%s other_sessions_revoked=true", clientIP))
+	s.emitSystemNotification("Security", "auth.password_changed", "info", "Account password changed", fmt.Sprintf("Password for account %q was changed; other active sessions were signed out.", username), "personal", "account")
+	writeJSON(w, http.StatusOK, s.runtime.State(activeTok))
 }
 
 func (s *Server) handleGetUserPreferences(w http.ResponseWriter, r *http.Request) {
@@ -1337,10 +1476,13 @@ func (s *Server) handleSystemReboot(w http.ResponseWriter, r *http.Request) {
 	if !s.checkPowerBlockers(w, r) {
 		return
 	}
-	s.triggerSchedulerShutdownTasks()
-	s.runtime.TriggerReboot()
 	s.events.Publish("system.power", map[string]string{"state": "rebooting"})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "rebooting"})
+	go func() {
+		s.triggerSchedulerShutdownTasks()
+		s.prepareAppsShutdown()
+		s.runtime.TriggerReboot()
+	}()
 }
 
 func (s *Server) handleSystemPoweroff(w http.ResponseWriter, r *http.Request) {
@@ -1350,10 +1492,28 @@ func (s *Server) handleSystemPoweroff(w http.ResponseWriter, r *http.Request) {
 	if !s.checkPowerBlockers(w, r) {
 		return
 	}
-	s.triggerSchedulerShutdownTasks()
-	s.runtime.TriggerPoweroff()
 	s.events.Publish("system.power", map[string]string{"state": "powering_off"})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "powering_off"})
+	go func() {
+		s.triggerSchedulerShutdownTasks()
+		s.prepareAppsShutdown()
+		s.runtime.TriggerPoweroff()
+	}()
+}
+
+func (s *Server) prepareAppsShutdown() {
+	const sock = "/run/puqnas/sockets/apps.sock"
+	if _, err := os.Stat(sock); err != nil {
+		return
+	}
+	cli := svc.NewUnixHTTPClient(sock, 50*time.Second)
+	req, err := http.NewRequest(http.MethodPost, "http://unix/internal/v1/engine/prepare-shutdown", nil)
+	if err != nil {
+		return
+	}
+	if res, err := cli.Do(req); err == nil {
+		_ = res.Body.Close()
+	}
 }
 
 func (s *Server) triggerSchedulerShutdownTasks() {
@@ -1410,7 +1570,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAnyAppAccess(w, r, false, runtime.AppControlPanel, runtime.AppStorageManager, runtime.AppResourceMonitor, runtime.AppWidgets); !ok {
 		return
 	}
-	info := system.CollectSystemInfo()
+	info := system.CollectSystemInfoCached(2 * time.Second)
 	info.SystemTime = time.Now().Format("2006-01-02 15:04:05 MST")
 
 	ntpServerEnabled := false
@@ -1609,6 +1769,10 @@ func (s *Server) handleBootUSBUpdate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdminSession(w, r); !ok {
 		return
 	}
+	if s.isBootUSBFlashActive() {
+		writeError(w, http.StatusConflict, "a Boot USB update is already in progress")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 600<<20)
 	mr, err := r.MultipartReader()
@@ -1627,23 +1791,124 @@ func (s *Server) handleBootUSBUpdate(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		tmpImg := "/tmp/puqnas-boot-update.img"
-		f, fErr := os.OpenFile(tmpImg, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		origFilename := part.FileName()
+		if strings.TrimSpace(origFilename) == "" {
+			origFilename = "boot-usb.img"
+		}
+		s.setBootUSBProgress(BootUSBFlashProgress{
+			Active:   true,
+			Stage:    "uploading",
+			Filename: origFilename,
+		})
+
+		tempDir := ""
+		if s.storage != nil {
+			if dir, dErr := s.storage.ResolveConfiguredRoleDir(storage.RoleTempStorage); dErr == nil && strings.TrimSpace(dir) != "" {
+				tempDir = dir
+			}
+		}
+		if tempDir == "" && s.runtime != nil && strings.TrimSpace(s.runtime.UpdateDir) != "" {
+			tempDir = s.runtime.UpdateDir
+		}
+		if tempDir == "" {
+			tempDir = os.TempDir()
+		}
+		_ = os.MkdirAll(tempDir, 0o755)
+		f, fErr := os.CreateTemp(tempDir, "puqnas-boot-update-*.img")
 		if fErr != nil {
 			_ = part.Close()
+			s.setBootUSBProgress(BootUSBFlashProgress{Active: false, Stage: "failed", Filename: origFilename, Error: fErr.Error()})
 			writeError(w, http.StatusInternalServerError, fErr.Error())
 			return
 		}
-		_, copyErr := io.Copy(f, part)
+		tmpImg := f.Name()
+
+		br := bufio.NewReaderSize(part, 64*1024)
+		var src io.Reader = br
+		if hdr, pErr := br.Peek(2); pErr == nil && len(hdr) == 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+			s.setBootUSBProgress(BootUSBFlashProgress{
+				Active:   true,
+				Stage:    "decompressing",
+				Filename: origFilename,
+			})
+			gz, gzErr := gzip.NewReader(br)
+			if gzErr != nil {
+				_ = f.Close()
+				_ = part.Close()
+				_ = os.Remove(tmpImg)
+				msg := "invalid gzip Boot USB image: " + gzErr.Error()
+				s.setBootUSBProgress(BootUSBFlashProgress{Active: false, Stage: "failed", Filename: origFilename, Error: msg})
+				writeError(w, http.StatusBadRequest, msg)
+				return
+			}
+			defer gz.Close()
+			src = io.LimitReader(gz, 1024<<20)
+		}
+		_, copyErr := io.Copy(f, src)
 		_ = f.Close()
 		_ = part.Close()
-		defer os.Remove(tmpImg)
 		if copyErr != nil {
-			writeError(w, http.StatusBadRequest, "failed to save Boot USB image: "+copyErr.Error())
+			_ = os.Remove(tmpImg)
+			msg := "failed to save Boot USB image: " + copyErr.Error()
+			s.setBootUSBProgress(BootUSBFlashProgress{Active: false, Stage: "failed", Filename: origFilename, Error: msg})
+			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
 
-		devPath, fErr := flashBootUSBImage(tmpImg)
+		runFlashTask := func() (string, error) {
+			defer os.Remove(tmpImg)
+			devPath, fErr := flashBootUSBImageDetailed(tmpImg, func(d update.FlashProgressDetail) {
+				s.setBootUSBProgress(BootUSBFlashProgress{
+					Active:       true,
+					Stage:        d.Stage,
+					Filename:     origFilename,
+					WrittenBytes: d.WrittenBytes,
+					TotalBytes:   d.TotalBytes,
+					Percent:      d.Percent,
+					SpeedBps:     d.SpeedBps,
+					ETASec:       d.ETASec,
+				})
+			})
+			if fErr != nil {
+				s.setBootUSBProgress(BootUSBFlashProgress{
+					Active:   false,
+					Stage:    "failed",
+					Filename: origFilename,
+					Error:    fErr.Error(),
+				})
+				return "", fErr
+			}
+			usbInfo := system.DetectBootUSBInfo()
+			msg := fmt.Sprintf("Boot USB image verified and flashed successfully (%s, v%s)", devPath, usbInfo.Version)
+			s.setBootUSBProgress(BootUSBFlashProgress{
+				Active:         false,
+				Stage:          "completed",
+				Filename:       origFilename,
+				Device:         devPath,
+				Percent:        100,
+				BootUSBVersion: usbInfo.Version,
+				Message:        msg,
+			})
+			if s.updater != nil {
+				s.events.Publish("system.update", s.updater.Status())
+			}
+			return devPath, nil
+		}
+
+		if r.URL.Query().Get("async") == "1" {
+			s.setBootUSBProgress(BootUSBFlashProgress{
+				Active:   true,
+				Stage:    "verifying_image",
+				Filename: origFilename,
+			})
+			go func() {
+				_, _ = runFlashTask()
+			}()
+			writeJSON(w, http.StatusAccepted, s.getBootUSBProgress())
+			return
+		}
+
+		devPath, fErr := runFlashTask()
 		if fErr != nil {
 			code := http.StatusBadRequest
 			if strings.HasPrefix(fErr.Error(), "flash failed:") {
@@ -1652,24 +1917,50 @@ func (s *Server) handleBootUSBUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, code, fErr.Error())
 			return
 		}
+		usbInfo := system.DetectBootUSBInfo()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"updated": true,
-			"device":  devPath,
-			"message": "Boot USB image verified and flashed successfully",
+			"updated":          true,
+			"device":           devPath,
+			"boot_usb_version": usbInfo.Version,
+			"message":          fmt.Sprintf("Boot USB image verified and flashed successfully (%s, v%s)", devPath, usbInfo.Version),
 		})
 		return
 	}
 	writeError(w, http.StatusBadRequest, "multipart form field 'image' is required")
 }
 
+func (s *Server) handleInternalStorageOverviewCached(w http.ResponseWriter, r *http.Request) {
+	if s.storage == nil {
+		writeError(w, http.StatusServiceUnavailable, "storage manager unavailable")
+		return
+	}
+	ov, err := s.storage.OverviewCached(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.storageInitActive.Load() {
+		if phase, ok := s.storageInitPhase.Load().(string); ok && phase != "" && ov.InitPhase == "" {
+			ov.InitPhase = phase
+		}
+	}
+	s.overlayMaintLiveState(&ov)
+	writeJSON(w, http.StatusOK, ov)
+}
+
 func (s *Server) handleStorageOverview(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAnyAppAccess(w, r, false, runtime.AppStorageManager, runtime.AppWidgets, runtime.AppResourceMonitor, runtime.AppControlPanel); !ok {
 		return
 	}
-	ov, err := s.storage.Overview()
+	ov, err := s.storage.OverviewCached(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.storageInitActive.Load() {
+		if phase, ok := s.storageInitPhase.Load().(string); ok && phase != "" && ov.InitPhase == "" {
+			ov.InitPhase = phase
+		}
 	}
 	s.overlayMaintLiveState(&ov)
 	writeJSON(w, http.StatusOK, ov)
@@ -1695,6 +1986,13 @@ func (s *Server) handleStoragePlan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, plan)
 }
 
+func storageMutationStatus(err error) int {
+	if errors.Is(err, storage.ErrSystemLocationsAssigned) || errors.Is(err, storage.ErrLVMOperationConflict) {
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
+}
+
 func (s *Server) handleStorageCreatePool(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
@@ -1706,7 +2004,7 @@ func (s *Server) handleStorageCreatePool(w http.ResponseWriter, r *http.Request)
 	}
 	pool, vol, err := s.storage.CreatePool(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1730,7 +2028,7 @@ func (s *Server) handleStorageCreateVolume(w http.ResponseWriter, r *http.Reques
 	}
 	vol, err := s.storage.CreateVolume(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1758,7 +2056,7 @@ func (s *Server) handleStorageExpandVolume(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.storage.ExpandVolume(volID, req.AddMiB, req.UseMax); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	s.events.Publish("storage.changed", map[string]string{"reason": "volume_expanded"})
@@ -1823,11 +2121,7 @@ func (s *Server) handleStorageRemovePool(w http.ResponseWriter, r *http.Request)
 	}
 	poolID := r.PathValue("id")
 	if err := s.storage.RemovePool(poolID, req.CascadeVolumes); err != nil {
-		code := http.StatusBadRequest
-		if errors.Is(err, storage.ErrSystemLocationsAssigned) {
-			code = http.StatusConflict
-		}
-		writeError(w, code, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1851,7 +2145,7 @@ func (s *Server) handleStorageAddDrivePool(w http.ResponseWriter, r *http.Reques
 	}
 	pool, err := s.storage.AddDriveToPool(r.PathValue("id"), req.Disks, req.AutoExpandVolume)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1898,7 +2192,7 @@ func (s *Server) handleStorageReplaceDrivePool(w http.ResponseWriter, r *http.Re
 	}
 	pool, err := s.storage.ReplaceDrive(r.PathValue("id"), req.SourceDisk, req.TargetDisk)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1923,7 +2217,7 @@ func (s *Server) handleStorageChangeRAIDPool(w http.ResponseWriter, r *http.Requ
 	}
 	pool, err := s.storage.ChangeRAIDType(r.PathValue("id"), req.TargetRAID, req.AddDisks, req.AutoExpandVolume)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -1946,7 +2240,7 @@ func (s *Server) handleStorageRepairPool(w http.ResponseWriter, r *http.Request)
 	}
 	pool, err := s.storage.RepairPool(r.PathValue("id"), req.Disks)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -2004,11 +2298,7 @@ func (s *Server) handleStorageRemoveVolume(w http.ResponseWriter, r *http.Reques
 	}
 	volID := r.PathValue("id")
 	if err := s.storage.RemoveVolume(volID); err != nil {
-		code := http.StatusBadRequest
-		if errors.Is(err, storage.ErrSystemLocationsAssigned) {
-			code = http.StatusConflict
-		}
-		writeError(w, code, err.Error())
+		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
 	if s.notifications != nil {
@@ -2417,12 +2707,22 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func writeFieldError(w http.ResponseWriter, status int, msg, field string) {
 	payload := map[string]string{
-		"error": msg,
+		"error":   msg,
+		"message": msg,
 	}
 	if field != "" {
 		payload["field"] = field
 	}
 	writeJSON(w, status, payload)
+}
+
+func writeValidationOrBadRequest(w http.ResponseWriter, err error) {
+	var fe interface{ ErrorField() string }
+	if errors.As(err, &fe) && fe.ErrorField() != "" {
+		writeFieldError(w, http.StatusBadRequest, err.Error(), fe.ErrorField())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
 }
 
 func readBootID() string {

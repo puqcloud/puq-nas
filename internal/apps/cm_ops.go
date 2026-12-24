@@ -208,6 +208,15 @@ func (st *cmOperationState) setProgress(phase string, pct float64, done, total, 
 	}
 }
 
+func (st *cmOperationState) markRunning(phase string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.op.Status = "running"
+	if phase != "" {
+		st.op.Phase = phase
+	}
+}
+
 func (st *cmOperationState) finish(status, errMsg, summary string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -338,26 +347,41 @@ func (m *Manager) StartProjectComposeOperation(id, action, actor string) (CMOper
 	m.cmOpsMu.RLock()
 	for _, existing := range m.cmOps {
 		snap := existing.snapshot()
-		if snap.ProjectID == proj.ID && snap.Status == "running" {
+		if snap.ProjectID == proj.ID && (snap.Status == "running" || snap.Status == "queued") {
 			if snap.Action == action {
 				m.cmOpsMu.RUnlock()
 				return snap, nil
 			}
 			m.cmOpsMu.RUnlock()
-			return CMOperation{}, fmt.Errorf("compose %s is already running for project %s", snap.Action, proj.Name)
+			return CMOperation{}, fmt.Errorf("compose %s is already active for project %s", snap.Action, proj.Name)
 		}
 	}
 	m.cmOpsMu.RUnlock()
+
+	engState := "running"
+	if m.daemon != nil {
+		engState = m.daemon.Status(context.Background()).State
+	}
+	if engState == "stopped" || engState == "error" {
+		return CMOperation{}, errors.New("Docker Engine is not running")
+	}
+	initStatus := "running"
+	initPhase := fmt.Sprintf("Running docker compose %s...", action)
+	if engState != "running" {
+		initStatus = "queued"
+		initPhase = "Queued — waiting for Docker Engine to finish starting..."
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
 	st := m.registerCMOperation(CMOperation{
 		Kind:        "compose",
 		Title:       fmt.Sprintf("Compose %s: %s", strings.ToUpper(action), proj.Name),
+		Status:      initStatus,
 		ProjectID:   proj.ID,
 		ProjectName: proj.Name,
 		Action:      action,
 		Target:      proj.Name,
-		Phase:       fmt.Sprintf("Running docker compose %s...", action),
+		Phase:       initPhase,
 		CanCancel:   true,
 		Actor:       actor,
 		Layers:      []CMLayerProgress{},
@@ -366,9 +390,53 @@ func (m *Manager) StartProjectComposeOperation(id, action, actor string) (CMOper
 
 	go func() {
 		defer cancel()
+		if m.daemon != nil && m.daemon.Status(ctx).State != "running" {
+			waitDeadline := time.Now().Add(6 * time.Minute)
+			for time.Now().Before(waitDeadline) {
+				if ctx.Err() != nil {
+					st.finish("cancelled", "operation cancelled by user", "")
+					m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "cancelled"})
+					return
+				}
+				es := m.daemon.Status(ctx)
+				if es.State == "running" {
+					st.markRunning(fmt.Sprintf("Running docker compose %s...", action))
+					m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "running"})
+					break
+				}
+				if es.State == "error" || es.State == "stopped" {
+					msg := "Docker Engine is not running"
+					if es.LastError != "" {
+						msg += ": " + es.LastError
+					}
+					st.finish("failed", msg, "")
+					m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "failed"})
+					return
+				}
+				phaseDetail := es.Phase
+				if phaseDetail == "" {
+					phaseDetail = es.State
+				}
+				st.setProgress(fmt.Sprintf("Queued — Docker Engine %s (%ds)...", phaseDetail, es.StartingSeconds), -1, -1, -1, -1, -1)
+				select {
+				case <-ctx.Done():
+					st.finish("cancelled", "operation cancelled by user", "")
+					m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "cancelled"})
+					return
+				case <-time.After(1 * time.Second):
+				}
+			}
+			if m.daemon.Status(ctx).State != "running" {
+				st.finish("failed", "timed out waiting for Docker Engine to start", "")
+				m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "failed"})
+				return
+			}
+		}
+
 		err := m.RunProjectComposeAction(ctx, proj.ID, action, actor, func(line string) {
 			st.recordLine(line)
 		})
+		m.InvalidateCMCaches()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			st.finish("cancelled", "operation cancelled by user", "")
 			m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "cancelled"})

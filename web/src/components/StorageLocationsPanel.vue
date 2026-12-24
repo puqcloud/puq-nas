@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import {
   AlertTriangle,
   ArrowRight,
@@ -168,20 +169,27 @@ function schedulePoll() {
   }
 }
 
+let locationsInFlight: Promise<void> | null = null
+
 async function loadLocations(quiet = false) {
-  if (!quiet) loading.value = true
-  try {
-    const res = await fetch('/api/v1/storage/locations', { cache: 'no-store' })
-    const payload = (await res.json()) as StorageLocationsOverview & { error?: string }
-    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    data.value = payload
-    err.value = null
-    schedulePoll()
-  } catch (e) {
-    err.value = e instanceof Error ? e.message : 'Failed to load storage locations'
-  } finally {
-    loading.value = false
-  }
+  if (locationsInFlight) return locationsInFlight
+  if (!quiet && !data.value) loading.value = true
+  locationsInFlight = (async () => {
+    try {
+      const res = await fetchWithTimeout('/api/v1/storage/locations', { cache: 'no-store' }, 8000)
+      const payload = (await res.json()) as StorageLocationsOverview & { error?: string }
+      if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+      data.value = payload
+      err.value = null
+      schedulePoll()
+    } catch (e) {
+      err.value = e instanceof Error ? e.message : 'Failed to load storage locations'
+    } finally {
+      loading.value = false
+      locationsInFlight = null
+    }
+  })()
+  return locationsInFlight
 }
 
 function openChangeModal(role: StorageLocationRoleView) {

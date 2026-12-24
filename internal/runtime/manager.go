@@ -105,6 +105,7 @@ type SystemState struct {
 	NodeID                 string            `json:"node_id"`
 	OSVersion              string            `json:"os_version"`
 	BootVersion            string            `json:"boot_version"`
+	MinBootVersion         string            `json:"min_boot_version,omitempty"`
 	ActiveSlot             string            `json:"active_slot"`
 	PendingSlot            string            `json:"pending_slot"`
 	PendingVersion         string            `json:"pending_version,omitempty"`
@@ -126,19 +127,19 @@ type Manager struct {
 	VaultMountDir string
 	UpdateDir     string
 
-	locked               bool
-	remoteMode           bool
-	purgeFolderPermsHook func(deletedID string, validFolderIDs []string) error
-	seedAppPermsHook     func(appID string, endpoints []AppEndpointSeed) error
-	purgeAppPermsHook    func(appID string) error
-	masterKey           string
-	hostname            string
-	nodeID              string
-	bootVersion         string
-	runningSlot         string
-	bootState           boot.BootState
-	authCfg             AuthConfig
-	swapActive          bool
+	locked                  bool
+	remoteMode              bool
+	purgeFolderPermsHook    func(deletedID string, validFolderIDs []string) error
+	seedAppPermsHook        func(appID string, endpoints []AppEndpointSeed) error
+	purgeAppPermsHook       func(appID string) error
+	masterKey               string
+	hostname                string
+	nodeID                  string
+	bootVersion             string
+	runningSlot             string
+	bootState               boot.BootState
+	authCfg                 AuthConfig
+	swapActive              bool
 	sessions                map[string]SessionInfo
 	loginHistory            []LoginHistoryEntry
 	pendingTOTPSecrets      map[string]string
@@ -161,6 +162,8 @@ type Manager struct {
 	applyNetworkHook        func(cfg NetworkConfig) error
 	deleteIfaceHook         func(name string) error
 	termSNMPCfg             *TerminalSNMPConfig
+	termSNMPOpMu            sync.Mutex
+	terminalUnlockApplied   atomic.Bool
 	sshProc                 *managedDaemon
 	snmpProc                *managedDaemon
 	applyTerminalSNMPHook   func(cfg TerminalSNMPConfig, allowedUsers []string) (bool, string, bool, string)
@@ -168,8 +171,8 @@ type Manager struct {
 	sshKeysLoaded           bool
 	sshKeys                 []SSHKeyRecord
 	sshAuthKeysDir          string
-	osSyncHook          func(users []IdentityUser, groups []IdentityGroup)
-	onUnlock            func(passphrase string)
+	osSyncHook              func(users []IdentityUser, groups []IdentityGroup)
+	onUnlock                func(passphrase string)
 
 	identityLoadMu sync.Mutex
 	identityLoaded bool
@@ -192,12 +195,12 @@ type Manager struct {
 	certsLoaded bool
 	certsStore  *certificatesStore
 
-	regionalMu     sync.Mutex
-	ntpServer      *system.NTPServer
-	ntpLastStatus  string
-	ntpLastSyncAt  string
-	ntpLastError   string
-	ntpLastOffset  int64
+	regionalMu    sync.Mutex
+	ntpServer     *system.NTPServer
+	ntpLastStatus string
+	ntpLastSyncAt string
+	ntpLastError  string
+	ntpLastOffset int64
 }
 
 // NewManager constructs a Stage 1 runtime Manager loading only unencrypted Stage 1 metadata.
@@ -279,18 +282,19 @@ func (m *Manager) StateWithIP(sessionToken, clientIP string) SystemState {
 	defer m.mu.Unlock()
 
 	st := SystemState{
-		Stage:              "1",
-		Locked:             m.locked,
-		Hostname:           m.hostname,
-		NodeID:             m.nodeID,
-		OSVersion:          version.OSVersion,
-		BootVersion:        m.bootVersion,
-		ActiveSlot:         m.bootState.ActiveSlot,
-		PendingSlot:        m.bootState.PendingSlot,
-		PendingVersion:     m.bootState.PendingVersion,
-		RunningSlot:        m.runningSlot,
-		BootAttempts:       m.bootState.BootAttempts,
-		LastRollbackReason: m.bootState.LastRollbackReason,
+		Stage:               "1",
+		Locked:              m.locked,
+		Hostname:            m.hostname,
+		NodeID:              m.nodeID,
+		OSVersion:           version.OSVersion,
+		BootVersion:         m.bootVersion,
+		MinBootVersion:      m.bootState.MinBootVersion,
+		ActiveSlot:          m.bootState.ActiveSlot,
+		PendingSlot:         m.bootState.PendingSlot,
+		PendingVersion:      m.bootState.PendingVersion,
+		RunningSlot:         m.runningSlot,
+		BootAttempts:        m.bootState.BootAttempts,
+		LastRollbackReason:  m.bootState.LastRollbackReason,
 		SwapActive:          m.swapActive || isSwapActive("/proc/swaps"),
 		MD0ReadOnly:         effectiveMD0ReadOnly(m.MD0Dir),
 		StartupInitializing: !m.locked && m.startupInitializing,
@@ -392,6 +396,7 @@ func (m *Manager) Unlock(passphrase string) error {
 	m.swapActive = swapOK || isSwapActive("/proc/swaps")
 	m.identityLoaded = false
 	m.locked = false
+	m.terminalUnlockApplied.Store(false)
 	m.startupInitializing = true
 	m.startupPhase = "Applying system, network, security & SSH settings..."
 	hook := m.onUnlock
@@ -403,7 +408,7 @@ func (m *Manager) Unlock(passphrase string) error {
 		uCopy := append([]IdentityUser(nil), m.usersCfg.Users...)
 		gCopy := append([]IdentityGroup(nil), m.groupsCfg.Groups...)
 		m.mu.Unlock()
-		go m.syncOSIdentity(uCopy, gCopy)
+		go m.syncOSIdentityOnUnlock(uCopy, gCopy)
 	}
 
 	if hook != nil {
@@ -438,6 +443,9 @@ func (m *Manager) Unlock(passphrase string) error {
 				m.SetStartupPhase(true, phase)
 				time.Sleep(600 * time.Millisecond)
 			}
+		}
+		if !m.IsLocked() {
+			m.applyPersistedKernelTuningOnUnlock()
 		}
 		m.SetStartupPhase(false, "")
 	}()
@@ -771,7 +779,7 @@ func (m *Manager) loginWithSecurityLocked(username, password, totpCode, clientIP
 			return "", false, false, nil, nil, errors.New("web access is denied for this user")
 		}
 		if iu.TwoFAEnabled && iu.TwoFASecret != "" {
-			trustedOK := secCfg.General.Allow2FATrustedDevices && m.ValidateTrusted2FAToken(trusted2FACookie, user.Username, iu.TwoFASecret)
+			trustedOK := secCfg.General.Allow2FATrustedDevices && m.ValidateTrusted2FAToken(trusted2FACookie, user.Username, trusted2FASecretMaterial(iu))
 			if secCfg.Account.EnableAdaptiveMFA && (strings.EqualFold(user.Role, "admin") || slices.Contains(iu.Groups, GroupAdministrators)) {
 				// Adaptive MFA still permits trusted browser cookies on matching IP, otherwise prompts for TOTP.
 				if !trustedOK {
@@ -782,13 +790,23 @@ func (m *Manager) loginWithSecurityLocked(username, password, totpCode, clientIP
 				if strings.TrimSpace(totpCode) == "" {
 					return "", false, true, nil, nil, errors.New("two-factor authentication code required")
 				}
-				if !VerifyTOTPCode(iu.TwoFASecret, totpCode, now) {
-					m.recordLoginHistoryLocked(user.Username, clientIP, false, "invalid 2FA code")
+				matchedStep, isReplay, totpOK := VerifyTOTPCodeStep(iu.TwoFASecret, totpCode, now, iu.TwoFALastUsedStep)
+				if !totpOK {
+					reason := "invalid 2FA code"
+					if isReplay {
+						reason = "replayed 2FA code"
+					}
+					m.recordLoginHistoryLocked(user.Username, clientIP, false, reason)
 					m.recordFailedAccountAttemptLocked(user.Username, now)
 					if newlyBlocked, updatedCfg := m.recordFailedIPAttemptLocked(clientIP, now); newlyBlocked {
 						return "", false, false, nil, updatedCfg, ErrIPAutoBlocked
 					}
 					return "", false, false, nil, nil, errors.New("invalid two-factor authentication code")
+				}
+				iu.TwoFALastUsedStep = matchedStep
+				if m.masterKey != "" || m.vaultWriteHook != nil {
+					cp := cloneUsersConfig(m.usersCfg)
+					backfillUsers = &cp
 				}
 			}
 		}
@@ -1180,6 +1198,9 @@ func (m *Manager) buildValidatedSessionForUsernameLocked(username string, now ti
 		groups := m.groupsForUserLocked(iu.Username)
 		out.Groups = slices.Clone(iu.Groups)
 		isAdmin := iu.Username == "admin" || strings.EqualFold(iu.Role, "admin") || slices.Contains(iu.Groups, GroupAdministrators)
+		if !isAdmin && ResolveAppPermission(*iu, groups, AppWebUI) != AppPermAllow {
+			return ValidatedSession{Locked: m.locked}
+		}
 		if isAdmin {
 			out.Role = "admin"
 		} else {
@@ -1315,25 +1336,64 @@ func (m *Manager) ValidateSession(token string) (username string, mustChange boo
 		return vs.Username, vs.MustChangePassword, vs.Authenticated
 	}
 
+	vs := m.ResolveSessionInfo(token)
+	return vs.Username, vs.MustChangePassword, vs.Authenticated
+}
+
+// RotateSessionAndRevokeOthers replaces oldToken with a fresh token for username and
+// invalidates all other active sessions of username.
+func (m *Manager) RotateSessionAndRevokeOthers(username, oldToken, fallbackClientIP string) (newToken string, staySignedIn bool, revokedOther int, err error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", false, 0, fmt.Errorf("generate session token: %w", err)
+	}
+	newToken = hex.EncodeToString(raw)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.locked {
-		return "", false, false
+		return "", false, 0, errors.New("system is locked")
 	}
-	sess, exists := m.sessions[token]
-	if !exists || time.Now().UTC().After(sess.ExpiresAt) {
-		delete(m.sessions, token)
-		return "", false, false
+	now := time.Now().UTC()
+	secCfg := m.securityConfigLocked()
+	clientIP := fallbackClientIP
+	if oldSess, ok := m.sessions[oldToken]; ok {
+		if oldSess.ClientIP != "" {
+			clientIP = oldSess.ClientIP
+		}
+		staySignedIn = oldSess.StaySignedIn && secCfg.General.AllowStaySignedIn
 	}
-	user := m.findUserLocked(sess.Username)
-	if user == nil || !user.Enabled {
-		return "", false, false
+	for tok, sess := range m.sessions {
+		if sess.Username == username {
+			if tok != oldToken {
+				revokedOther++
+			}
+			delete(m.sessions, tok)
+		}
 	}
-	return user.Username, user.MustChangePassword, true
+	ttl := sessionTTL
+	if staySignedIn {
+		ttl = staySignedInSessTTL
+	}
+	m.sessions[newToken] = SessionInfo{
+		Username:     username,
+		ClientIP:     clientIP,
+		CreatedAt:    now,
+		LastActiveAt: now,
+		ExpiresAt:    now.Add(ttl),
+		StaySignedIn: staySignedIn,
+	}
+	return newToken, staySignedIn, revokedOther, nil
 }
 
 // ChangePassword enforces password policy and atomically persists the new PBKDF2 hash inside vault.luks.
 func (m *Manager) ChangePassword(username, currentPass, newPass string) error {
+	return m.ChangePasswordWithTOTP(username, currentPass, newPass, "")
+}
+
+// ChangePasswordWithTOTP enforces password policy, verifies 2FA TOTP when enabled,
+// invalidates prior trusted-device cookies, and persists the updated credentials inside vault.luks.
+func (m *Manager) ChangePasswordWithTOTP(username, currentPass, newPass, totpCode string) error {
 	if len(newPass) < 8 {
 		return errors.New("new password must be at least 8 characters long")
 	}
@@ -1367,6 +1427,19 @@ func (m *Manager) ChangePassword(username, currentPass, newPass string) error {
 			m.mu.Unlock()
 			return err
 		}
+	}
+	var usedStep int64
+	if iu != nil && iu.TwoFAEnabled && iu.TwoFASecret != "" {
+		if strings.TrimSpace(totpCode) == "" {
+			m.mu.Unlock()
+			return errors.New("two-factor authentication code is required")
+		}
+		matchedStep, _, ok := VerifyTOTPCodeStep(iu.TwoFASecret, totpCode, time.Now().UTC(), iu.TwoFALastUsedStep)
+		if !ok {
+			m.mu.Unlock()
+			return errors.New("invalid two-factor authentication code")
+		}
+		usedStep = matchedStep
 	}
 	md0Dir := m.MD0Dir
 	vaultDir := m.VaultMountDir
@@ -1420,6 +1493,12 @@ func (m *Manager) ChangePassword(username, currentPass, newPass string) error {
 		iuLocked.MustChangePassword = false
 		iuLocked.PasswordChangedAt = time.Now().UTC().Format(time.RFC3339)
 		iuLocked.PasswordHistory = appendPasswordHistory(iuLocked.PasswordHistory, newHash, maxPasswordHistoryKeep)
+		iuLocked.Trusted2FAGen++
+		if usedStep > 0 {
+			iuLocked.TwoFALastUsedStep = usedStep
+		} else {
+			iuLocked.TwoFALastUsedStep = 0
+		}
 	}
 	usersCopy := cloneUsersConfig(m.usersCfg)
 	m.mu.Unlock()
@@ -1632,7 +1711,7 @@ func withMD0RW(md0Dir string, fn func() error) error {
 		defer func() {
 			var roErr error
 			for i := 0; i < 6; i++ {
-				syscall.Sync()
+				_ = syncFilesystemPath(md0Dir)
 				roErr = runSimple("", nil, "mount", "-o", "remount,ro", md0Dir)
 				if roErr == nil {
 					break
@@ -1647,7 +1726,7 @@ func withMD0RW(md0Dir string, fn func() error) error {
 		}()
 	}
 	err := fn()
-	syscall.Sync()
+	_ = syncFilesystemPath(md0Dir)
 	return err
 }
 
@@ -1832,7 +1911,7 @@ func writeVaultFilesBatch(md0Dir, vaultDir, passphrase string, files map[string]
 			return fmt.Errorf("mount vault rw: %w", err)
 		}
 		defer func() {
-			syscall.Sync()
+			_ = syncFilesystemPath(vaultDir)
 			_ = runSimple("", nil, "umount", vaultDir)
 		}()
 
@@ -1863,6 +1942,7 @@ func writeVaultFilesBatch(md0Dir, vaultDir, passphrase string, files map[string]
 			if err := os.Rename(tmpPath, targetPath); err != nil {
 				return err
 			}
+			_ = fsyncDir(filepath.Dir(targetPath))
 		}
 		return nil
 	})
@@ -1870,8 +1950,10 @@ func writeVaultFilesBatch(md0Dir, vaultDir, passphrase string, files map[string]
 
 func activateEncryptedSwap() bool {
 	if isSwapActive("/proc/swaps") {
+		go healSystemSwapMirror(nil)
 		return true
 	}
+	var staleParts []string
 	if _, err := os.Stat("/dev/md1"); err != nil {
 		preflight := system.CollectPreflight()
 		swapUUID := boot.DiscoverSwapUUID(preflight.Disks, boot.ExaminePartition)
@@ -1879,7 +1961,9 @@ func activateEncryptedSwap() bool {
 			log.Printf("swap activation skipped: no md1/puqnas:swap UUID discovered")
 			return false
 		}
-		if _, err := boot.AssembleSystemMD("/dev/md1", 2, swapUUID, false, preflight.Disks); err != nil {
+		var err error
+		staleParts, err = boot.AssembleSystemMD("/dev/md1", 2, swapUUID, false, preflight.Disks)
+		if err != nil {
 			log.Printf("swap activation failed: AssembleSystemMD /dev/md1: %v", err)
 			return false
 		}
@@ -1930,7 +2014,76 @@ func activateEncryptedSwap() bool {
 		log.Printf("swap activation failed: swapon: %v", err)
 		return false
 	}
+	go healSystemSwapMirror(staleParts)
 	return true
+}
+
+func healSystemSwapMirror(staleParts []string) {
+	if _, err := os.Stat("/dev/md1"); err != nil {
+		return
+	}
+	_ = runSimple("", nil, "mdadm", "--readwrite", "/dev/md1")
+	_ = runSimple("", nil, "mdadm", "--grow", "/dev/md1", "--bitmap=internal")
+
+	sysInfo := system.CollectSystemInfo()
+	md0Members := make(map[string]bool)
+	md1Members := make(map[string]bool)
+	for _, arr := range sysInfo.Arrays {
+		switch arr.Name {
+		case "md0":
+			for _, m := range arr.Members {
+				if idx := strings.Index(m, "["); idx > 0 {
+					md0Members[m[:idx]] = true
+				}
+			}
+		case "md1":
+			for _, m := range arr.Members {
+				if idx := strings.Index(m, "["); idx > 0 {
+					if !strings.Contains(m, "(F)") {
+						md1Members[m[:idx]] = true
+					}
+				}
+			}
+		}
+	}
+
+	candidates := make(map[string]bool)
+	for _, p := range staleParts {
+		if strings.TrimSpace(p) != "" {
+			candidates[p] = true
+		}
+	}
+	for _, d := range sysInfo.Disks {
+		if d.IsBootUSB || d.ReadOnly {
+			continue
+		}
+		p1 := boot.PartitionPath(d.DevPath, 1)
+		p2 := boot.PartitionPath(d.DevPath, 2)
+		if !md0Members[filepath.Base(p1)] || md1Members[filepath.Base(p2)] {
+			continue
+		}
+		if _, err := os.Stat(p2); err == nil {
+			candidates[p2] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	_ = runSimple("", nil, "mdadm", "/dev/md1", "--fail", "detached")
+	_ = runSimple("", nil, "mdadm", "/dev/md1", "--remove", "detached")
+	for p2 := range candidates {
+		if err := runSimple("", nil, "mdadm", "--manage", "/dev/md1", "--re-add", p2); err == nil {
+			log.Printf("swap mirror md1 re-added %s", p2)
+			continue
+		}
+		_ = runSimple("", nil, "mdadm", "--zero-superblock", "--force", p2)
+		if err := runSimple("", nil, "mdadm", "--manage", "/dev/md1", "--add", p2); err != nil {
+			log.Printf("swap mirror md1 failed to add %s: %v", p2, err)
+		} else {
+			log.Printf("swap mirror md1 added %s", p2)
+		}
+	}
 }
 
 func isMountReadOnly(mountsPath, targetMount string) bool {

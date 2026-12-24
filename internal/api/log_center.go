@@ -19,9 +19,11 @@ func (s *Server) registerLogCenterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/logs/settings", s.handleLogsSettingsGet)
 	mux.HandleFunc("PUT /api/v1/logs/settings", s.handleLogsSettingsPut)
 	mux.HandleFunc("POST /api/v1/logs/rotate", s.handleLogsRotate)
+	mux.HandleFunc("POST /api/v1/logs/sync", s.handleLogsSync)
 	mux.HandleFunc("POST /api/v1/logs/clear", s.handleLogsClear)
 	mux.HandleFunc("GET /api/v1/logs/export", s.handleLogsExport)
 	mux.HandleFunc("POST /api/v1/logs/syslog/test", s.handleLogsSyslogTest)
+	mux.HandleFunc("POST /internal/v1/logs/audit", s.handleInternalAuditLogAdd)
 }
 
 func (s *Server) handleLogsOverview(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +95,17 @@ func (s *Server) handleLogsRotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleLogsSync(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAppAccess(w, r, runtime.AppLogCenter, true); !ok {
+		return
+	}
+	lastSync := s.storage.TriggerLogSyncNow()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":       true,
+		"last_sync_at": lastSync,
+	})
+}
+
 func (s *Server) handleLogsClear(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdminSession(w, r); !ok {
 		return
@@ -142,4 +155,22 @@ func (s *Server) handleLogsSyslogTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"sent": true})
+}
+
+func (s *Server) handleInternalAuditLogAdd(w http.ResponseWriter, r *http.Request) {
+	if s.storage == nil {
+		writeError(w, http.StatusServiceUnavailable, "storage manager unavailable")
+		return
+	}
+	var req struct {
+		Actor  string `json:"actor"`
+		Action string `json:"action"`
+		Detail string `json:"detail"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Action) == "" {
+		writeError(w, http.StatusBadRequest, "invalid audit log payload")
+		return
+	}
+	s.storage.AppendAuditLog(req.Actor, req.Action, req.Detail)
+	writeJSON(w, http.StatusOK, map[string]bool{"logged": true})
 }

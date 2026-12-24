@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -96,13 +97,14 @@ func DefaultTuningOptions() TuningOptions {
 
 // TunedParamResult records the status of a single sysctl or sysfs parameter.
 type TunedParamResult struct {
-	Category string `json:"category"`
-	Path     string `json:"path"`
-	Desired  string `json:"desired"`
-	Actual   string `json:"actual"`
-	Status   string `json:"status"` // "applied" | "verified" | "mismatch" | "skipped" | "error"
-	Optional bool   `json:"optional,omitempty"`
-	Note     string `json:"note,omitempty"`
+	Category        string `json:"category"`
+	Path            string `json:"path"`
+	Desired         string `json:"desired"`
+	Actual          string `json:"actual"`
+	Status          string `json:"status"` // "applied" | "verified" | "mismatch" | "skipped" | "error"
+	Optional        bool   `json:"optional,omitempty"`
+	Note            string `json:"note,omitempty"`
+	OverwriteSource string `json:"overwrite_source,omitempty"`
 }
 
 // TunedBlockDevice records queue and RAID parameters applied to a block device.
@@ -460,6 +462,91 @@ func resolveWritebackParameters(profile, writebackMode, sysDir string) resolvedW
 	}
 }
 
+// DesiredMaxMapCount returns the target vm.max_map_count value for a hardware tuning profile.
+// Table:
+//   - compact (<= 8 GiB RAM): 1048576
+//   - standard (> 8..32 GiB RAM): 1048576
+//   - high_performance (> 32 GiB RAM): 2097152
+func DesiredMaxMapCount(profile string) string {
+	switch profile {
+	case ProfileHighPerformance:
+		return "2097152"
+	case ProfileCompact, ProfileStandard:
+		return "1048576"
+	default:
+		return "1048576"
+	}
+}
+
+var (
+	lastAppliedMu     sync.RWMutex
+	lastAppliedParams = map[string]string{}
+)
+
+func recordAppliedParam(fullPath, val string) {
+	lastAppliedMu.Lock()
+	lastAppliedParams[fullPath] = val
+	lastAppliedMu.Unlock()
+}
+
+func detectOverwriteSource(relPath, fullPath, desired, actual string) string {
+	sysctlKey := strings.ReplaceAll(relPath, "/", ".")
+	confDirs := []string{
+		"/etc/sysctl.d",
+		"/run/sysctl.d",
+		"/usr/local/lib/sysctl.d",
+		"/usr/lib/sysctl.d",
+		"/lib/sysctl.d",
+	}
+	var candidateFiles []string
+	if _, err := os.Stat("/etc/sysctl.conf"); err == nil {
+		candidateFiles = append(candidateFiles, "/etc/sysctl.conf")
+	}
+	for _, dir := range confDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".conf") {
+				candidateFiles = append(candidateFiles, filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
+	for _, cf := range candidateFiles {
+		raw, err := os.ReadFile(cf)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+				continue
+			}
+			eq := strings.IndexByte(trimmed, '=')
+			if eq <= 0 {
+				continue
+			}
+			k := strings.TrimSpace(trimmed[:eq])
+			v := strings.TrimSpace(trimmed[eq+1:])
+			if k == sysctlKey && v == actual && v != desired {
+				return cf
+			}
+		}
+	}
+
+	lastAppliedMu.RLock()
+	prevApplied := lastAppliedParams[fullPath]
+	lastAppliedMu.RUnlock()
+	if prevApplied != "" && prevApplied == desired {
+		if _, err := os.Stat("/run/puqnas/docker/docker.sock"); err == nil {
+			return "Docker/container init or runtime sysctl override"
+		}
+		return "runtime sysctl override after boot tuning"
+	}
+	return "kernel/OS default (profile not reapplied yet)"
+}
+
 func buildTuningSpecs(profile string, procSysDir string, wb resolvedWriteback) []tuningSpec {
 	fileMax := "1048576"
 	inotifyWatches := "524288"
@@ -536,7 +623,7 @@ func buildTuningSpecs(profile string, procSysDir string, wb resolvedWriteback) [
 		{category: "memory", root: "proc", relPath: "vm/dirty_writeback_centisecs", desired: dirtyWritebackCS},
 		{category: "memory", root: "proc", relPath: "vm/swappiness", desired: "10"},
 		{category: "memory", root: "proc", relPath: "vm/vfs_cache_pressure", desired: "50"},
-		{category: "memory", root: "proc", relPath: "vm/max_map_count", desired: "262144"},
+		{category: "memory", root: "proc", relPath: "vm/max_map_count", desired: DesiredMaxMapCount(profile)},
 		{category: "memory", root: "proc", relPath: "vm/min_free_kbytes", desired: minFreeKB},
 		{category: "memory", root: "proc", relPath: "vm/watermark_scale_factor", desired: "50", optional: true},
 		{category: "memory", root: "sys", relPath: "kernel/mm/transparent_hugepage/enabled", desired: "madvise", optional: true},
@@ -741,6 +828,7 @@ func runKernelTuning(opts TuningOptions, apply bool) KernelTuningReport {
 			if apply {
 				res.Status = "applied"
 				report.AppliedCount++
+				recordAppliedParam(fullPath, res.Actual)
 			} else {
 				res.Status = "verified"
 				report.VerifiedCount++
@@ -749,8 +837,15 @@ func runKernelTuning(opts TuningOptions, apply bool) KernelTuningReport {
 			if sp.fallback != "" && paramMatches(sp.relPath, sp.fallback, res.Actual) {
 				res.Status = "verified"
 				report.VerifiedCount++
+				if apply {
+					recordAppliedParam(fullPath, res.Actual)
+				}
 			} else {
 				res.Status = "mismatch"
+				res.OverwriteSource = detectOverwriteSource(sp.relPath, fullPath, effectiveDesired, res.Actual)
+				if res.Note == "" {
+					res.Note = "overwritten by " + res.OverwriteSource
+				}
 				report.MismatchCount++
 			}
 		}

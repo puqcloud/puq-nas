@@ -370,6 +370,12 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 	}
 
 	// Clean up stale cache/bench partitions before inspecting free space on each selected SSD.
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Creating SSD Cache")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
+
 	for _, disk := range disks {
 		cleanupOrphanCacheAndBenchPartitions(cfg, disk.DevPath)
 		cleanupStaleCachePartitions(pool.VGName, disk.DevPath)
@@ -960,6 +966,11 @@ func parseCacheVolHealth(out, cacheVolName string) (degraded bool, msg string) {
 }
 
 func (m *Manager) cacheStatus(record SSDCacheRecord) *SSDCacheStatus {
+	st, _ := m.probeCacheStatusBounded(record, 5*time.Second)
+	return m.finalizeCacheStatus(st)
+}
+
+func (m *Manager) probeCacheStatusBounded(record SSDCacheRecord, timeout time.Duration) (*SSDCacheStatus, error) {
 	st := &SSDCacheStatus{
 		SSDCacheRecord:     record,
 		Status:             "Healthy",
@@ -980,19 +991,19 @@ func (m *Manager) cacheStatus(record SSDCacheRecord) *SSDCacheStatus {
 	if expected > len(record.Disks) {
 		st.MissingSlots = expected - len(record.Disks)
 	}
-	out, err := runCmdOutput("lvm", "lvs", "--noheadings", "--separator", "|", "-o",
+	out, err := runCmdOutputTimeout(timeout, "lvm", "lvs", "--noheadings", "--separator", "|", "-o",
 		"lv_attr,cache_total_blocks,cache_used_blocks,cache_dirty_blocks,cache_read_hits,cache_read_misses,cache_write_hits,cache_write_misses",
 		record.OriginLV,
 	)
 	if err != nil {
 		st.Status = "Unknown"
 		st.Message = err.Error()
-		return m.finalizeCacheStatus(st)
+		return st, err
 	}
 	fields := strings.Split(strings.TrimSpace(out), "|")
 	if len(fields) < 8 {
 		st.Message = "Cache telemetry is unavailable"
-		return m.finalizeCacheStatus(st)
+		return st, nil
 	}
 	parse := func(s string) uint64 {
 		v, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
@@ -1019,7 +1030,7 @@ func (m *Manager) cacheStatus(record SSDCacheRecord) *SSDCacheStatus {
 			st.Message = "Volume logical volume is not active; cache/RAID needs repair."
 		}
 	}
-	if cOut, cErr := runCmdOutput("lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,lv_attr,lv_health_status", record.VGName); cErr == nil {
+	if cOut, cErr := runCmdOutputTimeout(timeout, "lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,lv_attr,lv_health_status", record.VGName); cErr == nil {
 		if deg, degMsg := parseCacheVolHealth(cOut, record.CacheVolName); deg {
 			if st.Status == "Healthy" || st.Status == "Saving cached data" {
 				st.Status = "Degraded"
@@ -1031,7 +1042,7 @@ func (m *Manager) cacheStatus(record SSDCacheRecord) *SSDCacheStatus {
 			}
 		}
 	}
-	return m.finalizeCacheStatus(st)
+	return st, nil
 }
 
 func (m *Manager) ListSSDCaches() ([]SSDCacheStatus, error) {
@@ -1039,11 +1050,14 @@ func (m *Manager) ListSSDCaches() ([]SSDCacheStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	sysInfo := system.CollectSystemInfo()
-	_ = m.reconcileCacheDevices(&cfg, sysInfo.Disks)
+	if locked, _ := m.lvmLockState(); !locked {
+		sysInfo := system.CollectSystemInfoCached(2 * time.Second)
+		_ = m.reconcileCacheDevices(&cfg, sysInfo.Disks)
+	}
 	out := make([]SSDCacheStatus, 0, len(cfg.Caches))
 	for _, rec := range cfg.Caches {
-		out = append(out, *m.cacheStatus(rec))
+		cs, _, _ := m.cacheStatusCached(rec)
+		out = append(out, *cs)
 	}
 	return out, nil
 }
@@ -1117,46 +1131,14 @@ func isOriginLVCached(originLV string) bool {
 // it tries a forced uncache, removes cachevol LVs and cache PVs, drops
 // unreferenced missing PV metadata from the VG, and detaches the cache from config.
 // Volume data outside the cache is preserved whenever its PVs are still present.
-func (m *Manager) ForceRemoveSSDCache(id string) error {
-	if _, ok := m.rt.MasterKey(); !ok {
-		return errors.New("system is locked in Stage 1")
-	}
-	if cur := m.cacheJob(id); cur != nil && cur.Busy {
-		return fmt.Errorf("SSD cache operation is already in progress (%s)", cur.Label)
-	}
-	cfg, err := m.loadConfig()
-	if err != nil {
-		return err
-	}
-	idx := -1
-	for i := range cfg.Caches {
-		if cfg.Caches[i].ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return fmt.Errorf("SSD cache %q not found", id)
-	}
-	rec := cfg.Caches[idx]
-	m.setCacheJob(id, &PoolJobStatus{
-		Operation:  "remove",
-		Label:      "Force Removing SSD Cache",
-		Percent:    0,
-		Step:       1,
-		TotalSteps: 1,
-		Busy:       true,
-	})
-	m.emitJobProgress(rec.PoolID)
-	defer func() {
-		m.setCacheJob(id, nil)
-		m.emitJobProgress(rec.PoolID)
-	}()
-
-	sysInfo := system.CollectSystemInfo()
+func (m *Manager) forceRemoveSSDCacheWithRecord(id string, rec SSDCacheRecord, cfg PoolsConfig, onProgress func(float64)) error {
+	sysInfo := system.CollectSystemInfoCached(2 * time.Second)
 	if parts := cachePartitionsForRecord(rec, sysInfo.Disks, len(cfg.Caches)); len(parts) > 0 {
 		rec.Partitions = parts
 		rec.Disks = cacheDisksFromPartitions(parts)
+	}
+	if onProgress != nil {
+		onProgress(15)
 	}
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", rec.VGName)
@@ -1168,6 +1150,9 @@ func (m *Manager) ForceRemoveSSDCache(id string) error {
 		if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", "--force", ref); err == nil {
 			break
 		}
+	}
+	if onProgress != nil {
+		onProgress(60)
 	}
 	lvTargets := cacheRepairLVTargets(SSDCacheStatus{SSDCacheRecord: rec})
 	for _, lv := range lvTargets {
@@ -1199,10 +1184,61 @@ func (m *Manager) ForceRemoveSSDCache(id string) error {
 		return fmt.Errorf("remove missing cache PVs from %s without risking data volumes: %w", rec.VGName, err)
 	}
 	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", rec.VGName)
+	if onProgress != nil {
+		onProgress(90)
+	}
 
 	return m.updateConfig(func(latest *PoolsConfig) error {
 		removeCacheRecordAndHotSpareTargets(latest, id)
 		return nil
+	})
+}
+
+func (m *Manager) ForceRemoveSSDCache(id string) error {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return errors.New("system is locked in Stage 1")
+	}
+	if cur := m.cacheJob(id); cur != nil && cur.Busy {
+		return fmt.Errorf("%w: %s", ErrLVMOperationConflict, cur.Label)
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i := range cfg.Caches {
+		if cfg.Caches[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("SSD cache %q not found", id)
+	}
+	rec := cfg.Caches[idx]
+	releaseLVM, err := m.beginLVMOp(rec.VGName, "Force Removing SSD Cache")
+	if err != nil {
+		return err
+	}
+	defer releaseLVM()
+
+	m.setCacheJob(id, &PoolJobStatus{
+		Operation:  "remove",
+		Label:      "Force Removing SSD Cache",
+		Percent:    0,
+		Step:       1,
+		TotalSteps: 1,
+		Busy:       true,
+	})
+	m.emitJobProgress(rec.PoolID)
+	defer func() {
+		m.setCacheJob(id, nil)
+		m.emitJobProgress(rec.PoolID)
+	}()
+
+	return m.forceRemoveSSDCacheWithRecord(id, rec, cfg, func(pct float64) {
+		m.updateCacheJobPercent(id, pct)
+		m.emitJobProgress(rec.PoolID)
 	})
 }
 
@@ -1308,7 +1344,11 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 		}
 	}
 	if cur := m.cacheJob(id); cur != nil && cur.Busy {
-		return nil, errors.New("SSD cache repair is already in progress")
+		return nil, fmt.Errorf("%w: %s", ErrLVMOperationConflict, cur.Label)
+	}
+	releaseLVM, err := m.beginLVMOp(rec.VGName, "Repairing SSD Cache")
+	if err != nil {
+		return nil, err
 	}
 	m.setCacheJob(id, &PoolJobStatus{
 		Operation:  "repair",
@@ -1321,6 +1361,7 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 	m.emitJobProgress(rec.PoolID)
 	stCopy := *st
 	go func() {
+		defer releaseLVM()
 		stop := make(chan struct{})
 		go m.pollCacheRepairProgress(id, rec, stop)
 		err := m.replaceCacheWithSpare(stCopy, diskDev)
@@ -1399,50 +1440,21 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 	return m.cacheStatus(rec), nil
 }
 
-func (m *Manager) RemoveSSDCache(id string) error {
-	if _, ok := m.rt.MasterKey(); !ok {
-		return errors.New("system is locked in Stage 1")
-	}
-	if cur := m.cacheJob(id); cur != nil && cur.Busy {
-		return fmt.Errorf("SSD cache operation is already in progress (%s)", cur.Label)
-	}
-	cfg, err := m.loadConfig()
-	if err != nil {
-		return err
-	}
-	idx := -1
-	for i := range cfg.Caches {
-		if cfg.Caches[i].ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return fmt.Errorf("SSD cache %q not found", id)
-	}
-	rec := cfg.Caches[idx]
-	m.setCacheJob(id, &PoolJobStatus{
-		Operation:  "remove",
-		Label:      "Removing SSD Cache",
-		Percent:    0,
-		Step:       1,
-		TotalSteps: 1,
-		Busy:       true,
-	})
-	m.emitJobProgress(rec.PoolID)
-	defer func() {
-		m.setCacheJob(id, nil)
-		m.emitJobProgress(rec.PoolID)
-	}()
-
-	sysInfo := system.CollectSystemInfo()
+func (m *Manager) removeSSDCacheWithRecord(id string, rec SSDCacheRecord, cfg PoolsConfig, onProgress func(float64)) error {
+	sysInfo := system.CollectSystemInfoCached(2 * time.Second)
 	if parts := cachePartitionsForRecord(rec, sysInfo.Disks, len(cfg.Caches)); len(parts) > 0 {
 		rec.Partitions = parts
 		rec.Disks = cacheDisksFromPartitions(parts)
 	}
+	if onProgress != nil {
+		onProgress(15)
+	}
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", rec.OriginLV); err != nil {
 		return fmt.Errorf("flush and detach SSD cache: %w", err)
+	}
+	if onProgress != nil {
+		onProgress(65)
 	}
 	cacheVolPath := filepath.Join("/dev", rec.VGName, rec.CacheVolName)
 	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", cacheVolPath)
@@ -1461,8 +1473,137 @@ func (m *Manager) RemoveSSDCache(id string) error {
 			_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", num, num), disk)
 		}
 	}
+	if onProgress != nil {
+		onProgress(90)
+	}
 	return m.updateConfig(func(latest *PoolsConfig) error {
 		removeCacheRecordAndHotSpareTargets(latest, id)
 		return nil
+	})
+}
+
+// StartRemoveSSDCache launches SSD cache removal (clean flush or forced discard) as a background job.
+func (m *Manager) StartRemoveSSDCache(id string, force bool) (*PoolJobStatus, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	if cur := m.cacheJob(id); cur != nil && cur.Busy {
+		return nil, fmt.Errorf("%w: %s", ErrLVMOperationConflict, cur.Label)
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for i := range cfg.Caches {
+		if cfg.Caches[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("SSD cache %q not found", id)
+	}
+	rec := cfg.Caches[idx]
+	label := "Removing SSD Cache"
+	if force {
+		label = "Force Removing SSD Cache"
+	}
+	releaseLVM, err := m.beginLVMOp(rec.VGName, label)
+	if err != nil {
+		return nil, err
+	}
+
+	job := &PoolJobStatus{
+		Operation:  "remove",
+		Label:      label,
+		Percent:    5,
+		Step:       1,
+		TotalSteps: 1,
+		Busy:       true,
+	}
+	m.setCacheJob(id, job)
+	m.emitJobProgress(rec.PoolID)
+
+	go func() {
+		defer releaseLVM()
+		onProgress := func(pct float64) {
+			m.updateCacheJobPercent(id, pct)
+			m.emitJobProgress(rec.PoolID)
+		}
+		var rmErr error
+		if force {
+			rmErr = m.forceRemoveSSDCacheWithRecord(id, rec, cfg, onProgress)
+		} else {
+			rmErr = m.removeSSDCacheWithRecord(id, rec, cfg, onProgress)
+		}
+		m.setCacheJob(id, nil)
+		m.InvalidateOverviewCache()
+		if rmErr != nil {
+			errMsg := rmErr.Error()
+			if !force {
+				errMsg += " — enable Force Remove to discard the broken cache and try to keep the volume data."
+			}
+			m.emitChange("ssd_cache_remove_failed", "error", "SSD cache removal failed", errMsg)
+			m.emitJobProgress(rec.PoolID)
+			return
+		}
+		detail := fmt.Sprintf("Cache %s flushed and detached.", id)
+		if force {
+			detail = fmt.Sprintf("Force-removed cache %s (dirty cache data discarded).", id)
+		}
+		m.emitChange("ssd_cache_removed", "info", "SSD cache removed", detail)
+		m.emitJobProgress(rec.PoolID)
+	}()
+
+	cp := *job
+	return &cp, nil
+}
+
+func (m *Manager) RemoveSSDCache(id string) error {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return errors.New("system is locked in Stage 1")
+	}
+	if cur := m.cacheJob(id); cur != nil && cur.Busy {
+		return fmt.Errorf("%w: %s", ErrLVMOperationConflict, cur.Label)
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i := range cfg.Caches {
+		if cfg.Caches[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("SSD cache %q not found", id)
+	}
+	rec := cfg.Caches[idx]
+	releaseLVM, err := m.beginLVMOp(rec.VGName, "Removing SSD Cache")
+	if err != nil {
+		return err
+	}
+	defer releaseLVM()
+
+	m.setCacheJob(id, &PoolJobStatus{
+		Operation:  "remove",
+		Label:      "Removing SSD Cache",
+		Percent:    0,
+		Step:       1,
+		TotalSteps: 1,
+		Busy:       true,
+	})
+	m.emitJobProgress(rec.PoolID)
+	defer func() {
+		m.setCacheJob(id, nil)
+		m.emitJobProgress(rec.PoolID)
+	}()
+
+	return m.removeSSDCacheWithRecord(id, rec, cfg, func(pct float64) {
+		m.updateCacheJobPercent(id, pct)
+		m.emitJobProgress(rec.PoolID)
 	})
 }

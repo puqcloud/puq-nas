@@ -503,6 +503,11 @@ func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, 
 	if busy, lbl := m.isPoolBusy(*pool); busy {
 		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
 	}
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Repairing Storage Pool")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
 
 	sysInfo := system.CollectSystemInfo()
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
@@ -689,6 +694,11 @@ func (m *Manager) ReplaceDrive(poolID, sourceDisk, targetDisk string) (*PoolReco
 	if rt == "basic" || rt == "raid0" || rt == "jbod" {
 		return nil, fmt.Errorf("Replace Drive requires a redundant RAID pool (%s has no redundancy)", strings.ToUpper(rt))
 	}
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Replacing Pool Drive")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
 
 	inPool := false
 	for _, pd := range pool.Disks {
@@ -810,6 +820,11 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 		byDev[d.DevPath] = d
 	}
 	expectedClass := poolExpectedMediaType(*pool, system.PreflightInfo{Disks: sysInfo.Disks})
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Adding Drive to Pool")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
 
 	cands := make([]DiskCandidate, 0, len(diskDevs))
 	for _, dev := range diskDevs {
@@ -1022,6 +1037,11 @@ func (m *Manager) ChangeRAIDType(poolID, targetRAID string, addDisks []string, a
 	if !allowed {
 		return nil, fmt.Errorf("cannot change RAID type from %s to %s", strings.ToUpper(pool.RAIDType), strings.ToUpper(target))
 	}
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Changing Pool RAID Type")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
 	if len(pool.Layers) != 1 {
 		return nil, errors.New("Change RAID Type requires a single-layer storage pool")
 	}

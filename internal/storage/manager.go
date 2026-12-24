@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -181,21 +183,21 @@ type PoolView struct {
 // VolumeView enriches VolumeRecord with live Btrfs mount, parent pool health, and usage telemetry.
 type VolumeView struct {
 	VolumeRecord
-	Mounted            bool           `json:"mounted"`
-	TotalBytes         uint64         `json:"total_bytes"`
-	UsedBytes          uint64         `json:"used_bytes"`
-	FreeBytes          uint64         `json:"free_bytes"`
-	LowCapacityWarning bool           `json:"low_capacity_warning"`
-	State              string         `json:"state"`
-	PoolHealthStatus   string         `json:"pool_health_status"`
-	Expanding          bool           `json:"expanding,omitempty"`
-	ActiveJob          *PoolJobStatus `json:"active_job,omitempty"`
-	ScrubState         string         `json:"scrub_state"`
-	ScrubNote          string         `json:"scrub_note,omitempty"`
-	DefragState        string         `json:"defrag_state"`
-	DefragNote         string         `json:"defrag_note,omitempty"`
-	BalanceState       string         `json:"balance_state,omitempty"`
-	BalanceNote        string         `json:"balance_note,omitempty"`
+	Mounted            bool                             `json:"mounted"`
+	TotalBytes         uint64                           `json:"total_bytes"`
+	UsedBytes          uint64                           `json:"used_bytes"`
+	FreeBytes          uint64                           `json:"free_bytes"`
+	LowCapacityWarning bool                             `json:"low_capacity_warning"`
+	State              string                           `json:"state"`
+	PoolHealthStatus   string                           `json:"pool_health_status"`
+	Expanding          bool                             `json:"expanding,omitempty"`
+	ActiveJob          *PoolJobStatus                   `json:"active_job,omitempty"`
+	ScrubState         string                           `json:"scrub_state"`
+	ScrubNote          string                           `json:"scrub_note,omitempty"`
+	DefragState        string                           `json:"defrag_state"`
+	DefragNote         string                           `json:"defrag_note,omitempty"`
+	BalanceState       string                           `json:"balance_state,omitempty"`
+	BalanceNote        string                           `json:"balance_note,omitempty"`
 	DedupState         string                           `json:"dedup_state,omitempty"`
 	DedupNote          string                           `json:"dedup_note,omitempty"`
 	DedupSavedBytes    uint64                           `json:"dedup_saved_bytes,omitempty"`
@@ -285,7 +287,17 @@ type StorageOverview struct {
 	Settings            StorageSettings           `json:"settings"`
 	SystemStorage       system.SystemStorageStats `json:"system_storage"`
 	SystemSyncJob       *PoolJobStatus            `json:"system_sync_job,omitempty"`
-	LocationWarnings    []SystemLocationWarning   `json:"location_warnings,omitempty"`
+	LocationWarnings    []SystemLocationWarning   `json:"location_warnings"`
+	Initializing        bool                      `json:"initializing,omitempty"`
+	InitPhase           string                    `json:"init_phase,omitempty"`
+	Degraded            bool                      `json:"degraded,omitempty"`
+	Stale               bool                      `json:"stale,omitempty"`
+	StaleWarning        string                    `json:"stale_warning,omitempty"`
+	CollectedAt         string                    `json:"collected_at,omitempty"`
+	SnapshotAgeMs       int64                     `json:"snapshot_age_ms,omitempty"`
+	LVMLocked           bool                      `json:"lvm_locked"`
+	LVMOperation        string                    `json:"lvm_operation,omitempty"`
+	CollectorLastError  string                    `json:"collector_last_error,omitempty"`
 }
 
 // CreatePoolRequest defines parameters to provision a new encrypted storage pool and optional initial volume.
@@ -340,8 +352,8 @@ type Manager struct {
 	volBenchmarkMaxConcurrent int
 	volBenchmarkRecords       map[string]VolumeBenchmarkRecord
 
-	advisorMu     sync.Mutex
-	advisorPrevIO map[string]advisorIOSample
+	advisorMu                 sync.Mutex
+	advisorPrevIO             map[string]advisorIOSample
 	volBenchmarkRecordsLoaded bool
 
 	locMu            sync.Mutex
@@ -377,17 +389,60 @@ type Manager struct {
 	fsRole        string
 	filesPeerSock string
 
-	dedupMu        sync.Mutex
-	dedupReports   map[string]*VolumeDedupReport
+	dedupMu             sync.Mutex
+	dedupReports        map[string]*VolumeDedupReport
 	volOpsMu            sync.Mutex
 	volOpsHistory       map[string]map[string]VolumeOperationRecord
 	volOpsHistoryLoaded bool
 	wipeMu              sync.Mutex
 	wipeJobs            map[string]*WipeJob
 	wipeCancels         map[string]context.CancelFunc
-	dedupCancels   map[string]context.CancelFunc
-	dedupLoaded    bool
-	dedupRangeHook dedupRangeFunc
+	dedupCancels        map[string]context.CancelFunc
+	dedupLoaded         bool
+	dedupRangeHook      dedupRangeFunc
+
+	lvmMu             sync.Mutex
+	lvmActiveOp       string
+	lvmActiveVG       string
+	lvmActiveSince    time.Time
+	lvmCacheMu        sync.Mutex
+	vgBytesCache      map[string]vgBytesEntry
+	ssdCacheTelemetry map[string]ssdCacheTelemetryEntry
+	foreignProbeCache map[string]foreignProbeEntry
+
+	autoMountMu  sync.Mutex
+	deletingVols map[string]bool
+
+	ovCacheMu           sync.Mutex
+	ovCached            *StorageOverview
+	ovCachedAt          time.Time
+	ovInFlight          bool
+	ovWaitCh            chan struct{}
+	ovWakeCh            chan struct{}
+	ovLastErr           string
+	reconcilePending    bool
+	corePeerSock        string
+	peerOvCached        *StorageOverview
+	peerOvCachedAt      time.Time
+	collectOverviewHook func() (StorageOverview, error)
+
+	locCfgMu       sync.Mutex
+	locCfgCached   *StorageLocationsConfig
+	locCfgCachedAt time.Time
+
+	logWorkerActive     int32
+	lastLogSyncAt       atomic.Value
+	logDmesgSkipCounter int
+	logRateWindows      map[string]*logRateWindow
+	logLastManualSync   time.Time
+
+	logCacheMu         sync.Mutex
+	logDiscoveredCache []discoveredLogFile
+	logDiscoveredBase  string
+	logDiscoveredAt    time.Time
+	logParsedFiles     map[string]*cachedParsedLogFile
+	logStateCache      cachedLogStorageState
+	logStateCacheAt    time.Time
 }
 
 // ReconcileSummary reports hardware/pool health and whether auto-replacement is needed.
@@ -420,7 +475,7 @@ func (m *Manager) RunAutoReplacePass() {
 
 // ReconcileSummary reconciles live hardware state and summarizes degraded pools/caches.
 func (m *Manager) ReconcileSummary() (ReconcileSummary, error) {
-	ov, err := m.Overview()
+	ov, err := m.OverviewCached(context.Background())
 	if err != nil {
 		return ReconcileSummary{HealthStatus: "unknown"}, err
 	}
@@ -466,15 +521,16 @@ func (m *Manager) emitChange(reason, severity, title, detail string) {
 // NewManager constructs a Storage Manager bound to a Stage 1/2 runtime Manager.
 func NewManager(rt *runtime.Manager) *Manager {
 	return &Manager{
-		rt:                     rt,
-		scrubs:                 make(map[string]*ScrubStatus),
-		defrags:                make(map[string]*ScrubStatus),
-		balances:               make(map[string]*ScrubStatus),
-		jobs:                   make(map[string]*PoolJobStatus),
-		expandingVols:          make(map[string]bool),
-		activeErases:           make(map[string]bool),
-		lowCapNotified:         make(map[string]bool),
-		foreignMnts:            make(map[string]ForeignVolume),
+		rt:                        rt,
+		scrubs:                    make(map[string]*ScrubStatus),
+		defrags:                   make(map[string]*ScrubStatus),
+		balances:                  make(map[string]*ScrubStatus),
+		jobs:                      make(map[string]*PoolJobStatus),
+		expandingVols:             make(map[string]bool),
+		deletingVols:              make(map[string]bool),
+		activeErases:              make(map[string]bool),
+		lowCapNotified:            make(map[string]bool),
+		foreignMnts:               make(map[string]ForeignVolume),
 		benchmarkJobs:             make(map[string]*DriveBenchmarkJob),
 		benchmarkRecords:          make(map[string]DriveBenchmarkRecord),
 		benchmarkMaxConcurrent:    2,
@@ -562,15 +618,21 @@ func (m *Manager) saveConfigUnlocked(cfg PoolsConfig) error {
 
 func (m *Manager) updateConfig(fn func(*PoolsConfig) error) error {
 	m.cfgMu.Lock()
-	defer m.cfgMu.Unlock()
 	cfg, err := m.loadConfigUnlocked()
 	if err != nil {
+		m.cfgMu.Unlock()
 		return err
 	}
 	if err := fn(&cfg); err != nil {
+		m.cfgMu.Unlock()
 		return err
 	}
-	return m.saveConfigUnlocked(cfg)
+	err = m.saveConfigUnlocked(cfg)
+	m.cfgMu.Unlock()
+	if err == nil {
+		m.InvalidateOverviewCache()
+	}
+	return err
 }
 
 // Plan previews horizontal RAID slicing for selected disks without modifying disk state.
@@ -953,6 +1015,10 @@ func (m *Manager) isDiskBusyEx(cfg PoolsConfig, devPath, diskID string, ignoreBe
 
 // Overview returns live status of pools, encrypted Btrfs volumes, disks, MD arrays, and foreign volumes.
 func (m *Manager) Overview() (StorageOverview, error) {
+	return m.collectOverview()
+}
+
+func (m *Manager) collectOverview() (StorageOverview, error) {
 	cfg, err := m.loadConfig()
 	if err != nil {
 		return StorageOverview{}, err
@@ -963,19 +1029,15 @@ func (m *Manager) Overview() (StorageOverview, error) {
 		changed := reconcilePoolsWithLiveMD(target, sysInfo.Arrays)
 		// Reconcile SSD caches BEFORE hot spares so shifted cache disks are not
 		// falsely misread during hot spare deduplication.
-		changed = m.reconcileCacheDevices(target, sysInfo.Disks) || changed
+		if locked, _ := m.lvmLockState(); !locked {
+			changed = m.reconcileCacheDevices(target, sysInfo.Disks) || changed
+		}
 		changed = resolveHotSpareRecords(target, sysInfo.Disks) || changed
 		changed = reconcileHotSpares(target, sysInfo.Disks) || changed
 		changed = reconcileDeactivatedDisks(target, sysInfo.Disks) || changed
 		return changed
 	}
 	cfgChanged := reconcileCfg(&cfg)
-	if cfgChanged {
-		_ = m.updateConfig(func(latest *PoolsConfig) error {
-			reconcileCfg(latest)
-			return nil
-		})
-	}
 	diskPool := make(map[string]PoolRecord)
 	for _, p := range cfg.Pools {
 		for _, d := range p.Disks {
@@ -1041,18 +1103,6 @@ func (m *Manager) Overview() (StorageOverview, error) {
 		}
 	}
 	if len(newDeactivated) > 0 {
-		_ = m.updateConfig(func(latest *PoolsConfig) error {
-			for _, item := range newDeactivated {
-				if d, ok := byDev[item.devPath]; ok {
-					if _, exists := isDiskDeactivated(*latest, d); !exists {
-						latest.DeactivatedDisks[diskDeactivatedKey(d)] = item.reason
-					}
-				} else if _, exists := latest.DeactivatedDisks[item.key]; !exists {
-					latest.DeactivatedDisks[item.key] = item.reason
-				}
-			}
-			return nil
-		})
 		for _, item := range newDeactivated {
 			go m.emitChange("disk_deactivated", "warning", fmt.Sprintf("Drive %s deactivated", item.devPath), item.reason)
 		}
@@ -1083,18 +1133,8 @@ func (m *Manager) Overview() (StorageOverview, error) {
 			}
 		}
 	}
-	if usbInternalDirty {
-		_ = m.updateConfig(func(c *PoolsConfig) error {
-			if c.InternalUSBDisks == nil {
-				c.InternalUSBDisks = make(map[string]bool)
-			}
-			for k, v := range cfg.InternalUSBDisks {
-				if v {
-					c.InternalUSBDisks[k] = true
-				}
-			}
-			return nil
-		})
+	if cfgChanged || len(newDeactivated) > 0 || usbInternalDirty {
+		m.scheduleReconcileSave()
 	}
 
 	externalDrives := probeExternalDrives(sysInfo.Disks, cfg)
@@ -1180,9 +1220,18 @@ func (m *Manager) Overview() (StorageOverview, error) {
 		diskViews = append(diskViews, dv)
 	}
 
+	var collectorErrors []string
+	var collectorDegraded bool
 	cacheViews := make([]SSDCacheStatus, 0, len(cfg.Caches))
 	for _, rec := range cfg.Caches {
-		cacheViews = append(cacheViews, *m.cacheStatus(rec))
+		cs, deg, errTxt := m.cacheStatusCached(rec)
+		if deg {
+			collectorDegraded = true
+		}
+		if errTxt != "" {
+			collectorErrors = append(collectorErrors, errTxt)
+		}
+		cacheViews = append(cacheViews, *cs)
 	}
 	mdProg := readMDStatProgress()
 
@@ -1247,7 +1296,13 @@ func (m *Manager) Overview() (StorageOverview, error) {
 	poolViews := make([]PoolView, 0, len(cfg.Pools))
 	poolViewByID := make(map[string]PoolView, len(cfg.Pools))
 	for _, p := range cfg.Pools {
-		tot, free := queryVGBytes(p.VGName)
+		tot, free, deg, errTxt := m.queryVGBytesCached(p.VGName)
+		if deg {
+			collectorDegraded = true
+		}
+		if errTxt != "" {
+			collectorErrors = append(collectorErrors, errTxt)
+		}
 		liveJob := poolJobs[p.ID]
 		hSt, hSum, insuff, degDrives, remTol, canRep, minRepBytes := evaluatePoolHealthView(p, sysInfo.Arrays, byDev, liveJob, cfg.DeactivatedDisks)
 		disconnected := make([]string, 0, insuff)
@@ -1499,7 +1554,7 @@ func (m *Manager) Overview() (StorageOverview, error) {
 		}
 	}
 
-	foreignList := discoverForeignVolumes(sysInfo.Disks, diskPool, nativeDevs, foreignSnap)
+	foreignList := m.discoverForeignVolumesCached(sysInfo.Disks, diskPool, nativeDevs, foreignSnap)
 
 	for _, lv := range lowCapAlerts {
 		pct := 0
@@ -1525,7 +1580,14 @@ func (m *Manager) Overview() (StorageOverview, error) {
 	overviewState := overviewDisplayState(healthStatus, poolViews, volViews, sysSyncBusy)
 	hotSpareViews := buildHotSpareViews(cfg, sysInfo.Disks)
 
-	return StorageOverview{
+	lvmLocked, lvmOp := m.lvmLockState()
+	lastErr := strings.Join(collectorErrors, "; ")
+	var staleWarn string
+	if collectorDegraded {
+		staleWarn = "LVM telemetry probe timed out or is busy; showing cached pool/cache capacity."
+	}
+
+	ov := StorageOverview{
 		State:               overviewState,
 		HealthStatus:        healthStatus,
 		HealthSummary:       healthSummary,
@@ -1543,7 +1605,15 @@ func (m *Manager) Overview() (StorageOverview, error) {
 		SystemStorage:       sysStorage,
 		SystemSyncJob:       sysSyncJob,
 		LocationWarnings:    m.SystemLocationWarnings(volViews),
-	}, nil
+		Degraded:            collectorDegraded,
+		Stale:               collectorDegraded,
+		StaleWarning:        staleWarn,
+		LVMLocked:           lvmLocked,
+		LVMOperation:        lvmOp,
+		CollectorLastError:  lastErr,
+	}
+	normalizeOverviewSlices(&ov)
+	return ov, nil
 }
 
 func (m *Manager) requireInitializedActiveDisk(devPath string, cfg PoolsConfig, md0Members map[string]bool, byDev map[string]system.DiskInfo) (system.DiskInfo, error) {
@@ -1642,6 +1712,12 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 	}
 
 	// Clean any residual GPT data partitions (>= 3) on verified free disks before slicing.
+	releaseLVM, err := m.beginLVMOp("", "Creating Storage Pool")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer releaseLVM()
+
 	for _, diskDev := range req.Disks {
 		_ = wipeDataPartitions(diskDev)
 	}
@@ -1787,6 +1863,12 @@ func (m *Manager) CreateVolume(req CreateVolumeRequest) (*VolumeRecord, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("pool %q not found", req.PoolID)
 	}
+
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Creating Volume")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
 
 	vName := strings.TrimSpace(req.Name)
 	if vName == "" {
@@ -1934,6 +2016,12 @@ func (m *Manager) ExpandVolume(volID string, addMiB uint64, useMax bool) error {
 		return fmt.Errorf("cannot expand volume while pool is busy (%s)", lbl)
 	}
 
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Expanding Volume")
+	if err != nil {
+		return err
+	}
+	defer releaseLVM()
+
 	_, freeBytes := queryVGBytes(pool.VGName)
 	if freeBytes <= pool.DRBDReserveBytes+SliceAlignBytes {
 		return errors.New("no expandable capacity left above 128 MiB DRBD reserve")
@@ -1981,48 +2069,220 @@ func (m *Manager) ExpandVolume(volID string, addMiB uint64, useMax bool) error {
 	return nil
 }
 
+func (m *Manager) setDeletingVolume(volID string, deleting bool) {
+	if m == nil || volID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.deletingVols == nil {
+		m.deletingVols = make(map[string]bool)
+	}
+	if deleting {
+		m.deletingVols[volID] = true
+	} else {
+		delete(m.deletingVols, volID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) isDeletingVolume(volID string) bool {
+	if m == nil || volID == "" {
+		return false
+	}
+	m.mu.Lock()
+	v := m.deletingVols[volID]
+	m.mu.Unlock()
+	return v
+}
+
+func mdArrayActiveInMDStat(mdDev string) (present bool, inactive bool) {
+	base := filepath.Base(mdDev)
+	raw, err := os.ReadFile("/proc/mdstat")
+	if err != nil {
+		return false, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && strings.TrimSuffix(fields[0], ":") == base {
+			return true, strings.EqualFold(fields[2], "inactive")
+		}
+	}
+	return false, false
+}
+
+func assembleMDLayerOperable(mdDev, uuid string) {
+	if mdDev == "" || uuid == "" {
+		return
+	}
+	present, inactive := mdArrayActiveInMDStat(mdDev)
+	if present && !inactive {
+		return
+	}
+	if inactive {
+		if err := runCmd("", nil, "mdadm", "--run", mdDev); err == nil {
+			if p2, in2 := mdArrayActiveInMDStat(mdDev); p2 && !in2 {
+				return
+			}
+		}
+		_ = runCmd("", nil, "mdadm", "--stop", mdDev)
+	}
+	if err := runCmd("", nil, "mdadm", "--assemble", mdDev, "--uuid="+uuid, "--run"); err == nil {
+		return
+	}
+	if err := runCmd("", nil, "mdadm", "--assemble", mdDev, "--uuid="+uuid, "--force", "--run"); err == nil {
+		return
+	}
+	_ = runCmd("", nil, "mdadm", "--assemble", mdDev, "--uuid="+uuid, "--force", "--run", "--scan")
+}
+
+func activatePoolVGOperable(vgName string, noUdevEnv []string) error {
+	if vgName == "" {
+		return nil
+	}
+	_ = runCmd("", noUdevEnv, "lvm", "vgscan")
+	if err := runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", vgName); err == nil {
+		return nil
+	}
+	if err := runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "degraded", vgName); err == nil {
+		return nil
+	}
+	return runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", vgName)
+}
+
+func ensureLUKSMappedOperable(passphrase string, noUdevEnv []string, lvPath, mapperName string, allowDiscards bool) error {
+	mapperPath := filepath.Join("/dev/mapper", mapperName)
+	if _, err := os.Stat(mapperPath); err == nil {
+		if runCmd("", noUdevEnv, "cryptsetup", "status", mapperName) == nil {
+			return nil
+		}
+		_ = runCmd("", noUdevEnv, "cryptsetup", "close", mapperName)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := os.Stat(lvPath); err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return openLUKS2Volume(passphrase, noUdevEnv, lvPath, mapperName, allowDiscards)
+}
+
+func btrfsMountFallbackOptions(atimeMode string, commitSec int, allowDiscards bool) []string {
+	primary := btrfsMountOptions(atimeMode, commitSec, allowDiscards)
+	atimeOpt := normalizeAtimeMode(atimeMode)
+	return []string{
+		primary,
+		"degraded," + primary,
+		fmt.Sprintf("clear_cache,space_cache=v2,%s", atimeOpt),
+		"usebackuproot," + primary,
+		fmt.Sprintf("degraded,usebackuproot,clear_cache,space_cache=v2,%s", atimeOpt),
+	}
+}
+
+func mountBtrfsOperable(mapperPath, mountPath, atimeMode string, commitSec int, allowDiscards bool) error {
+	if mounted, _, _, _ := inspectBtrfsMount(mountPath); mounted {
+		return nil
+	}
+	if err := os.MkdirAll(mountPath, 0o755); err != nil {
+		return err
+	}
+	var lastErr error
+	for i, opts := range btrfsMountFallbackOptions(atimeMode, commitSec, allowDiscards) {
+		if err := runCmd("", nil, "mount", "-t", "btrfs", "-o", opts, mapperPath, mountPath); err == nil {
+			if i > 0 {
+				log.Printf("mounted %s at %s using resilient fallback options (%s)", mapperPath, mountPath, opts)
+			}
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+// EnsureNativePoolsMounted checks if any configured encrypted volume is unmounted and mounts
+// all operable pools/volumes in the background (even while degraded or resyncing).
+func (m *Manager) EnsureNativePoolsMounted() bool {
+	if m == nil || m.rt == nil {
+		return false
+	}
+	key, ok := m.rt.MasterKey()
+	if !ok || key == "" {
+		return false
+	}
+	cfg, err := m.loadConfig()
+	if err != nil || len(cfg.Volumes) == 0 {
+		return false
+	}
+	needMount := false
+	for _, v := range cfg.Volumes {
+		if m.isDeletingVolume(v.ID) {
+			continue
+		}
+		if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); !mounted {
+			needMount = true
+			break
+		}
+	}
+	if !needMount {
+		return false
+	}
+	mountedNow := m.autoMountNativePoolsCount(key)
+	if mountedNow > 0 {
+		_ = m.ReconcileFileServices()
+		m.InvalidateOverviewCache()
+		m.emitChange("volume_auto_mounted", "info", "Storage — Encrypted volume(s) mounted", fmt.Sprintf("Mounted %d storage volume(s).", mountedNow))
+		return true
+	}
+	return false
+}
+
 // AutoMountNativePools runs upon Stage 2 unlock to assemble pools, activate LVM VGs,
 // unlock native LUKS2 volumes, and mount Btrfs filesystems cleanly.
 func (m *Manager) AutoMountNativePools(passphrase string) {
+	_ = m.autoMountNativePoolsCount(passphrase)
+}
+
+func (m *Manager) autoMountNativePoolsCount(passphrase string) int {
+	m.autoMountMu.Lock()
+	defer m.autoMountMu.Unlock()
+
 	cfg, err := m.loadConfig()
 	if err != nil {
-		return
+		return 0
 	}
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 
 	for _, p := range cfg.Pools {
 		for _, layer := range p.Layers {
-			if layer.MDDev != "" && layer.UUID != "" {
-				if _, statErr := os.Stat(layer.MDDev); statErr != nil {
-					_ = runCmd("", nil, "mdadm", "--assemble", layer.MDDev, "--uuid="+layer.UUID, "--run")
-				}
-			}
+			assembleMDLayerOperable(layer.MDDev, layer.UUID)
 		}
 		applyPoolStripeCache(p)
-		_ = runCmd("", noUdevEnv, "lvm", "vgscan")
-		if err := runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", p.VGName); err != nil {
-			_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", p.VGName)
-		}
+		_ = activatePoolVGOperable(p.VGName, noUdevEnv)
 	}
 
 	poolAllowDiscards := make(map[string]bool, len(cfg.Pools))
 	for _, p := range cfg.Pools {
 		poolAllowDiscards[p.ID] = p.AllowDiscards
 	}
+	mountedCount := 0
 	for _, v := range cfg.Volumes {
+		if m.isDeletingVolume(v.ID) {
+			continue
+		}
 		if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); mounted {
 			continue
 		}
 		allowDiscards := poolAllowDiscards[v.PoolID]
-		mapperPath := filepath.Join("/dev/mapper", v.MapperName)
-		if _, err := os.Stat(mapperPath); err != nil {
-			if err := openLUKS2Volume(passphrase, noUdevEnv, v.LVPath, v.MapperName, allowDiscards); err != nil {
-				continue
-			}
+		if err := ensureLUKSMappedOperable(passphrase, noUdevEnv, v.LVPath, v.MapperName, allowDiscards); err != nil {
+			log.Printf("auto-mount unlock failed for %s (%s): %v", v.Name, v.LVPath, err)
+			continue
 		}
-		_ = os.MkdirAll(v.MountPath, 0o755)
-		mountOpts := btrfsMountOptions(v.AtimeMode, m.effectiveCommitSec(v.CommitIntervalSec), allowDiscards)
-		_ = runCmd("", nil, "mount", "-t", "btrfs", "-o", mountOpts, mapperPath, v.MountPath)
+		mapperPath := filepath.Join("/dev/mapper", v.MapperName)
+		if err := mountBtrfsOperable(mapperPath, v.MountPath, v.AtimeMode, m.effectiveCommitSec(v.CommitIntervalSec), allowDiscards); err != nil {
+			log.Printf("auto-mount btrfs failed for %s (%s): %v", v.Name, v.MountPath, err)
+			continue
+		}
+		mountedCount++
 	}
 	applyRAIDSpeedLimits(cfg.Settings.SpeedLimitMinKB, cfg.Settings.SpeedLimitMaxKB)
 	if os.Geteuid() == 0 {
@@ -2030,6 +2290,7 @@ func (m *Manager) AutoMountNativePools(passphrase string) {
 	}
 	m.cleanupHotSpareDrives(cfg)
 	m.purgeSharedFoldersNotInVolumes(cfg.Volumes)
+	return mountedCount
 }
 
 func (m *Manager) cleanupHotSpareDrives(cfg PoolsConfig) {
@@ -2051,6 +2312,9 @@ func (m *Manager) cleanupHotSpareDrives(cfg PoolsConfig) {
 }
 
 func (m *Manager) mountVolumeRecord(cfg PoolsConfig, vol VolumeRecord, key string) error {
+	m.autoMountMu.Lock()
+	defer m.autoMountMu.Unlock()
+
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	allowDiscards := false
 	for _, p := range cfg.Pools {
@@ -2059,34 +2323,18 @@ func (m *Manager) mountVolumeRecord(cfg PoolsConfig, vol VolumeRecord, key strin
 		}
 		allowDiscards = p.AllowDiscards
 		for _, layer := range p.Layers {
-			if layer.MDDev != "" && layer.UUID != "" {
-				if _, err := os.Stat(layer.MDDev); err != nil {
-					_ = runCmd("", nil, "mdadm", "--assemble", layer.MDDev, "--uuid="+layer.UUID, "--run")
-				}
-			}
+			assembleMDLayerOperable(layer.MDDev, layer.UUID)
 		}
 		applyPoolStripeCache(p)
-		_ = runCmd("", noUdevEnv, "lvm", "vgscan")
-		if err := runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", p.VGName); err != nil {
-			if errPartial := runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", p.VGName); errPartial != nil {
-				return fmt.Errorf("activate pool %s: %w", p.Name, err)
-			}
+		if err := activatePoolVGOperable(p.VGName, noUdevEnv); err != nil {
+			return fmt.Errorf("activate pool %s: %w", p.Name, err)
 		}
+	}
+	if err := ensureLUKSMappedOperable(key, noUdevEnv, vol.LVPath, vol.MapperName, allowDiscards); err != nil {
+		return fmt.Errorf("unlock volume %s: %w", vol.Name, err)
 	}
 	mapperPath := filepath.Join("/dev/mapper", vol.MapperName)
-	if _, err := os.Stat(mapperPath); err != nil {
-		if err := openLUKS2Volume(key, noUdevEnv, vol.LVPath, vol.MapperName, allowDiscards); err != nil {
-			return fmt.Errorf("unlock volume %s: %w", vol.Name, err)
-		}
-	}
-	if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
-		return nil
-	}
-	if err := os.MkdirAll(vol.MountPath, 0o755); err != nil {
-		return err
-	}
-	mountOpts := btrfsMountOptions(vol.AtimeMode, m.effectiveCommitSec(vol.CommitIntervalSec), allowDiscards)
-	if err := runCmd("", nil, "mount", "-t", "btrfs", "-o", mountOpts, mapperPath, vol.MountPath); err != nil {
+	if err := mountBtrfsOperable(mapperPath, vol.MountPath, vol.AtimeMode, m.effectiveCommitSec(vol.CommitIntervalSec), allowDiscards); err != nil {
 		return fmt.Errorf("mount volume %s: %w", vol.Name, err)
 	}
 	return nil
@@ -2408,6 +2656,11 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 			}
 		}
 		if len(targets) == 0 {
+			if healed, hErr := m.healMissingMD1Members(sysInfo, true); hErr != nil {
+				return hErr
+			} else if healed {
+				return nil
+			}
 			return errors.New("no uninitialized drives found")
 		}
 	} else {
@@ -2543,6 +2796,7 @@ func growAndAddMDMany(mdDev string, parts []string) error {
 		return nil
 	}
 	_ = runCmd("", nil, "mdadm", "--readwrite", mdDev)
+	_ = runCmd("", nil, "mdadm", "--grow", mdDev, "--bitmap=internal")
 	_ = runCmd("", nil, "mdadm", mdDev, "--fail", "detached")
 	_ = runCmd("", nil, "mdadm", mdDev, "--remove", "detached")
 	curSlots := readSysfsRAIDDisks(mdDev)
@@ -2789,4 +3043,86 @@ func refreshLUKS2Volume(passphrase string, env []string, mapperName string, allo
 		return nil
 	}
 	return runCmd(passphrase, env, "cryptsetup", baseArgs...)
+}
+
+// HealDegradedSystemMD1 non-destructively re-adds missing p2 swap partitions of active md0 members into md1.
+func (m *Manager) HealDegradedSystemMD1() {
+	if m == nil || m.isSystemSyncActive() {
+		return
+	}
+	_, _ = m.healMissingMD1Members(system.CollectSystemInfo(), false)
+}
+
+func (m *Manager) healMissingMD1Members(sysInfo system.SystemInfo, withJob bool) (bool, error) {
+	if _, err := os.Stat("/dev/md1"); err != nil {
+		return false, nil
+	}
+	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	md1Members := make(map[string]bool)
+	for _, arr := range sysInfo.Arrays {
+		if arr.Name != "md1" {
+			continue
+		}
+		for _, member := range arr.Members {
+			if strings.Contains(member, "(F)") {
+				continue
+			}
+			if idx := strings.Index(member, "["); idx > 0 {
+				md1Members[member[:idx]] = true
+			}
+		}
+	}
+
+	var missingP2 []string
+	var targetDisks []string
+	for _, d := range sysInfo.Disks {
+		if d.IsBootUSB || d.ReadOnly || !md0Members[d.Name] {
+			continue
+		}
+		p2 := boot.PartitionPath(d.DevPath, 2)
+		if md1Members[filepath.Base(p2)] {
+			continue
+		}
+		if _, err := os.Stat(p2); err == nil {
+			missingP2 = append(missingP2, p2)
+			targetDisks = append(targetDisks, d.DevPath)
+		}
+	}
+	if len(missingP2) == 0 {
+		return false, nil
+	}
+
+	if withJob {
+		m.setSystemSyncJob(targetDisks, &PoolJobStatus{
+			Operation:  "sys_sync",
+			Label:      fmt.Sprintf("Repairing system swap mirror (md1) across %d drive(s)", len(missingP2)),
+			Percent:    15,
+			Step:       1,
+			TotalSteps: 2,
+			Busy:       true,
+		})
+		m.emitJobProgress("system")
+	}
+
+	_ = runCmd("", nil, "mdadm", "--readwrite", "/dev/md1")
+	_ = runCmd("", nil, "mdadm", "--grow", "/dev/md1", "--bitmap=internal")
+	_ = runCmd("", nil, "mdadm", "/dev/md1", "--fail", "detached")
+	_ = runCmd("", nil, "mdadm", "/dev/md1", "--remove", "detached")
+
+	for _, p2 := range missingP2 {
+		if err := runCmd("", nil, "mdadm", "--manage", "/dev/md1", "--re-add", p2); err == nil {
+			continue
+		}
+		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
+		if err := runCmd("", nil, "mdadm", "--manage", "/dev/md1", "--add", p2); err != nil {
+			if withJob {
+				m.setSystemSyncJob(nil, nil)
+			}
+			return false, fmt.Errorf("re-add %s to /dev/md1: %w", p2, err)
+		}
+	}
+	if withJob {
+		m.watchSystemMDProgressAsync(targetDisks)
+	}
+	return true, nil
 }

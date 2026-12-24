@@ -107,8 +107,15 @@ func TestAppIsolationAdminVsUserAndPersonal2FA(t *testing.T) {
 	if _, _, twoFAReq, lErr := mgr.LoginWithAuth("bob", "StrongVault99!", "", "10.0.0.2", false); lErr == nil || !twoFAReq {
 		t.Fatalf("expected LoginWithAuth without TOTP to request 2FA, got twoFAReq=%v err=%v", twoFAReq, lErr)
 	}
-	if tok2, _, _, lErr := mgr.LoginWithAuth("bob", "StrongVault99!", codeNow, "10.0.0.2", false); lErr != nil || tok2 == "" {
-		t.Fatalf("expected LoginWithAuth with valid TOTP to succeed, got err=%v", lErr)
+	if _, _, _, lErr := mgr.LoginWithAuth("bob", "StrongVault99!", codeNow, "10.0.0.2", false); lErr == nil {
+		t.Fatal("expected setup TOTP code to be rejected on subsequent login")
+	}
+	nextCode, err := ComputeTOTPCode(setup.Secret, time.Now().UTC().Add(totpPeriodSec*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok2, _, _, lErr := mgr.LoginWithAuth("bob", "StrongVault99!", nextCode, "10.0.0.2", false); lErr != nil || tok2 == "" {
+		t.Fatalf("expected LoginWithAuth with next-step TOTP to succeed, got err=%v", lErr)
 	}
 	if err := mgr.DisablePersonal2FA("bob", "StrongVault99!"); err != nil {
 		t.Fatalf("DisablePersonal2FA: %v", err)

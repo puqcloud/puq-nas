@@ -69,6 +69,14 @@ type Manager struct {
 	ops         map[string]DriverOperationProgress
 	opCancels   map[string]context.CancelFunc
 	opsLastEmit map[string]time.Time
+
+	cacheMu           sync.Mutex
+	dockerReadyCached bool
+	dockerCheckedAt   time.Time
+	overviewCached    *DriversOverviewResponse
+	overviewCachedAt  time.Time
+	overviewInFlight  bool
+	overviewWaitCh    chan struct{}
 }
 
 // NewManager creates a Driver Manager backed by vault.luks via rt.
@@ -202,7 +210,11 @@ func (m *Manager) saveStateUnlocked(st DriversVaultState) error {
 	if err != nil {
 		return err
 	}
-	return m.rt.WriteVaultFile(driversStateVaultFile, append(raw, '\n'))
+	if err := m.rt.WriteVaultFile(driversStateVaultFile, append(raw, '\n')); err != nil {
+		return err
+	}
+	m.InvalidateOverviewCache()
+	return nil
 }
 
 func (m *Manager) loadAcceptancesUnlocked() ([]LicenseAcceptance, error) {
@@ -237,7 +249,11 @@ func (m *Manager) saveAcceptancesUnlocked(list []LicenseAcceptance) error {
 	if err != nil {
 		return err
 	}
-	return m.rt.WriteVaultFile(licenseAcceptancesVault, append(raw, '\n'))
+	if err := m.rt.WriteVaultFile(licenseAcceptancesVault, append(raw, '\n')); err != nil {
+		return err
+	}
+	m.InvalidateOverviewCache()
+	return nil
 }
 
 func hasAcceptedLicense(list []LicenseAcceptance, pkgID, version, eulaHash string) bool {
@@ -281,13 +297,88 @@ func (m *Manager) resolveDockerSocket() string {
 }
 
 func (m *Manager) emit(reason, severity, title, detail string) {
+	m.InvalidateOverviewCache()
 	if m.opts.OnChange != nil {
 		m.opts.OnChange(reason, severity, title, detail)
 	}
 }
 
+// InvalidateOverviewCache clears cached DriversOverviewResponse after driver mutations.
+func (m *Manager) InvalidateOverviewCache() {
+	m.cacheMu.Lock()
+	m.overviewCached = nil
+	m.overviewCachedAt = time.Time{}
+	m.cacheMu.Unlock()
+}
+
 // Overview returns the complete Driver Manager state, matched local PCI hardware, CDI specs, and license audit log.
-func (m *Manager) Overview(_ context.Context) (DriversOverviewResponse, error) {
+func (m *Manager) Overview(ctx context.Context) (DriversOverviewResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.cacheMu.Lock()
+	if m.overviewCached != nil && time.Since(m.overviewCachedAt) < 15*time.Second {
+		cp := *m.overviewCached
+		m.cacheMu.Unlock()
+		return cp, nil
+	}
+	hasPrev := m.overviewCached != nil
+	var prev DriversOverviewResponse
+	if hasPrev {
+		prev = *m.overviewCached
+	}
+	var waitCh chan struct{}
+	if !m.overviewInFlight {
+		m.overviewInFlight = true
+		waitCh = make(chan struct{})
+		m.overviewWaitCh = waitCh
+		go func(ch chan struct{}) {
+			_, _ = m.collectOverview(context.Background())
+			m.cacheMu.Lock()
+			m.overviewInFlight = false
+			close(ch)
+			m.cacheMu.Unlock()
+		}(waitCh)
+	} else {
+		waitCh = m.overviewWaitCh
+	}
+	m.cacheMu.Unlock()
+
+	if hasPrev {
+		select {
+		case <-waitCh:
+			m.cacheMu.Lock()
+			if m.overviewCached != nil {
+				cp := *m.overviewCached
+				m.cacheMu.Unlock()
+				return cp, nil
+			}
+			m.cacheMu.Unlock()
+			return prev, nil
+		case <-time.After(600 * time.Millisecond):
+			return prev, nil
+		case <-ctx.Done():
+			return prev, nil
+		}
+	}
+
+	select {
+	case <-waitCh:
+	case <-ctx.Done():
+		return DriversOverviewResponse{}, ctx.Err()
+	}
+	m.cacheMu.Lock()
+	if m.overviewCached != nil {
+		cp := *m.overviewCached
+		m.cacheMu.Unlock()
+		return cp, nil
+	}
+	m.cacheMu.Unlock()
+	return m.collectOverview(ctx)
+}
+
+func (m *Manager) collectOverview(_ context.Context) (DriversOverviewResponse, error) {
+
 	m.mu.Lock()
 	st, err := m.loadStateUnlocked()
 	if err != nil {
@@ -305,15 +396,27 @@ func (m *Manager) Overview(_ context.Context) (DriversOverviewResponse, error) {
 	tempDir, tempErr := m.resolveTempStorageDir()
 	dockerReady := false
 	if m.opts.ResolveDockerSocket != nil {
-		dSock := m.resolveDockerSocket()
-		if _, err := os.Stat(dSock); err == nil {
-			pingCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-			dockerReady = docker.NewEngineClient(dSock).Ping(pingCtx) == nil
-			cancel()
+		m.cacheMu.Lock()
+		dockerFresh := !m.dockerCheckedAt.IsZero() && time.Since(m.dockerCheckedAt) < 5*time.Second
+		cachedReady := m.dockerReadyCached
+		m.cacheMu.Unlock()
+		if dockerFresh {
+			dockerReady = cachedReady
+		} else {
+			dSock := m.resolveDockerSocket()
+			if _, err := os.Stat(dSock); err == nil {
+				pingCtx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+				dockerReady = docker.NewEngineClient(dSock).Ping(pingCtx) == nil
+				cancel()
+			}
+			m.cacheMu.Lock()
+			m.dockerReadyCached = dockerReady
+			m.dockerCheckedAt = time.Now()
+			m.cacheMu.Unlock()
 		}
 	}
 
-	var locWarnings []string
+	locWarnings := make([]string, 0)
 	if sysErr != nil || sysAppsDir == "" {
 		locWarnings = append(locWarnings, "System Applications (@puq-system) is not configured in Storage Locations. Assign a volume before installing drivers.")
 	}
@@ -448,7 +551,25 @@ func (m *Manager) Overview(_ context.Context) (DriversOverviewResponse, error) {
 		}
 	}
 
-	return DriversOverviewResponse{
+	if gpuNodes == nil {
+		gpuNodes = []string{}
+	}
+	if gpuTargets == nil {
+		gpuTargets = []HostGPUTarget{}
+	}
+	cdiSpecs := ListCDISpecs(m.opts.CDIDir)
+	if cdiSpecs == nil {
+		cdiSpecs = []CDISpecSummary{}
+	}
+	activeOps := m.ListOperations()
+	if activeOps == nil {
+		activeOps = []DriverOperationProgress{}
+	}
+	if acceptances == nil {
+		acceptances = []LicenseAcceptance{}
+	}
+
+	resp := DriversOverviewResponse{
 		KernelRelease:     krel,
 		Arch:              runtime.GOARCH,
 		SystemAppsReady:   sysErr == nil && sysAppsDir != "",
@@ -459,14 +580,19 @@ func (m *Manager) Overview(_ context.Context) (DriversOverviewResponse, error) {
 		LocationWarnings:  locWarnings,
 		RepositoryURL:     st.RepositoryURL,
 		Drivers:           views,
-		CDISpecs:          ListCDISpecs(m.opts.CDIDir),
+		CDISpecs:          cdiSpecs,
 		GPUTargets:        gpuTargets,
 		GPUTools:          ProbeHostGPUTools(m.opts.RuntimeBinDir),
 		IGPUBIOSHint:      DetectHiddenCPUIntegratedGPU(m.opts.SysRoot, m.opts.ProcRoot, pciDevices, st.Installed),
 		AcceptedLicenses:  acceptances,
 		DetectedGPUNodes:  gpuNodes,
-		ActiveOperations:  m.ListOperations(),
-	}, nil
+		ActiveOperations:  activeOps,
+	}
+	m.cacheMu.Lock()
+	m.overviewCached = &resp
+	m.overviewCachedAt = time.Now()
+	m.cacheMu.Unlock()
+	return resp, nil
 }
 
 func matchHardwareForItem(item CatalogItem, devs []system.SystemDevice) []MatchedHardwareDevice {

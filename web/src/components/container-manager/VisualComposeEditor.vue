@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { Plus, Trash2, Cpu, HardDrive, FolderOpen, Network, Shield, Eye, EyeOff, Loader2 } from 'lucide-vue-next'
+import { computed, onMounted, ref, watch } from 'vue'
+import { Plus, Trash2, Cpu, HardDrive, FolderOpen, Network, Shield, Eye, EyeOff, Loader2, Activity } from 'lucide-vue-next'
 import VolumePickerModal from './VolumePickerModal.vue'
 import QuotaVolumeModal from './QuotaVolumeModal.vue'
 
@@ -33,7 +33,7 @@ export interface VisualService {
   depends_on?: Array<{ service: string; condition?: string }>
   command?: string
   entrypoint?: string
-  healthcheck?: { disable?: boolean; test?: string; interval?: string; timeout?: string; retries?: number; start_period?: string }
+  healthcheck?: { disable?: boolean; test?: string; interval?: string; timeout?: string; retries?: number; start_period?: string; start_interval?: string }
   gpu_ids?: string[]
   devices?: string[]
   group_add?: string[]
@@ -121,10 +121,90 @@ const model = computed({
 
 const svc = computed<VisualService | undefined>(() => model.value.services[selectedIdx.value])
 
+function sanitizeServicePart(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[-_.]+|[-_.]+$/g, '')
+    .slice(0, 63)
+}
+
+const projectPrefix = computed(() => {
+  const p = sanitizeServicePart(props.projectName || '')
+  return p ? `${p}_` : ''
+})
+
+const svcSuffix = computed({
+  get: () => {
+    const full = svc.value?.name || ''
+    if (projectPrefix.value && full.startsWith(projectPrefix.value)) {
+      return full.slice(projectPrefix.value.length)
+    }
+    return full
+  },
+  set: (val: string) => {
+    if (!svc.value) return
+    const suffix = sanitizeServicePart(val)
+    svc.value.name = projectPrefix.value + suffix
+  },
+})
+
+const fullServiceName = computed(() => {
+  const suffix = svcSuffix.value
+  if (!suffix) return projectPrefix.value ? `${projectPrefix.value}service` : ''
+  return `${projectPrefix.value}${suffix}`
+})
+
+function isServiceHealthcheck(s: VisualService): boolean {
+  const hc = s.healthcheck
+  if (!hc) return false
+  return Boolean(hc.disable || hc.test?.trim() || hc.interval || hc.timeout || hc.retries || hc.start_period || hc.start_interval)
+}
+
+const healthcheckConfigured = computed(() => (svc.value ? isServiceHealthcheck(svc.value) : false))
+
+function toggleHealthcheck(enabled: boolean) {
+  if (!svc.value) return
+  if (enabled) {
+    svc.value.healthcheck = {
+      test: svc.value.healthcheck?.test || '',
+      interval: svc.value.healthcheck?.interval || '30s',
+      timeout: svc.value.healthcheck?.timeout || '10s',
+      retries: svc.value.healthcheck?.retries || 3,
+      start_period: svc.value.healthcheck?.start_period || '',
+      start_interval: svc.value.healthcheck?.start_interval || '',
+      disable: false,
+    }
+  } else {
+    delete svc.value.healthcheck
+  }
+}
+
+watch(
+  () => props.projectName,
+  (newName, oldName) => {
+    const oldPart = sanitizeServicePart(oldName || '')
+    const newPart = sanitizeServicePart(newName || '')
+    const oldPrefix = oldPart ? `${oldPart}_` : ''
+    const newPrefix = newPart ? `${newPart}_` : ''
+    if (oldPrefix === newPrefix) return
+    for (const s of model.value.services || []) {
+      let suffix = (s.name || '').trim()
+      if (oldPrefix && suffix.startsWith(oldPrefix)) suffix = suffix.slice(oldPrefix.length)
+      if (newPrefix && suffix.startsWith(newPrefix)) suffix = suffix.slice(newPrefix.length)
+      suffix = sanitizeServicePart(suffix)
+      if (suffix) s.name = newPrefix + suffix
+    }
+  },
+)
+
 function addService() {
-  const idx = model.value.services.length + 1
+  let idx = model.value.services.length + 1
+  const existing = new Set((model.value.services || []).map((s) => s.name))
+  while (existing.has(`${projectPrefix.value}service-${idx}`)) idx++
   model.value.services.push({
-    name: `service-${idx}`,
+    name: `${projectPrefix.value}service-${idx}`,
     image: 'nginx:alpine',
     restart: 'unless-stopped',
     ports: [],
@@ -370,7 +450,8 @@ onMounted(async () => {
         :style="selectedIdx === idx ? undefined : { borderColor: 'var(--puq-border-strong)', backgroundColor: 'var(--puq-bg-card)', color: 'var(--puq-text)' }"
         @click="selectedIdx = idx"
       >
-        <span>{{ s.name || `service-${idx + 1}` }}</span>
+        <span>{{ s.name || `${projectPrefix}service-${idx + 1}` }}</span>
+        <Activity v-if="isServiceHealthcheck(s)" class="w-3 h-3 text-emerald-500 shrink-0" title="Healthcheck configured" />
         <Trash2 v-if="model.services.length > 1" class="w-3 h-3 opacity-60 hover:text-rose-500" @click.stop="removeService(idx)" />
       </button>
       <button type="button" class="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed hover:border-sky-500 cursor-pointer" style="border-color: var(--puq-border-strong); color: var(--puq-text-muted);" @click="addService">
@@ -388,7 +469,11 @@ onMounted(async () => {
         <div class="p-3.5 grid grid-cols-1 md:grid-cols-4 gap-3">
           <div>
             <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Service Name</label>
-            <input v-model="svc.name" type="text" class="w-full rounded-lg border px-2.5 py-1.5 focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            <div class="flex items-stretch rounded-lg border overflow-hidden focus-within:border-sky-500 focus-within:ring-2 focus-within:ring-sky-500/20" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input);">
+              <span v-if="projectPrefix" class="px-2 py-1.5 font-mono text-[11px] select-none border-r flex items-center" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text-muted);">{{ projectPrefix }}</span>
+              <input v-model="svcSuffix" type="text" placeholder="web" class="flex-1 min-w-0 px-2.5 py-1.5 font-mono focus:outline-none" style="background-color: transparent; color: var(--puq-text);" />
+            </div>
+            <div class="mt-1 text-[10px] font-mono" style="color: var(--puq-text-subtle);">Full service key: {{ fullServiceName || '—' }}</div>
           </div>
           <div class="md:col-span-2">
             <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Image</label>
@@ -644,6 +729,55 @@ onMounted(async () => {
             <label v-if="!newNetExternal" class="flex items-center gap-1 cursor-pointer"><input v-model="newNetInternal" type="checkbox" /> Internal</label>
             <button type="button" class="px-2.5 py-1 rounded-lg bg-emerald-600/15 border border-emerald-500/50 text-emerald-500 font-medium cursor-pointer" @click="addProjectNetwork">+ Add Network</button>
           </div>
+        </div>
+      </div>
+
+      <!-- Healthcheck -->
+      <div class="rounded-xl border shadow-sm overflow-hidden" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
+        <div class="px-3.5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
+          <span class="font-semibold flex items-center gap-1.5"><Activity class="w-3.5 h-3.5 text-emerald-500" /> Healthcheck</span>
+          <label class="flex items-center gap-1.5 cursor-pointer select-none">
+            <input type="checkbox" :checked="Boolean(svc.healthcheck)" @change="toggleHealthcheck(($event.target as HTMLInputElement).checked)" />
+            <span>Configure healthcheck</span>
+          </label>
+        </div>
+        <div v-if="svc.healthcheck" class="p-3.5 space-y-3">
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="md:col-span-2">
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Test command (CMD-SHELL)</label>
+              <input v-model="svc.healthcheck.test" type="text" placeholder="curl -f http://localhost/ || exit 1" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Interval</label>
+              <input v-model="svc.healthcheck.interval" type="text" placeholder="30s" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Timeout</label>
+              <input v-model="svc.healthcheck.timeout" type="text" placeholder="10s" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Retries</label>
+              <input v-model.number="svc.healthcheck.retries" type="number" min="0" placeholder="3" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Start Period</label>
+              <input v-model="svc.healthcheck.start_period" type="text" placeholder="20s" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+            <div>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Start Interval</label>
+              <input v-model="svc.healthcheck.start_interval" type="text" placeholder="5s" class="w-full rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="svc.healthcheck.disable" type="checkbox" />
+              <span>Disable inherited image healthcheck (disable: true)</span>
+            </label>
+            <span class="text-[11px]" style="color: var(--puq-text-muted);">A container with a configured healthcheck reports <code class="font-mono">healthy</code> / <code class="font-mono">unhealthy</code> / <code class="font-mono">starting</code> status.</span>
+          </div>
+        </div>
+        <div v-else class="px-3.5 py-2.5 text-[11px]" style="color: var(--puq-text-subtle);">
+          No healthcheck configured for this service.
         </div>
       </div>
 

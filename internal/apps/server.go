@@ -3,10 +3,12 @@
 package apps
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +43,17 @@ func NewServer(mgr *Manager) *Server {
 
 // Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
-	return svc.RequestIDMiddleware(s.mux)
+	return svc.RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/internal/") {
+			if cred, ok := udsPeerCredFromContext(r.Context()); ok {
+				if cred.UID != 0 && cred.UID != os.Geteuid() {
+					writeAppError(w, http.StatusForbidden, "internal UDS caller must be root")
+					return
+				}
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	}))
 }
 
 func (s *Server) routes() {
@@ -88,6 +100,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/apps/{id}", s.handleAppUninstall)
 
 	s.mux.HandleFunc("POST /internal/v1/engine/quiesce", s.handleInternalEngineQuiesce)
+	s.mux.HandleFunc("POST /internal/v1/engine/prepare-shutdown", s.handleInternalEnginePrepareShutdown)
 	s.mux.HandleFunc("POST /internal/v1/engine/reconcile", s.handleInternalEngineReconcile)
 	s.mux.HandleFunc("GET /internal/v1/engine/startup-status", s.handleInternalStartupStatus)
 	s.mux.HandleFunc("POST /internal/v1/apps/images/prune", s.handleInternalImagesPrune)
@@ -209,6 +222,7 @@ func (s *Server) trayUserFromRequest(r *http.Request) trayUserContext {
 		Groups:       strings.TrimSpace(r.Header.Get("X-PUQ-Groups")),
 		Role:         role,
 		IsAdmin:      r.Header.Get("X-PUQ-Is-Admin") == "true",
+		AllowedApps:  allowedAppsSet(r),
 		AppEndpoints: strings.TrimSpace(r.Header.Get("X-PUQ-App-Endpoints")),
 		LegacyUser:   r.Header.Get("X-PUQ-App-Legacy-User") == "true",
 		Theme:        s.mgr.ResolveUserTheme(username),
@@ -228,6 +242,9 @@ func (s *Server) handleDesktopTrayGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDesktopTrayAction(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
 		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if rejectGuestMutation(w, r) {
 		return
 	}
 	var body struct {
@@ -337,6 +354,13 @@ func (s *Server) handleInternalEngineQuiesce(w http.ResponseWriter, r *http.Requ
 	writeAppJSON(w, http.StatusOK, map[string]any{"quiesced": true})
 }
 
+func (s *Server) handleInternalEnginePrepareShutdown(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	s.mgr.Shutdown(ctx)
+	writeAppJSON(w, http.StatusOK, map[string]any{"shutdown": true})
+}
+
 func (s *Server) handleInternalEngineReconcile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		VolumeID string `json:"volume_id"`
@@ -358,7 +382,7 @@ func (s *Server) handleInternalUserDelete(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleImagesList(w http.ResponseWriter, r *http.Request) {
-	if !requireAdmin(w, r) {
+	if !requireAppCenterOrAdmin(w, r) {
 		return
 	}
 	ov, err := s.mgr.ListAppImages(r.Context())
@@ -576,7 +600,49 @@ func (s *Server) handleAppsList(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	writeAppJSON(w, http.StatusOK, map[string]any{"apps": s.mgr.ListInstalled(r.Context())})
+	installed := s.mgr.ListInstalled(r.Context())
+	if isAdminRequest(r) || hasAllowedApp(r, "app_center") {
+		writeAppJSON(w, http.StatusOK, map[string]any{"apps": installed})
+		return
+	}
+	filtered := make([]PublicAppView, 0)
+	for _, app := range installed {
+		all, winIDs := allowedWindowsForInstalledApp(r, app.ID)
+		if !all && len(winIDs) == 0 {
+			continue
+		}
+		var allowedWins []WindowSpec
+		for _, win := range app.Windows {
+			if all {
+				if win.Role != "admin" {
+					allowedWins = append(allowedWins, win)
+				}
+				continue
+			}
+			if winIDs[win.ID] {
+				allowedWins = append(allowedWins, win)
+			}
+		}
+		if len(allowedWins) == 0 {
+			continue
+		}
+		filtered = append(filtered, PublicAppView{
+			ID:              app.ID,
+			Name:            app.Name,
+			Version:         app.Version,
+			Category:        app.Category,
+			Developer:       app.Developer,
+			Description:     app.Description,
+			ExecutionMode:   app.ExecutionMode,
+			Status:          app.Status,
+			Health:          app.Health,
+			HasIcon:         app.HasIcon,
+			IconURL:         app.IconURL,
+			Windows:         allowedWins,
+			WindowOpenModes: app.WindowOpenModes,
+		})
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"apps": filtered})
 }
 
 func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
@@ -686,7 +752,7 @@ func (s *Server) handleCatalogEULA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLicensesList(w http.ResponseWriter, r *http.Request) {
-	if !requireAdmin(w, r) {
+	if !requireAppCenterOrAdmin(w, r) {
 		return
 	}
 	list, err := s.mgr.ListAcceptedLicenses()
@@ -822,12 +888,76 @@ func writeAppServiceError(w http.ResponseWriter, err error) {
 	writeAppError(w, status, err.Error())
 }
 
+func isAdminRequest(r *http.Request) bool {
+	return r.Header.Get("X-PUQ-Is-Admin") == "true"
+}
+
+func isGuestRequest(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-PUQ-User")), "guest") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-PUQ-Role")), "guest")
+}
+
+func rejectGuestMutation(w http.ResponseWriter, r *http.Request) bool {
+	if isGuestRequest(r) && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeAppError(w, http.StatusForbidden, "guest account is read-only")
+		return true
+	}
+	return false
+}
+
+func allowedAppsSet(r *http.Request) map[string]bool {
+	raw := strings.TrimSpace(r.Header.Get("X-PUQ-Allowed-Apps"))
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, item := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(item); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+func hasAllowedApp(r *http.Request, appID string) bool {
+	if isAdminRequest(r) {
+		return true
+	}
+	return allowedAppsSet(r)[appID]
+}
+
+func allowedWindowsForInstalledApp(r *http.Request, appID string) (bool, map[string]bool) {
+	if isAdminRequest(r) {
+		return true, nil
+	}
+	allowed := allowedAppsSet(r)
+	if len(allowed) == 0 {
+		return false, nil
+	}
+	prefix := "app:" + appID + ":"
+	wins := make(map[string]bool)
+	for k := range allowed {
+		if strings.HasPrefix(k, prefix) {
+			if winID := strings.TrimPrefix(k, prefix); winID != "" {
+				wins[winID] = true
+			}
+		}
+	}
+	if len(wins) > 0 {
+		return false, wins
+	}
+	if allowed["app:"+appID] {
+		return true, nil
+	}
+	return false, nil
+}
+
 func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
 		writeAppError(w, http.StatusUnauthorized, "authentication required")
 		return false
 	}
-	if r.Header.Get("X-PUQ-Is-Admin") != "true" {
+	if !isAdminRequest(r) {
 		writeAppError(w, http.StatusForbidden, "administrator privileges required")
 		return false
 	}
@@ -837,6 +967,13 @@ func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 func requireAppCenterOrAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
 		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return false
+	}
+	if !hasAllowedApp(r, "app_center") {
+		writeAppError(w, http.StatusNotFound, "not found")
+		return false
+	}
+	if rejectGuestMutation(w, r) {
 		return false
 	}
 	return true

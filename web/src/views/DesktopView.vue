@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderOpen,
   HardDrive,
+  HeartHandshake,
   Info,
   LayoutGrid,
   Loader2,
@@ -30,6 +31,7 @@ import {
   Users,
   CheckCircle2,
   WifiOff,
+  X,
 } from 'lucide-vue-next'
 import DesktopWindow from '../desktop/DesktopWindow.vue'
 import { DESKTOP_APPS, getAppDef, useWindowManager } from '../desktop/useWindowManager'
@@ -38,6 +40,9 @@ import { onServerEvent } from '../desktop/useEventStream'
 import { useConnectionWatchdog } from '../desktop/useConnectionWatchdog'
 import { useFileTaskStore } from '../desktop/useFileTaskStore'
 import { useDockerTaskStore, type DockerTaskFilterTab } from '../desktop/useDockerTaskStore'
+import { PAYPAL_DONATE_URL, PUQ_GITHUB_URL, PUQ_WEBSITE_URL } from '../desktop/links'
+import { generateQRCodeDataURL } from '../utils/qrcode'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type {
   AppId,
   DesktopShortcut,
@@ -210,6 +215,29 @@ const revokingSessionID = ref<string | null>(null)
 
 const showNotifications = ref(false)
 const showUserMenu = ref(false)
+
+const showDonateModal = ref(false)
+const donateQrDataUrl = ref('')
+const donateQrLoading = ref(false)
+const donateQrError = ref('')
+
+async function openDonateModal() {
+  showDonateModal.value = true
+  if (donateQrDataUrl.value || donateQrLoading.value) return
+  donateQrLoading.value = true
+  donateQrError.value = ''
+  try {
+    donateQrDataUrl.value = await generateQRCodeDataURL(PAYPAL_DONATE_URL)
+  } catch (err) {
+    donateQrError.value = err instanceof Error ? err.message : 'Failed to generate QR code'
+  } finally {
+    donateQrLoading.value = false
+  }
+}
+
+function closeDonateModal() {
+  showDonateModal.value = false
+}
 const menuFilter = ref('')
 
 // Personal window initial tab + UserPreferences
@@ -806,11 +834,17 @@ async function handleResetShortcuts() {
   await savePreferences({ desktop_shortcuts: def })
 }
 
+let telemetryInFlight = false
+let systemStorageInFlight = false
+let lastTelemetryAt = 0
+
 async function fetchTelemetry() {
   nowTick.value = Date.now()
   if (!canFetchTelemetry.value || authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  if (telemetryInFlight) return
+  telemetryInFlight = true
   try {
-    const res = await fetch('/api/v1/system/telemetry')
+    const res = await fetchWithTimeout('/api/v1/system/telemetry', { cache: 'no-store' }, 8000)
     if (!res.ok) return
     const payload = (await res.json()) as {
       telemetry: TelemetrySnapshot
@@ -828,6 +862,9 @@ async function fetchTelemetry() {
     history.value = [...history.value.slice(-29), payload.telemetry]
   } catch {
     // Transient polling failure.
+  } finally {
+    telemetryInFlight = false
+    lastTelemetryAt = Date.now()
   }
 }
 
@@ -837,10 +874,12 @@ async function fetchSystemAndStorage() {
     storageLoadAttempted.value = true
     return
   }
+  if (systemStorageInFlight) return
+  systemStorageInFlight = true
   try {
     const [infoRes, stRes] = await Promise.all([
-      fetch('/api/v1/system/info'),
-      fetch('/api/v1/storage/overview'),
+      fetchWithTimeout('/api/v1/system/info', { cache: 'no-store' }, 8000),
+      fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 8000),
     ])
     if (infoRes.ok) {
       sysInfo.value = (await infoRes.json()) as SystemInfo
@@ -854,6 +893,7 @@ async function fetchSystemAndStorage() {
   } catch {
     // Ignore transient failure.
   } finally {
+    systemStorageInFlight = false
     storageLoadAttempted.value = true
   }
 }
@@ -1418,6 +1458,7 @@ function onKeyDown(evt: KeyboardEvent) {
     showNotifications.value = false
     showUserMenu.value = false
     showWidgetPicker.value = false
+    showDonateModal.value = false
     contextMenu.value = null
     desktopCtxMenu.value = null
   }
@@ -1434,6 +1475,19 @@ watch(
   },
 )
 
+watch(
+  () => props.state.effective_app_perms,
+  () => {
+    for (const w of [...windows.value]) {
+      if (!canUseApp(w.appId)) {
+        closeDesktopWindow(w)
+      }
+    }
+    void fetchInstalledApps()
+  },
+  { deep: true },
+)
+
 onMounted(() => {
   void loadUserPreferences()
   void fetchInstalledApps()
@@ -1447,7 +1501,14 @@ onMounted(() => {
   if (canUseApp('container-manager')) {
     dockerTaskStore.startPolling(props.state.username || 'admin')
   }
-  fastTimer = window.setInterval(fetchTelemetry, 2000)
+  fastTimer = window.setInterval(() => {
+    const storageBusy = Boolean(
+      storageOverview.value?.system_sync_job?.busy ||
+      storageOverview.value?.pools?.some((p) => Boolean(p.active_job?.busy)),
+    )
+    if (storageBusy && Date.now() - lastTelemetryAt < 4000) return
+    void fetchTelemetry()
+  }, 3000)
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
@@ -1456,12 +1517,16 @@ onMounted(() => {
   }, 3000)
   sseUnsubs.push(
     onServerEvent('storage.changed', () => {
-      void fetchSystemAndStorage()
+      const now = Date.now()
+      if (now - lastJobFetchAt >= 3000) {
+        lastJobFetchAt = now
+        void fetchSystemAndStorage()
+      }
       emit('refresh')
     }),
     onServerEvent('job.progress', () => {
       const now = Date.now()
-      if (now - lastJobFetchAt >= 1200) {
+      if (now - lastJobFetchAt >= 4000) {
         lastJobFetchAt = now
         void fetchSystemAndStorage()
       }
@@ -1478,6 +1543,10 @@ onMounted(() => {
     onServerEvent('apps.changed', () => {
       void fetchInstalledApps()
       emit('refresh')
+    }),
+    onServerEvent('users.changed', () => {
+      emit('refresh')
+      void fetchInstalledApps()
     }),
     onServerEvent('system.update', (payload) => {
       if (payload && typeof payload === 'object') {
@@ -1524,12 +1593,12 @@ onBeforeUnmount(() => {
         <button
           type="button"
           title="Main Menu"
-          class="flex h-8 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold transition cursor-pointer"
-          :class="showMainMenu ? 'bg-[#0077e6] text-white' : 'bg-white/10 text-slate-100 hover:bg-white/20'"
+          aria-label="Main Menu"
+          class="flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/80"
+          :class="showMainMenu ? 'bg-[#0077e6] text-white shadow-sm' : 'bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 hover:text-white'"
           @click="showMainMenu = !showMainMenu; showNotifications = false; showUserMenu = false; contextMenu = null"
         >
-          <LayoutGrid class="h-4 w-4" />
-          <span class="hidden sm:inline">{{ state.hostname || 'PUQ-NAS' }}</span>
+          <LayoutGrid class="h-5 w-5" :stroke-width="2.4" />
         </button>
 
         <div class="h-5 w-px bg-white/15 mx-0.5" />
@@ -1587,6 +1656,17 @@ onBeforeUnmount(() => {
         >
           <Download class="h-3.5 w-3.5 text-amber-300" />
           <span class="hidden md:inline">v{{ onlineUpdate.latest.version }}</span>
+        </button>
+
+        <button
+          v-if="props.state.is_admin && (onlineUpdate?.boot_usb_update_available || onlineUpdate?.boot_usb_status === 'update_required') && onlineUpdate?.latest?.boot_usb"
+          type="button"
+          :title="`Boot USB ${onlineUpdate.boot_usb_status === 'update_required' ? 'update required' : 'update available'}: v${onlineUpdate.latest.boot_usb.version} — click to open Update & Restore`"
+          class="inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30 transition cursor-pointer"
+          @click="openApp('control-panel', 'update')"
+        >
+          <HardDrive class="h-3.5 w-3.5 text-sky-300" />
+          <span class="hidden md:inline">Boot USB</span>
         </button>
 
         <span class="hidden lg:inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-black/25 px-2.5 py-1 text-[11px] font-mono text-slate-200">
@@ -1944,22 +2024,32 @@ onBeforeUnmount(() => {
             <div>
               <span style="color: var(--puq-text-muted);">Project: </span>
               <a
-                href="https://github.com/puqcloud"
+                :href="PUQ_GITHUB_URL"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="text-[#0077e6] hover:underline"
               >
-                https://github.com/puqcloud
+                {{ PUQ_GITHUB_URL }}
               </a>
             </div>
             <div>
               <span style="color: var(--puq-text-muted);">Node ID: </span>
               <span class="font-mono">{{ state.node_id }}</span>
             </div>
+            <div class="pt-1.5">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-xl bg-[#0077e6] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer"
+                @click="openDonateModal"
+              >
+                <HeartHandshake class="h-4 w-4" />
+                <span>Support PUQ-NAS</span>
+              </button>
+            </div>
           </div>
           <div class="border-t px-6 py-3 flex items-center justify-between text-[11px]" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
             <span>Copyright &copy; 2026 PUQ Software. All rights reserved.</span>
-            <a href="https://puqsoftware.com/" target="_blank" rel="noopener noreferrer" class="font-bold text-[#0077e6] hover:underline">PUQ Software</a>
+            <a :href="PUQ_WEBSITE_URL" target="_blank" rel="noopener noreferrer" class="font-bold text-[#0077e6] hover:underline">PUQ Software</a>
           </div>
         </div>
         <LogCenterApp
@@ -2636,6 +2726,63 @@ onBeforeUnmount(() => {
             OK
           </button>
         </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Support PUQ-NAS Donation Modal -->
+    <div
+      v-if="showDonateModal"
+      data-no-modal-drag="true"
+      class="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+      @click.self="closeDonateModal"
+    >
+      <div
+        class="w-full max-w-sm rounded-2xl border shadow-2xl overflow-hidden"
+        style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
+      >
+        <div
+          class="flex items-center justify-between px-5 py-3.5 text-white"
+          style="background: linear-gradient(135deg, #0b162c 0%, #0077e6 100%);"
+        >
+          <div class="flex items-center gap-2 font-semibold text-sm">
+            <HeartHandshake class="h-4 w-4" />
+            <span>Support PUQ-NAS</span>
+          </div>
+          <button type="button" class="cursor-pointer text-white/80 hover:text-white" aria-label="Close" @click="closeDonateModal">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <div class="p-5 space-y-4 text-center">
+          <p class="text-xs leading-relaxed" style="color: var(--puq-text-muted);">
+            If you find PUQ-NAS useful, you can support its development with a donation via PayPal.
+          </p>
+          <div class="mx-auto flex min-h-[200px] w-[200px] items-center justify-center rounded-xl border p-2" style="border-color: var(--puq-border-strong); background-color: #ffffff;">
+            <Loader2 v-if="donateQrLoading" class="h-8 w-8 animate-spin text-[#0077e6]" />
+            <div v-else-if="donateQrError" class="px-3 text-[11px] text-rose-600">{{ donateQrError }}</div>
+            <img v-else-if="donateQrDataUrl" :src="donateQrDataUrl" alt="PayPal donation QR code" class="h-48 w-48" />
+          </div>
+          <div class="text-[11px]" style="color: var(--puq-text-muted);">
+            Scan the QR code with your phone or use the button below.
+          </div>
+          <a
+            :href="PAYPAL_DONATE_URL"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#0077e6] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#0066cc]"
+          >
+            <HeartHandshake class="h-4 w-4" />
+            <span>Donate via PayPal</span>
+            <ExternalLink class="h-3.5 w-3.5" />
+          </a>
+          <button
+            type="button"
+            class="w-full rounded-xl border px-4 py-2 text-xs font-medium cursor-pointer hover:border-[#0077e6]"
+            style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+            @click="closeDonateModal"
+          >
+            Close
+          </button>
         </div>
       </div>
     </div>

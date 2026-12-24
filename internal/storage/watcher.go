@@ -15,28 +15,33 @@ import (
 	"github.com/puqcloud/puq-nas/internal/system"
 )
 
-// StartWatcher monitors Linux block uevents (NETLINK_KOBJECT_UEVENT) plus a 2-second reconciliation loop
-// for hot-plugged/unplugged drives and MD array transitions, emitting SSE events and notifications.
+// StartWatcher monitors Linux block uevents (NETLINK_KOBJECT_UEVENT) plus a lightweight
+// /proc/mdstat + sysfs topology loop, refreshing full disk inventory only on uevent, topology change, or slow interval.
 func (m *Manager) StartWatcher(stopCh <-chan struct{}) {
 	go m.cleanupOrphanBenchmarkPartitionsOnStartup()
 	go m.cleanupOrphanVolumeBenchmarksOnStartup()
 	go m.ApplyPersistedWriteCache()
-	go m.startLogCenterLoop(stopCh)
 	go m.startCacheAdvisorLoop(stopCh)
+	m.StartOverviewCollector(stopCh)
 	wakeCh := make(chan struct{}, 1)
 	go listenBlockUevents(stopCh, wakeCh)
 
 	go func() {
 		knownDisks, knownArrays, knownDegraded := snapshotHardwareState()
+		fastTopo := snapshotFastBlockTopology()
+		lastFullScan := time.Now()
+		lastMountCheck := time.Time{}
 		ticker := time.NewTicker(2 * time.Second)
 		lastAutoReplaceCheck := time.Time{}
 		defer ticker.Stop()
 
 		for {
+			ueventWake := false
 			select {
 			case <-stopCh:
 				return
 			case <-wakeCh:
+				ueventWake = true
 				// Coalesce rapid kernel add/remove uevents before scanning.
 				select {
 				case <-time.After(300 * time.Millisecond):
@@ -49,8 +54,31 @@ func (m *Manager) StartWatcher(stopCh <-chan struct{}) {
 			// Drain any queued wakeups.
 			select {
 			case <-wakeCh:
+				ueventWake = true
 			default:
 			}
+
+			if time.Since(lastMountCheck) >= 10*time.Second {
+				lastMountCheck = time.Now()
+				go m.EnsureNativePoolsMounted()
+			}
+
+			curFastTopo := snapshotFastBlockTopology()
+			fullInterval := 45 * time.Second
+			if curFastTopo.anySyncActive {
+				fullInterval = 90 * time.Second
+			}
+			topoChanged := ueventWake || curFastTopo.signature != fastTopo.signature
+			if !topoChanged && time.Since(lastFullScan) < fullInterval {
+				continue
+			}
+
+			if ueventWake || curFastTopo.disksChanged(fastTopo) {
+				system.InvalidateDiskInventoryCache()
+				m.InvalidateForeignProbeCache()
+			}
+			fastTopo = curFastTopo
+			lastFullScan = time.Now()
 
 			curDisks, curArrays, curDegraded := snapshotHardwareState()
 			changed := false
@@ -116,6 +144,8 @@ func (m *Manager) StartWatcher(stopCh <-chan struct{}) {
 					system.TuneBlockDevices(system.DefaultTuningOptions())
 				}
 				go m.ApplyPersistedWriteCache()
+				go m.EnsureNativePoolsMounted()
+				m.InvalidateOverviewCache()
 				m.emitChange("storage_topology_changed", "", "", "")
 			}
 			if !m.isExternalMonitor() && time.Since(lastAutoReplaceCheck) >= 15*time.Second {
@@ -163,8 +193,51 @@ func listenBlockUevents(stopCh <-chan struct{}, wakeCh chan<- struct{}) {
 	}
 }
 
+type fastBlockTopology struct {
+	disksSig      string
+	signature     string
+	anySyncActive bool
+}
+
+func (f fastBlockTopology) disksChanged(prev fastBlockTopology) bool {
+	return f.disksSig != prev.disksSig
+}
+
+func snapshotFastBlockTopology() fastBlockTopology {
+	var diskParts []string
+	if entries, err := os.ReadDir("/sys/block"); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "dm-") || strings.HasPrefix(name, "md") || strings.HasPrefix(name, "sr") || strings.HasPrefix(name, "zram") || strings.HasPrefix(name, "nbd") {
+				continue
+			}
+			rawSize, _ := os.ReadFile(filepath.Join("/sys/block", name, "size"))
+			sz := strings.TrimSpace(string(rawSize))
+			if sz == "" || sz == "0" {
+				continue
+			}
+			diskParts = append(diskParts, name+":"+sz)
+		}
+	}
+	disksSig := strings.Join(diskParts, ",")
+
+	mdRaw, _ := os.ReadFile("/proc/mdstat")
+	mdStr := string(mdRaw)
+	syncActive := strings.Contains(mdStr, "recovery =") ||
+		strings.Contains(mdStr, "resync =") ||
+		strings.Contains(mdStr, "reshape =") ||
+		strings.Contains(mdStr, "check =") ||
+		strings.Contains(mdStr, "repair =")
+
+	return fastBlockTopology{
+		disksSig:      disksSig,
+		signature:     disksSig + "|" + mdStr,
+		anySyncActive: syncActive,
+	}
+}
+
 func snapshotHardwareState() (map[string]system.DiskInfo, map[string]string, map[string]bool) {
-	sysInfo := system.CollectSystemInfo()
+	sysInfo := system.CollectSystemInfoCached(2 * time.Second)
 	disks := make(map[string]system.DiskInfo, len(sysInfo.Disks))
 	for _, d := range sysInfo.Disks {
 		if d.IsBootUSB {

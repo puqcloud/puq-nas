@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
 )
@@ -23,12 +24,16 @@ func (s *Server) registerContainerManagerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/docker/projects", s.handleCMProjectsList)
 	s.mux.HandleFunc("POST /api/v1/docker/projects", s.handleCMProjectCreate)
 	s.mux.HandleFunc("POST /api/v1/docker/projects/validate", s.handleCMProjectValidate)
+	s.mux.HandleFunc("POST /api/v1/docker/projects/import/inspect", s.handleCMProjectImportInspect)
+	s.mux.HandleFunc("POST /api/v1/docker/projects/import", s.handleCMProjectImport)
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}", s.handleCMProjectGet)
 	s.mux.HandleFunc("PUT /api/v1/docker/projects/{id}", s.handleCMProjectUpdate)
 	s.mux.HandleFunc("DELETE /api/v1/docker/projects/{id}", s.handleCMProjectDelete)
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}/export", s.handleCMProjectExport)
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}/logs", s.handleCMProjectLogs)
 	s.mux.HandleFunc("POST /api/v1/docker/projects/{id}/{action}", s.handleCMProjectAction)
+	s.mux.HandleFunc("GET /api/v1/docker/service-migration", s.handleCMServiceMigrationGet)
+	s.mux.HandleFunc("POST /api/v1/docker/service-migration/run", s.handleCMServiceMigrationRun)
 	s.mux.HandleFunc("GET /api/v1/docker/operations", s.handleCMOperationsList)
 	s.mux.HandleFunc("POST /api/v1/docker/operations/clear-completed", s.handleCMOperationsClearCompleted)
 	s.mux.HandleFunc("GET /api/v1/docker/operations/{id}", s.handleCMOperationGet)
@@ -40,6 +45,7 @@ func (s *Server) registerContainerManagerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/docker/fs/mkdir", s.handleCMFSMkdir)
 
 	s.mux.HandleFunc("GET /api/v1/docker/containers", s.handleCMContainersList)
+	s.mux.HandleFunc("GET /api/v1/docker/containers/stats", s.handleCMContainersStats)
 	s.mux.HandleFunc("GET /api/v1/docker/containers/{id}/inspect", s.handleCMContainerInspect)
 	s.mux.HandleFunc("GET /api/v1/docker/containers/{id}/stats", s.handleCMContainerStats)
 	s.mux.HandleFunc("GET /api/v1/docker/containers/{id}/logs", s.handleCMContainerLogs)
@@ -87,21 +93,17 @@ func requireContainerManagerOrAdmin(w http.ResponseWriter, r *http.Request) bool
 		writeAppError(w, http.StatusUnauthorized, "authentication required")
 		return false
 	}
-	if r.Header.Get("X-PUQ-Is-Admin") == "true" {
-		return true
-	}
-	// Check X-PUQ-Allowed-Apps if gateway populated it, or allow authenticated RBAC-checked caller
-	allowed := strings.TrimSpace(r.Header.Get("X-PUQ-Allowed-Apps"))
-	if allowed != "" {
-		for _, item := range strings.Split(allowed, ",") {
-			if strings.TrimSpace(item) == "container_manager" {
-				return true
-			}
-		}
-		writeAppError(w, http.StatusForbidden, "container_manager permission required")
+	if rejectGuestMutation(w, r) {
 		return false
 	}
-	return true
+	if isAdminRequest(r) {
+		return true
+	}
+	if hasAllowedApp(r, "container_manager") {
+		return true
+	}
+	writeAppError(w, http.StatusForbidden, "container_manager permission required")
+	return false
 }
 
 func cmActor(r *http.Request) string {
@@ -152,6 +154,7 @@ func (s *Server) handleCMProjectsList(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
+	s.mgr.maybeAutoMigrate()
 	writeAppJSON(w, http.StatusOK, map[string]any{"projects": s.mgr.ListUserProjects(r.Context())})
 }
 
@@ -188,30 +191,180 @@ func (s *Server) handleCMProjectValidate(w http.ResponseWriter, r *http.Request)
 	}
 	if body.Visual != nil && len(body.Visual.Services) > 0 && strings.TrimSpace(body.ComposeYAML) == "" {
 		rendered := RenderVisualToComposeYAML(body.Name, *body.Visual)
+		normalizedVisual, _, nerr := NormalizeVisualModelServiceNames(body.Name, *body.Visual)
+		if nerr != nil {
+			writeAppJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": nerr.Error()})
+			return
+		}
 		writeAppJSON(w, http.StatusOK, map[string]any{
 			"valid":        true,
 			"compose_yaml": rendered,
-			"visual":       body.Visual,
+			"visual":       normalizedVisual,
 		})
 		return
 	}
-	visual, err := s.mgr.ValidateComposeYAML(r.Context(), body.Name, body.ComposeYAML, body.EnvText)
+	composeYAML := body.ComposeYAML
+	normalizedYAML, _, nerr := NormalizeComposeYAMLServiceNames(body.Name, composeYAML)
+	if nerr != nil {
+		writeAppJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": nerr.Error()})
+		return
+	}
+	composeYAML = normalizedYAML
+	visual, err := s.mgr.ValidateComposeYAML(r.Context(), body.Name, composeYAML, body.EnvText)
 	if err != nil {
 		writeAppJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+	if len(visual.Services) == 0 {
+		writeAppJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": "compose.yaml must define at least one service under services:"})
 		return
 	}
 	writeAppJSON(w, http.StatusOK, map[string]any{
 		"valid":        true,
 		"visual":       visual,
-		"compose_yaml": body.ComposeYAML,
+		"compose_yaml": composeYAML,
 	})
+}
+
+func (s *Server) handleCMProjectImportInspect(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	req, err := parseCMImportHTTPRequest(w, r)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	preview, err := s.mgr.InspectProjectImport(r.Context(), req)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, preview)
+}
+
+func (s *Server) handleCMProjectImport(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	req, err := parseCMImportHTTPRequest(w, r)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	detail, err := s.mgr.ImportUserProject(r.Context(), req, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusCreated, detail)
+}
+
+func parseCMImportHTTPRequest(w http.ResponseWriter, r *http.Request) (CMImportRequest, error) {
+	var req CMImportRequest
+	ctype := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ctype, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, cmImportMaxArchiveBytes+4<<20)
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			return req, fmt.Errorf("invalid multipart form: %w", err)
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		req.Name = strings.TrimSpace(r.FormValue("name"))
+		req.ComposeYAML = r.FormValue("compose_yaml")
+		req.EnvText = r.FormValue("env_text")
+		req.SourcePath = strings.TrimSpace(r.FormValue("path"))
+		req.PathMode = strings.TrimSpace(r.FormValue("path_mode"))
+		req.CustomPath = strings.TrimSpace(r.FormValue("custom_path"))
+		req.AutoCreateDirs = parseBoolFormValue(r.FormValue("auto_create_dirs"))
+		req.StartNow = parseBoolFormValue(r.FormValue("start_now"))
+
+		readFile := func(field string, limit int64) ([]byte, string, bool, error) {
+			f, hdr, err := r.FormFile(field)
+			if err != nil {
+				return nil, "", false, nil
+			}
+			defer f.Close()
+			data, rerr := io.ReadAll(io.LimitReader(f, limit+1))
+			if rerr != nil {
+				return nil, "", true, fmt.Errorf("read %s: %w", field, rerr)
+			}
+			if int64(len(data)) > limit {
+				return nil, "", true, fmt.Errorf("%s exceeds maximum allowed size of %d MB", field, limit>>20)
+			}
+			return data, hdr.Filename, true, nil
+		}
+		if data, fname, ok, err := readFile("archive", cmImportMaxArchiveBytes); err != nil {
+			return req, err
+		} else if ok {
+			req.ArchiveData = data
+			req.ArchiveName = fname
+		}
+		if data, fname, ok, err := readFile("compose", cmImportMaxFileBytes); err != nil {
+			return req, err
+		} else if ok {
+			req.ComposeYAML = string(data)
+			if strings.TrimSpace(fname) != "" && strings.TrimSpace(req.Name) == "" {
+				base := strings.ToLower(fname)
+				if base == "compose.yaml" || base == "compose.yml" || base == "docker-compose.yml" || base == "docker-compose.yaml" {
+					// Keep the name empty so it is derived from the compose content or user input.
+				}
+			}
+		}
+		if data, _, ok, err := readFile("env", cmImportMaxFileBytes); err != nil {
+			return req, err
+		} else if ok {
+			req.EnvText = string(data)
+		}
+		return req, nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		return req, errors.New("invalid import payload")
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.SourcePath = strings.TrimSpace(req.SourcePath)
+	req.PathMode = strings.TrimSpace(req.PathMode)
+	req.CustomPath = strings.TrimSpace(req.CustomPath)
+	return req, nil
+}
+
+func parseBoolFormValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleCMServiceMigrationGet(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	s.mgr.maybeAutoMigrate()
+	writeAppJSON(w, http.StatusOK, s.mgr.GetCMServiceMigrationStatus())
+}
+
+func (s *Server) handleCMServiceMigrationRun(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	st, err := s.mgr.StartServiceMigration(cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, st)
 }
 
 func (s *Server) handleCMProjectGet(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
-	detail, err := s.mgr.GetUserProject(r.Context(), r.PathValue("id"))
+	withStats := r.URL.Query().Get("stats") != "0"
+	detail, err := s.mgr.GetUserProjectWithStats(r.Context(), r.PathValue("id"), withStats)
 	if err != nil {
 		writeCMError(w, err)
 		return
@@ -440,6 +593,16 @@ func (s *Server) handleCMContainersList(w http.ResponseWriter, r *http.Request) 
 	}
 	withStats := r.URL.Query().Get("stats") != "0"
 	writeAppJSON(w, http.StatusOK, map[string]any{"containers": s.mgr.ListUserContainers(r.Context(), withStats)})
+}
+
+func (s *Server) handleCMContainersStats(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{
+		"stats":      s.mgr.ListUserContainerStats(r.Context()),
+		"updated_at": time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func (s *Server) handleCMContainerInspect(w http.ResponseWriter, r *http.Request) {

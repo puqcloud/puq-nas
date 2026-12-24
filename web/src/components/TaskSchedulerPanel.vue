@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ChevronDown, ChevronRight, RefreshCw, X } from 'lucide-vue-next'
+import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
@@ -247,31 +248,34 @@ function managePolling() {
 }
 
 async function loadAll() {
-  loading.value = true
+  if (tasks.value.length === 0) loading.value = true
   err.value = null
   try {
-    const [tasksRes, usersRes, sfRes, ovRes] = await Promise.all([
-      fetch('/api/v1/jobs/tasks', { cache: 'no-store' }),
-      fetch('/api/v1/users', { cache: 'no-store' }),
-      fetch('/api/v1/storage/shared-folders', { cache: 'no-store' }),
-      fetch('/api/v1/storage/overview', { cache: 'no-store' }),
+    const [tasksRes, usersRes, sfRes, ovRes] = await Promise.allSettled([
+      fetchWithTimeout('/api/v1/jobs/tasks', { cache: 'no-store' }, 8000),
+      fetchWithTimeout('/api/v1/users', { cache: 'no-store' }, 8000),
+      fetchWithTimeout('/api/v1/storage/shared-folders', { cache: 'no-store' }, 8000),
+      fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 8000),
     ])
-    const tPayload = (await tasksRes.json()) as TaskListResponse & { error?: string }
-    if (!tasksRes.ok) throw new Error(tPayload.error || `HTTP ${tasksRes.status}`)
+    if (tasksRes.status !== 'fulfilled') {
+      throw tasksRes.reason instanceof Error ? tasksRes.reason : new Error('Failed to load Task Scheduler')
+    }
+    const tPayload = (await tasksRes.value.json()) as TaskListResponse & { error?: string }
+    if (!tasksRes.value.ok) throw new Error(tPayload.error || `HTTP ${tasksRes.value.status}`)
     tasks.value = tPayload.tasks || []
     settings.value = tPayload.settings || { save_output_results: false, save_output_path: '' }
     syncEnabledDraft(tasks.value)
 
-    if (usersRes.ok) {
-      const uPayload = (await usersRes.json()) as { users?: IdentityUserView[] }
+    if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
+      const uPayload = (await usersRes.value.json()) as { users?: IdentityUserView[] }
       users.value = uPayload.users || []
     }
-    if (sfRes.ok) {
-      const sfPayload = (await sfRes.json()) as { folders?: SharedFolderView[] }
+    if (sfRes.status === 'fulfilled' && sfRes.value.ok) {
+      const sfPayload = (await sfRes.value.json()) as { folders?: SharedFolderView[] }
       folders.value = (sfPayload.folders || []).filter((f) => f.status !== 'locked' && f.status !== 'missing')
     }
-    if (ovRes.ok) {
-      const ov = (await ovRes.json()) as StorageOverview
+    if (ovRes.status === 'fulfilled' && ovRes.value.ok) {
+      const ov = (await ovRes.value.json()) as StorageOverview
       pools.value = ov.pools || []
       volumes.value = ov.volumes || []
     }

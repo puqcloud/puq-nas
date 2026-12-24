@@ -4,6 +4,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -190,6 +191,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
 	s.events.Publish("users.changed", map[string]string{"action": "updated", "username": updated.Username})
+	s.events.Publish("sessions.changed", map[string]string{"username": updated.Username})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -211,6 +213,7 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
 	s.events.Publish("users.changed", map[string]string{"action": "deleted", "username": username})
+	s.events.Publish("sessions.changed", map[string]string{"username": username})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": username})
 }
 
@@ -251,6 +254,9 @@ func (s *Server) handleUserPasswordReset(w http.ResponseWriter, r *http.Request)
 	}
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
+	s.events.Publish("sessions.changed", map[string]string{"username": username})
+	s.emitAuditLog("admin", "admin_password_reset", "target="+username)
+	s.emitSystemNotification("Security", "auth.password_reset", "info", "Account password reset", fmt.Sprintf("Administrator reset password for account %q; active sessions were signed out.", username), "personal", "account")
 	writeJSON(w, http.StatusOK, map[string]any{"updated": username})
 }
 
@@ -302,6 +308,8 @@ func (s *Server) handleAdminUser2FAVerify(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.events.Publish("users.changed", map[string]string{"action": "2fa_enabled", "username": username})
+	s.events.Publish("sessions.changed", map[string]string{"username": username})
+	s.emitAuditLog("admin", "admin_2fa_enabled", "target="+username)
 	writeJSON(w, http.StatusOK, map[string]bool{"two_fa_enabled": true})
 }
 
@@ -319,6 +327,8 @@ func (s *Server) handleAdminUser2FADisable(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.events.Publish("users.changed", map[string]string{"action": "2fa_disabled", "username": username})
+	s.events.Publish("sessions.changed", map[string]string{"username": username})
+	s.emitAuditLog("admin", "admin_2fa_disabled", "target="+username)
 	writeJSON(w, http.StatusOK, map[string]bool{"two_fa_enabled": false})
 }
 
@@ -421,6 +431,7 @@ func (s *Server) handleGroupUpdate(w http.ResponseWriter, r *http.Request) {
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
 	s.events.Publish("users.changed", map[string]string{"action": "group_updated", "group": grp.Name})
+	s.events.Publish("sessions.changed", nil)
 	writeJSON(w, http.StatusOK, grp)
 }
 
@@ -440,6 +451,7 @@ func (s *Server) handleGroupDelete(w http.ResponseWriter, r *http.Request) {
 	_ = s.runtime.ReconcileTerminalSNMPIfEnabled()
 	s.triggerFileServicesReconcile()
 	s.events.Publish("users.changed", map[string]string{"action": "group_deleted", "group": name})
+	s.events.Publish("sessions.changed", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": name})
 }
 

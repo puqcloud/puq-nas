@@ -66,6 +66,36 @@ type ProcessInfo struct {
 	Protected  bool    `json:"protected"`
 }
 
+// NFSOperationRate describes delta rate for one NFS server operation.
+type NFSOperationRate struct {
+	Name     string  `json:"name"`
+	CallsSec float64 `json:"calls_sec"`
+	Percent  float64 `json:"percent"`
+}
+
+// NFSExport describes one NFS export entry read from /etc/exports.
+type NFSExport struct {
+	Path    string `json:"path"`
+	Clients string `json:"clients"`
+	Enabled bool   `json:"enabled"`
+}
+
+// NFSMonitoring summarizes aggregate Linux NFS server load and configured exports.
+type NFSMonitoring struct {
+	Available     bool               `json:"available"`
+	Enabled       bool               `json:"enabled"`
+	Running       bool               `json:"running"`
+	RPCCallsSec   float64            `json:"rpc_calls_sec"`
+	ReadBytesSec  float64            `json:"read_bytes_sec"`
+	WriteBytesSec float64            `json:"write_bytes_sec"`
+	ReadOpsSec    float64            `json:"read_ops_sec"`
+	WriteOpsSec   float64            `json:"write_ops_sec"`
+	ThreadsTotal  int                `json:"threads_total"`
+	ThreadsBusy   int                `json:"threads_busy"`
+	Operations    []NFSOperationRate `json:"operations"`
+	Exports       []NFSExport        `json:"exports"`
+}
+
 // TelemetrySnapshot contains real-time CPU, memory, swap, load, disk I/O, and network rates.
 type TelemetrySnapshot struct {
 	Timestamp      string              `json:"timestamp"`
@@ -87,8 +117,9 @@ type TelemetrySnapshot struct {
 	NetTxBytesSec  float64             `json:"net_tx_bytes_sec"`
 	NetRates       []NetRate           `json:"net_rates"`
 	DiskRates      []DiskIORate        `json:"disk_rates"`
-	GPUs           []GPUTelemetry      `json:"gpus,omitempty"`
+	GPUs           []GPUTelemetry      `json:"gpus"`
 	SystemStorage  *SystemStorageStats `json:"system_storage,omitempty"`
+	NFS            *NFSMonitoring      `json:"nfs,omitempty"`
 }
 
 // RouteEntry represents one IPv4 kernel routing table row.
@@ -132,6 +163,7 @@ type MDArrayInfo struct {
 	RAIDLevel  string   `json:"raid_level"`
 	Blocks     uint64   `json:"blocks"`
 	SyncStatus string   `json:"sync_status"`
+	SyncAction string   `json:"sync_action,omitempty"`
 	Members    []string `json:"members"`
 }
 
@@ -185,11 +217,11 @@ type netCounters struct {
 }
 
 type diskCounters struct {
-	readsDone     uint64
-	readSectors   uint64
-	writesDone    uint64
-	writeSectors  uint64
-	ioTicksMs     uint64
+	readsDone    uint64
+	readSectors  uint64
+	writesDone   uint64
+	writeSectors uint64
+	ioTicksMs    uint64
 }
 
 // TelemetrySampler maintains previous CPU, NIC, and block device counters to report live rates.
@@ -206,6 +238,9 @@ type TelemetrySampler struct {
 	prevDiskTime time.Time
 	prevDisk     map[string]diskCounters
 	gpuCollector *GPUCollector
+	hasPrevNFS   bool
+	prevNFSTime  time.Time
+	prevNFS      nfsdCounters
 }
 
 // NewTelemetrySampler creates a new live telemetry delta sampler.
@@ -226,6 +261,7 @@ func (s *TelemetrySampler) Sample() TelemetrySnapshot {
 		LoadAvg:       readLoadAvg("/proc/loadavg"),
 		NetRates:      []NetRate{},
 		DiskRates:     []DiskIORate{},
+		GPUs:          []GPUTelemetry{},
 	}
 
 	memData, _ := os.ReadFile("/proc/meminfo")
@@ -324,10 +360,121 @@ func (s *TelemetrySampler) Sample() TelemetrySnapshot {
 	}
 
 	if s.gpuCollector != nil {
-		snap.GPUs = s.gpuCollector.Collect(GPUProbeOptions{})
+		if gpus := s.gpuCollector.Collect(GPUProbeOptions{}); len(gpus) > 0 {
+			snap.GPUs = gpus
+		}
+	}
+
+	exports := readNFSExports("/etc/exports")
+	nfsRaw, nfsErr := os.ReadFile("/proc/net/rpc/nfsd")
+	if nfsErr != nil {
+		snap.NFS = &NFSMonitoring{Available: false, Enabled: false, Running: false, Operations: []NFSOperationRate{}, Exports: exports}
+		s.prevNFS = nfsdCounters{}
+		s.hasPrevNFS = false
+		s.prevNFSTime = now
+	} else {
+		curNFS := parseNFSdStatsText(string(nfsRaw))
+		var prev nfsdCounters
+		elapsed := 0.0
+		hasDelta := false
+		if s.hasPrevNFS {
+			prev = s.prevNFS
+			elapsed = now.Sub(s.prevNFSTime).Seconds()
+			hasDelta = elapsed > 0.05
+		}
+		mon := computeNFSMonitoring(prev, curNFS, elapsed, hasDelta, exports)
+		snap.NFS = &mon
+		s.prevNFS = curNFS
+		s.prevNFSTime = now
+		s.hasPrevNFS = true
 	}
 
 	return snap
+}
+
+type md0FootprintEntry struct {
+	slotABytes  uint64
+	slotBBytes  uint64
+	configBytes uint64
+	vaultBytes  uint64
+	updatedAt   time.Time
+	inFlight    bool
+	waitCh      chan struct{}
+}
+
+var (
+	md0FootprintMu    sync.Mutex
+	md0FootprintCache = make(map[string]*md0FootprintEntry)
+)
+
+// InvalidateMD0FootprintCache clears cached md0 slot/config/vault byte totals.
+func InvalidateMD0FootprintCache() {
+	md0FootprintMu.Lock()
+	md0FootprintCache = make(map[string]*md0FootprintEntry)
+	md0FootprintMu.Unlock()
+}
+
+func getMD0FootprintCached(md0Dir string) (slotA, slotB, config, vault uint64) {
+	ttl := 60 * time.Second
+	if isAnyMDSyncActive("/proc/mdstat") {
+		ttl = 180 * time.Second
+	}
+
+	md0FootprintMu.Lock()
+	entry := md0FootprintCache[md0Dir]
+	if entry == nil {
+		entry = &md0FootprintEntry{}
+		md0FootprintCache[md0Dir] = entry
+	}
+	fresh := !entry.updatedAt.IsZero() && time.Since(entry.updatedAt) < ttl
+	if fresh {
+		slotA, slotB, config, vault = entry.slotABytes, entry.slotBBytes, entry.configBytes, entry.vaultBytes
+		md0FootprintMu.Unlock()
+		return slotA, slotB, config, vault
+	}
+
+	var waitCh chan struct{}
+	if !entry.inFlight {
+		entry.inFlight = true
+		waitCh = make(chan struct{})
+		entry.waitCh = waitCh
+		go func(dir string, ent *md0FootprintEntry, ch chan struct{}) {
+			a := boundedDirSize(filepath.Join(dir, "slot-a"), 4, 2000)
+			b := boundedDirSize(filepath.Join(dir, "slot-b"), 4, 2000)
+			c := boundedDirSize(filepath.Join(dir, "config"), 4, 2000)
+			var v uint64
+			if info, err := os.Stat(filepath.Join(dir, "vault.luks")); err == nil && !info.IsDir() {
+				v = uint64(info.Size())
+			}
+			md0FootprintMu.Lock()
+			ent.slotABytes = a
+			ent.slotBBytes = b
+			ent.configBytes = c
+			ent.vaultBytes = v
+			ent.updatedAt = time.Now()
+			ent.inFlight = false
+			close(ch)
+			md0FootprintMu.Unlock()
+		}(md0Dir, entry, waitCh)
+	} else {
+		waitCh = entry.waitCh
+	}
+	hasPrev := !entry.updatedAt.IsZero()
+	slotA, slotB, config, vault = entry.slotABytes, entry.slotBBytes, entry.configBytes, entry.vaultBytes
+	md0FootprintMu.Unlock()
+
+	if hasPrev {
+		return slotA, slotB, config, vault
+	}
+	// On very first cold call, wait briefly so small/fast dirs return exact numbers immediately.
+	select {
+	case <-waitCh:
+	case <-time.After(120 * time.Millisecond):
+	}
+	md0FootprintMu.Lock()
+	slotA, slotB, config, vault = entry.slotABytes, entry.slotBBytes, entry.configBytes, entry.vaultBytes
+	md0FootprintMu.Unlock()
+	return slotA, slotB, config, vault
 }
 
 // CollectSystemStorageStats inspects 10 GiB md0 capacity, A/B slot footprints, config/vault usage, and 2 GiB swap usage.
@@ -343,12 +490,7 @@ func CollectSystemStorageStats(md0Dir string) SystemStorageStats {
 				stats.MD0UsedBytes = (st.Blocks - st.Bfree) * bsize
 			}
 		}
-		stats.SlotABytes = boundedDirSize(filepath.Join(md0Dir, "slot-a"), 4, 2000)
-		stats.SlotBBytes = boundedDirSize(filepath.Join(md0Dir, "slot-b"), 4, 2000)
-		stats.ConfigBytes = boundedDirSize(filepath.Join(md0Dir, "config"), 4, 2000)
-		if info, err := os.Stat(filepath.Join(md0Dir, "vault.luks")); err == nil && !info.IsDir() {
-			stats.VaultBytes = uint64(info.Size())
-		}
+		stats.SlotABytes, stats.SlotBBytes, stats.ConfigBytes, stats.VaultBytes = getMD0FootprintCached(md0Dir)
 	}
 
 	_, _, swapTotKiB, swapFreeKiB := readMemStats("/proc/meminfo")
@@ -398,6 +540,91 @@ func boundedDirSize(root string, maxDepth, maxEntries int) uint64 {
 	}
 	walk(root, 0)
 	return total
+}
+
+type systemInfoCacheState struct {
+	mu       sync.Mutex
+	cached   *SystemInfo
+	cachedAt time.Time
+	inFlight bool
+	waitCh   chan struct{}
+}
+
+var sysInfoCache systemInfoCacheState
+
+// CollectSystemInfoCached returns a cached SystemInfo snapshot (with live uptime and MD arrays)
+// using singleflight deduplication so concurrent API callers never stampede disk/network scans.
+func CollectSystemInfoCached(maxAge time.Duration) SystemInfo {
+	if maxAge <= 0 {
+		maxAge = 2 * time.Second
+	}
+	sysInfoCache.mu.Lock()
+	if sysInfoCache.cached != nil && time.Since(sysInfoCache.cachedAt) <= maxAge {
+		cp := *sysInfoCache.cached
+		sysInfoCache.mu.Unlock()
+		cp.UptimeSeconds = readUptimeSeconds("/proc/uptime")
+		cp.Arrays = readLiveMDArrays()
+		return cp
+	}
+	var waitCh chan struct{}
+	if !sysInfoCache.inFlight {
+		sysInfoCache.inFlight = true
+		waitCh = make(chan struct{})
+		sysInfoCache.waitCh = waitCh
+		go func(ch chan struct{}) {
+			fresh := CollectSystemInfo()
+			sysInfoCache.mu.Lock()
+			sysInfoCache.cached = &fresh
+			sysInfoCache.cachedAt = time.Now()
+			sysInfoCache.inFlight = false
+			close(ch)
+			sysInfoCache.mu.Unlock()
+		}(waitCh)
+	} else {
+		waitCh = sysInfoCache.waitCh
+	}
+	hasPrev := sysInfoCache.cached != nil
+	var prev SystemInfo
+	if hasPrev {
+		prev = *sysInfoCache.cached
+	}
+	sysInfoCache.mu.Unlock()
+
+	if hasPrev {
+		select {
+		case <-waitCh:
+			sysInfoCache.mu.Lock()
+			cp := *sysInfoCache.cached
+			sysInfoCache.mu.Unlock()
+			cp.UptimeSeconds = readUptimeSeconds("/proc/uptime")
+			cp.Arrays = readLiveMDArrays()
+			return cp
+		case <-time.After(800 * time.Millisecond):
+			prev.UptimeSeconds = readUptimeSeconds("/proc/uptime")
+			prev.Arrays = readLiveMDArrays()
+			return prev
+		}
+	}
+	<-waitCh
+	sysInfoCache.mu.Lock()
+	cp := *sysInfoCache.cached
+	sysInfoCache.mu.Unlock()
+	cp.UptimeSeconds = readUptimeSeconds("/proc/uptime")
+	cp.Arrays = readLiveMDArrays()
+	return cp
+}
+
+// ReadLiveMDArrays parses /proc/mdstat and enriches each array with its sysfs UUID.
+func ReadLiveMDArrays() []MDArrayInfo {
+	return readLiveMDArrays()
+}
+
+func readLiveMDArrays() []MDArrayInfo {
+	arrays := parseProcMDStat("/proc/mdstat")
+	for i := range arrays {
+		arrays[i].UUID = readTrimmedFile(filepath.Join("/sys/block", arrays[i].Name, "md", "uuid"))
+	}
+	return arrays
 }
 
 // CollectSystemInfo inspects hardware, kernel, NIC details, routing table, disks, and MD arrays.
@@ -940,6 +1167,14 @@ func parseMDStatText(text string) []MDArrayInfo {
 				current.SyncStatus = strings.TrimSpace(line[idx:])
 			}
 		}
+		if current != nil {
+			for _, action := range []string{"recovery", "resync", "reshape", "check", "repair"} {
+				if strings.Contains(line, action+" =") || strings.Contains(line, action+"=") {
+					current.SyncAction = action
+					break
+				}
+			}
+		}
 	}
 	if current != nil {
 		arrays = append(arrays, *current)
@@ -1252,4 +1487,183 @@ func readDMIInfo(dmiDir string) (hwVendor, hwModel, boardVendor, boardName, bios
 	boardName = cleanDMIString(readTrimmedFile(filepath.Join(dmiDir, "board_name")))
 	biosVer = cleanDMIString(readTrimmedFile(filepath.Join(dmiDir, "bios_version")))
 	return hwVendor, hwModel, boardVendor, boardName, biosVer
+}
+
+var nfsV3OpNames = []string{
+	"null", "getattr", "setattr", "lookup", "access", "readlink", "read", "write",
+	"create", "mkdir", "symlink", "mknod", "remove", "rmdir", "rename", "link",
+	"readdir", "readdirplus", "fsstat", "fsinfo", "pathconf", "commit",
+}
+
+var nfsV4OpNames = []string{
+	"", "", "", "access", "close", "commit", "create", "delegpurge", "delegreturn",
+	"getattr", "getfh", "link", "lock", "lockt", "locku", "lookup", "lookupp", "nverify",
+	"open", "openattr", "open_confirm", "open_downgrade", "putfh", "putpubfh", "putrootfh",
+	"read", "readdir", "readlink", "remove", "rename", "restorefh", "savefh", "secinfo",
+	"setattr", "setclientid", "setclientid_confirm", "verify", "write", "release_lockowner",
+	"backchannel_ctl", "bind_conn_to_session", "exchange_id", "create_session", "destroy_session",
+	"free_stateid", "get_dir_delegation", "getdeviceinfo", "getdevicelist", "layoutcommit",
+	"layoutget", "layoutreturn", "secinfo_no_name", "sequence", "set_ssv", "test_stateid",
+	"want_delegation", "destroy_clientid", "reclaim_complete", "allocate", "copy", "copy_notify",
+	"deallocate", "io_advise", "layouterror", "layoutstats", "offload_cancel", "offload_status",
+	"read_plus", "seek", "write_same", "clone",
+}
+
+type nfsdCounters struct {
+	rpcCalls     uint64
+	readBytes    uint64
+	writeBytes   uint64
+	threadsTotal int
+	threadsBusy  int
+	ops          map[string]uint64
+}
+
+// parseNFSdStatsText parses Linux /proc/net/rpc/nfsd into cumulative counters.
+func parseNFSdStatsText(text string) nfsdCounters {
+	out := nfsdCounters{ops: make(map[string]uint64)}
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "io":
+			if len(fields) >= 3 {
+				if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					out.readBytes = v
+				}
+				if v, err := strconv.ParseUint(fields[2], 10, 64); err == nil {
+					out.writeBytes = v
+				}
+			}
+		case "th":
+			if v, err := strconv.Atoi(fields[1]); err == nil && v >= 0 {
+				out.threadsTotal = v
+			}
+			if len(fields) >= 3 {
+				if v, err := strconv.Atoi(fields[2]); err == nil && v >= 0 {
+					out.threadsBusy = v
+				}
+			}
+		case "rpc":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				out.rpcCalls = v
+			}
+		case "proc3":
+			for i := 0; i < len(fields)-2; i++ {
+				name := ""
+				if i < len(nfsV3OpNames) {
+					name = nfsV3OpNames[i]
+				}
+				if name == "" {
+					continue
+				}
+				if v, err := strconv.ParseUint(fields[2+i], 10, 64); err == nil {
+					out.ops[name] += v
+				}
+			}
+		case "proc4ops":
+			for i := 0; i < len(fields)-2; i++ {
+				name := "nfs4_op_" + strconv.Itoa(i)
+				if i < len(nfsV4OpNames) && nfsV4OpNames[i] != "" {
+					name = nfsV4OpNames[i]
+				}
+				if v, err := strconv.ParseUint(fields[2+i], 10, 64); err == nil {
+					out.ops[name] += v
+				}
+			}
+		}
+	}
+	return out
+}
+
+// computeNFSMonitoring builds rates from cumulative nfsd counters without spiking on first sample or reset.
+func computeNFSMonitoring(prev, cur nfsdCounters, elapsed float64, hasDelta bool, exports []NFSExport) NFSMonitoring {
+	if exports == nil {
+		exports = []NFSExport{}
+	}
+	mon := NFSMonitoring{
+		Available:    true,
+		Enabled:      cur.threadsTotal > 0,
+		Running:      cur.threadsTotal > 0,
+		ThreadsTotal: cur.threadsTotal,
+		ThreadsBusy:  cur.threadsBusy,
+		Operations:   []NFSOperationRate{},
+		Exports:      exports,
+	}
+	if mon.ThreadsBusy > mon.ThreadsTotal && mon.ThreadsTotal > 0 {
+		mon.ThreadsBusy = mon.ThreadsTotal
+	}
+	if !hasDelta || elapsed <= 0.05 {
+		return mon
+	}
+	if cur.rpcCalls >= prev.rpcCalls {
+		mon.RPCCallsSec = roundOneDecimal(float64(cur.rpcCalls-prev.rpcCalls) / elapsed)
+	}
+	if cur.readBytes >= prev.readBytes {
+		mon.ReadBytesSec = roundOneDecimal(float64(cur.readBytes-prev.readBytes) / elapsed)
+	}
+	if cur.writeBytes >= prev.writeBytes {
+		mon.WriteBytesSec = roundOneDecimal(float64(cur.writeBytes-prev.writeBytes) / elapsed)
+	}
+	deltas := make(map[string]uint64)
+	var totalOps uint64
+	for name, curVal := range cur.ops {
+		prevVal := prev.ops[name]
+		if curVal < prevVal {
+			continue
+		}
+		if d := curVal - prevVal; d > 0 {
+			deltas[name] = d
+			totalOps += d
+		}
+	}
+	mon.ReadOpsSec = roundOneDecimal(float64(deltas["read"]+deltas["read_plus"]) / elapsed)
+	mon.WriteOpsSec = roundOneDecimal(float64(deltas["write"]) / elapsed)
+	if totalOps > 0 {
+		ops := make([]NFSOperationRate, 0, len(deltas))
+		for name, d := range deltas {
+			ops = append(ops, NFSOperationRate{
+				Name:     name,
+				CallsSec: roundOneDecimal(float64(d) / elapsed),
+				Percent:  roundOneDecimal(float64(d) * 100.0 / float64(totalOps)),
+			})
+		}
+		sort.Slice(ops, func(i, j int) bool {
+			if ops[i].CallsSec != ops[j].CallsSec {
+				return ops[i].CallsSec > ops[j].CallsSec
+			}
+			return ops[i].Name < ops[j].Name
+		})
+		mon.Operations = ops
+	}
+	return mon
+}
+
+// readNFSExports parses /etc/exports into a compact export list.
+func readNFSExports(path string) []NFSExport {
+	out := []NFSExport{}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		clients := ""
+		if len(fields) > 1 {
+			clients = strings.Join(fields[1:], " ")
+		}
+		out = append(out, NFSExport{
+			Path:    fields[0],
+			Clients: clients,
+			Enabled: clients != "",
+		})
+	}
+	return out
 }

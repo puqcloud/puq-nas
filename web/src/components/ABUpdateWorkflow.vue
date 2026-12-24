@@ -459,11 +459,11 @@ onBeforeUnmount(clearAllTimers)
         </ActionButton>
       </div>
 
-      <div v-if="applyMsg && !props.state.pending_slot" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+      <div v-if="applyMsg && !props.state.pending_slot" class="mb-1 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
         <span class="flex items-center gap-2"><CheckCircle2 class="h-4 w-4 shrink-0" />{{ applyMsg }}</span>
       </div>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3 pt-0.5">
         <input
           type="file"
           accept=".puqos"

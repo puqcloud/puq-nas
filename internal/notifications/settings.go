@@ -6,10 +6,215 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net"
+	"net/mail"
 	"os"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// FieldValidationError represents a field-level validation failure mapped to HTTP 400.
+type FieldValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *FieldValidationError) Error() string {
+	return e.Message
+}
+
+// ErrorField returns the offending request field path.
+func (e *FieldValidationError) ErrorField() string {
+	return e.Field
+}
+
+func containsControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7F {
+			return true
+		}
+	}
+	return false
+}
+
+func stripControlChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7F {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func validateSingleLine(field, raw string, maxRunes int) (string, error) {
+	if containsControlChars(raw) {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s must not contain control characters or newlines", field)}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if maxRunes > 0 && utf8.RuneCountInString(trimmed) > maxRunes {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s must be %d characters or fewer", field, maxRunes)}
+	}
+	return trimmed, nil
+}
+
+func validateHostnameOrIP(field, raw string, maxLen int) (string, error) {
+	trimmed, err := validateSingleLine(field, raw, maxLen)
+	if err != nil {
+		return "", err
+	}
+	if trimmed == "" {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is required", field)}
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s must not contain whitespace", field)}
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s must not start with '-'", field)}
+	}
+	bare := strings.Trim(trimmed, "[]")
+	if ip := net.ParseIP(bare); ip != nil {
+		return trimmed, nil
+	}
+	if strings.HasPrefix(trimmed, "[") || strings.Contains(trimmed, ":") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is not a valid IP address or hostname", field)}
+	}
+	if len(trimmed) > 253 || strings.HasSuffix(trimmed, ".") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is not a valid hostname", field)}
+	}
+	labels := strings.Split(trimmed, ".")
+	allNumeric := len(labels) == 4
+	for _, lbl := range labels {
+		if lbl == "" || utf8.RuneCountInString(lbl) > 63 || strings.HasPrefix(lbl, "-") || strings.HasSuffix(lbl, "-") {
+			return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains an invalid hostname label", field)}
+		}
+		for _, r := range lbl {
+			if r < '0' || r > '9' {
+				allNumeric = false
+			}
+			okASCII := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-'
+			okIDN := r >= 0x80 && (unicode.IsLetter(r) || unicode.IsDigit(r))
+			if !okASCII && !okIDN {
+				return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains invalid hostname character %q", field, r)}
+			}
+		}
+	}
+	if allNumeric {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is not a valid IPv4 address", field)}
+	}
+	return trimmed, nil
+}
+
+func validateDomainPart(domain string) bool {
+	if domain == "" || len(domain) > 253 || strings.HasSuffix(domain, ".") || !strings.Contains(domain, ".") {
+		return false
+	}
+	for _, lbl := range strings.Split(domain, ".") {
+		if lbl == "" || utf8.RuneCountInString(lbl) > 63 || strings.HasPrefix(lbl, "-") || strings.HasSuffix(lbl, "-") {
+			return false
+		}
+		for _, r := range lbl {
+			okASCII := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-'
+			okIDN := r >= 0x80 && (unicode.IsLetter(r) || unicode.IsDigit(r))
+			if !okASCII && !okIDN {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateSingleEmailToken(field, raw string) (string, error) {
+	trimmed, err := validateSingleLine(field, raw, 254)
+	if err != nil {
+		return "", err
+	}
+	if trimmed == "" {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is required", field)}
+	}
+	addrSpec := trimmed
+	if parsed, pErr := mail.ParseAddress(trimmed); pErr == nil && parsed.Address != "" {
+		addrSpec = parsed.Address
+	} else if strings.ContainsAny(trimmed, "<>") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s is not a valid email address", field)}
+	}
+	if strings.ContainsAny(addrSpec, " \t\r\n<>") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s contains invalid characters", field)}
+	}
+	at := strings.LastIndex(addrSpec, "@")
+	if at <= 0 || at >= len(addrSpec)-1 {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s must be a valid email address", field)}
+	}
+	local := addrSpec[:at]
+	domain := addrSpec[at+1:]
+	if len(local) > 64 || strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s has an invalid local part", field)}
+	}
+	if !validateDomainPart(domain) {
+		return "", &FieldValidationError{Field: field, Message: fmt.Sprintf("%s has an invalid email domain", field)}
+	}
+	return trimmed, nil
+}
+
+// ExtractEnvelopeEmails extracts bare addr-spec addresses from a single or comma/semicolon-separated recipient string.
+func ExtractEnvelopeEmails(raw string) []string {
+	var out []string
+	for _, chunk := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+		tok := strings.TrimSpace(chunk)
+		if tok == "" {
+			continue
+		}
+		if parsed, err := mail.ParseAddress(tok); err == nil && parsed.Address != "" {
+			out = append(out, strings.TrimSpace(parsed.Address))
+		} else {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func validateEmailRecipientsField(field, raw string) (string, error) {
+	trimmed, err := validateSingleLine(field, raw, 1024)
+	if err != nil {
+		return "", err
+	}
+	if trimmed == "" {
+		return "", &FieldValidationError{Field: field, Message: "recipient email is required"}
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == ',' || r == ';' })
+	if len(parts) == 0 {
+		return "", &FieldValidationError{Field: field, Message: "recipient email is required"}
+	}
+	cleanParts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		one, err := validateSingleEmailToken(field, part)
+		if err != nil {
+			return "", err
+		}
+		cleanParts = append(cleanParts, one)
+	}
+	return strings.Join(cleanParts, ", "), nil
+}
+
+func isValidHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isTChar := strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+		if !isAlphaNum && !isTChar {
+			return false
+		}
+	}
+	return true
+}
 
 const settingsVaultFile = "notification-settings.json"
 
@@ -171,7 +376,7 @@ func DefaultNotificationSettings() NotificationSettings {
 	}
 }
 
-func normalizeNotificationSettings(in, existing NotificationSettings) (NotificationSettings, error) {
+func normalizeNotificationSettings(in, existing NotificationSettings, strict bool) (NotificationSettings, error) {
 	def := DefaultNotificationSettings()
 	out := in
 
@@ -180,6 +385,15 @@ func normalizeNotificationSettings(in, existing NotificationSettings) (Notificat
 	}
 	if out.Variables == nil {
 		out.Variables = map[string]string{}
+	}
+	for vk, vv := range out.Variables {
+		if containsControlChars(vk) || containsControlChars(vv) {
+			if strict {
+				return out, &FieldValidationError{Field: "variables", Message: "notification variables must not contain control characters"}
+			}
+			delete(out.Variables, vk)
+			out.Variables[stripControlChars(vk)] = stripControlChars(vv)
+		}
 	}
 
 	// Preserve immutable default rules and normalize custom rules.
@@ -190,8 +404,15 @@ func normalizeNotificationSettings(in, existing NotificationSettings) (Notificat
 			byID[r.ID] = r
 			continue
 		}
-		if strings.TrimSpace(r.Name) == "" {
-			return out, errors.New("custom notification rule name is required")
+		if containsControlChars(r.Name) {
+			if strict {
+				return out, &FieldValidationError{Field: "rules", Message: "notification rule name must not contain control characters"}
+			}
+			r.Name = stripControlChars(r.Name)
+		}
+		r.Name = strings.TrimSpace(r.Name)
+		if r.Name == "" {
+			return out, &FieldValidationError{Field: "rules", Message: "custom notification rule name is required"}
 		}
 		if strings.TrimSpace(r.ID) == "" {
 			r.ID = "rule-" + newNotificationID()[2:]
@@ -207,27 +428,126 @@ func normalizeNotificationSettings(in, existing NotificationSettings) (Notificat
 	for k, ov := range out.EventOverrides {
 		lvl := strings.ToLower(strings.TrimSpace(ov.Level))
 		if !slices.Contains([]string{"info", "warning", "critical", "disabled"}, lvl) {
-			return out, fmt.Errorf("invalid event level %q for %s", ov.Level, k)
+			return out, &FieldValidationError{Field: "event_overrides", Message: fmt.Sprintf("invalid event level %q for %s", ov.Level, k)}
 		}
 		ov.Level = lvl
 		out.EventOverrides[k] = ov
 	}
 
-	if out.Email.SMTPPort <= 0 {
+	if strict {
+		if out.Email.SMTPPort < 1 || out.Email.SMTPPort > 65535 {
+			return out, &FieldValidationError{Field: "email.smtp_port", Message: "SMTP port must be between 1 and 65535"}
+		}
+	} else if out.Email.SMTPPort < 1 || out.Email.SMTPPort > 65535 {
+		log.Printf("[WARN] puqnas-notifications: migrating invalid persisted smtp_port %d to 587", out.Email.SMTPPort)
 		out.Email.SMTPPort = 587
 	}
+
+	if containsControlChars(out.Email.Encryption) {
+		if strict {
+			return out, &FieldValidationError{Field: "email.encryption", Message: "SMTP encryption must not contain control characters"}
+		}
+		out.Email.Encryption = stripControlChars(out.Email.Encryption)
+	}
+	out.Email.Encryption = strings.TrimSpace(out.Email.Encryption)
 	if out.Email.Encryption == "" {
 		out.Email.Encryption = "starttls"
 	}
 	if !slices.Contains([]string{"none", "starttls", "ssl_tls"}, out.Email.Encryption) {
-		return out, fmt.Errorf("invalid SMTP encryption %q", out.Email.Encryption)
+		if strict {
+			return out, &FieldValidationError{Field: "email.encryption", Message: fmt.Sprintf("invalid SMTP encryption %q", out.Email.Encryption)}
+		}
+		out.Email.Encryption = "starttls"
 	}
-	if out.Email.SubjectPrefix == "" {
-		out.Email.SubjectPrefix = "[PUQ-NAS]"
+
+	if srv, err := validateSingleLine("email.smtp_server", out.Email.SMTPServer, 253); err != nil {
+		if strict {
+			return out, err
+		}
+		log.Printf("[WARN] puqnas-notifications: migrating invalid persisted smtp_server (%v)", err)
+		out.Email.SMTPServer = stripControlChars(out.Email.SMTPServer)
+	} else {
+		out.Email.SMTPServer = srv
+	}
+	if out.Email.SMTPServer != "" {
+		if srv, err := validateHostnameOrIP("email.smtp_server", out.Email.SMTPServer, 253); err != nil {
+			if strict {
+				return out, err
+			}
+			log.Printf("[WARN] puqnas-notifications: clearing invalid persisted smtp_server (%v)", err)
+			out.Email.SMTPServer = ""
+			out.Email.SenderEnabled = false
+		} else {
+			out.Email.SMTPServer = srv
+		}
+	} else if strict && out.Email.SenderEnabled {
+		return out, &FieldValidationError{Field: "email.smtp_server", Message: "SMTP server is required when email sender is enabled"}
+	}
+
+	if se, err := validateSingleLine("email.sender_email", out.Email.SenderEmail, 254); err != nil {
+		if strict {
+			return out, err
+		}
+		log.Printf("[WARN] puqnas-notifications: clearing invalid persisted sender_email (%v)", err)
+		out.Email.SenderEmail = ""
+		out.Email.SenderEnabled = false
+	} else {
+		out.Email.SenderEmail = se
+	}
+	if out.Email.SenderEmail != "" {
+		if se, err := validateSingleEmailToken("email.sender_email", out.Email.SenderEmail); err != nil {
+			if strict {
+				return out, err
+			}
+			log.Printf("[WARN] puqnas-notifications: clearing invalid persisted sender_email (%v)", err)
+			out.Email.SenderEmail = ""
+			out.Email.SenderEnabled = false
+		} else {
+			out.Email.SenderEmail = se
+		}
+	} else if strict && out.Email.SenderEnabled {
+		return out, &FieldValidationError{Field: "email.sender_email", Message: "sender email is required when email sender is enabled"}
+	}
+
+	if sn, err := validateSingleLine("email.sender_name", out.Email.SenderName, 128); err != nil {
+		if strict {
+			return out, err
+		}
+		out.Email.SenderName = stripControlChars(out.Email.SenderName)
+	} else {
+		out.Email.SenderName = sn
 	}
 	if out.Email.SenderName == "" {
 		out.Email.SenderName = "PUQ-NAS"
 	}
+
+	if sp, err := validateSingleLine("email.subject_prefix", out.Email.SubjectPrefix, 128); err != nil {
+		if strict {
+			return out, err
+		}
+		out.Email.SubjectPrefix = stripControlChars(out.Email.SubjectPrefix)
+	} else {
+		out.Email.SubjectPrefix = sp
+	}
+	if out.Email.SubjectPrefix == "" {
+		out.Email.SubjectPrefix = "[PUQ-NAS]"
+	}
+
+	if un, err := validateSingleLine("email.username", out.Email.Username, 255); err != nil {
+		if strict {
+			return out, err
+		}
+		out.Email.Username = stripControlChars(out.Email.Username)
+	} else {
+		out.Email.Username = un
+	}
+	if containsControlChars(out.Email.Password) {
+		if strict {
+			return out, &FieldValidationError{Field: "email.password", Message: "SMTP password must not contain control characters"}
+		}
+		out.Email.Password = stripControlChars(out.Email.Password)
+	}
+
 	if out.Email.Password == "" && out.Email.PasswordSet {
 		out.Email.Password = existing.Email.Password
 	}
@@ -240,14 +560,27 @@ func normalizeNotificationSettings(in, existing NotificationSettings) (Notificat
 			out.Rules[i].Levels = []string{}
 		}
 	}
+	validRecipients := make([]EmailRecipientProfile, 0, len(out.Email.Recipients))
 	for i := range out.Email.Recipients {
-		if strings.TrimSpace(out.Email.Recipients[i].ID) == "" {
-			out.Email.Recipients[i].ID = "rcpt-" + newNotificationID()[2:]
+		rcpt := out.Email.Recipients[i]
+		if strings.TrimSpace(rcpt.ID) == "" {
+			rcpt.ID = "rcpt-" + newNotificationID()[2:]
 		}
-		if strings.TrimSpace(out.Email.Recipients[i].RuleID) == "" {
-			out.Email.Recipients[i].RuleID = "rule-warning"
+		if strings.TrimSpace(rcpt.RuleID) == "" {
+			rcpt.RuleID = "rule-warning"
 		}
+		if cleanedRcpt, err := validateEmailRecipientsField("email.recipients", rcpt.Email); err != nil {
+			if strict {
+				return out, err
+			}
+			log.Printf("[WARN] puqnas-notifications: skipping invalid persisted recipient %q (%v)", rcpt.Email, err)
+			continue
+		} else {
+			rcpt.Email = cleanedRcpt
+		}
+		validRecipients = append(validRecipients, rcpt)
 	}
+	out.Email.Recipients = validRecipients
 
 	if out.Webhooks == nil {
 		out.Webhooks = []WebhookConfig{}
@@ -261,17 +594,70 @@ func normalizeNotificationSettings(in, existing NotificationSettings) (Notificat
 		if strings.TrimSpace(wh.ID) == "" {
 			wh.ID = "wh-" + newNotificationID()[2:]
 		}
-		if strings.TrimSpace(wh.Name) == "" {
-			return out, errors.New("webhook name is required")
+		if whName, err := validateSingleLine("webhooks.name", wh.Name, 128); err != nil {
+			if strict {
+				return out, err
+			}
+			wh.Name = stripControlChars(wh.Name)
+		} else {
+			wh.Name = whName
+		}
+		if wh.Name == "" {
+			return out, &FieldValidationError{Field: "webhooks.name", Message: "webhook name is required"}
 		}
 		if err := ValidateWebhookURL(wh.URL); err != nil {
-			return out, fmt.Errorf("webhook %q: %w", wh.Name, err)
+			if strict {
+				return out, &FieldValidationError{Field: "webhooks.url", Message: fmt.Sprintf("webhook %q: %v", wh.Name, err)}
+			}
+			log.Printf("[WARN] puqnas-notifications: disabling invalid persisted webhook %q (%v)", wh.Name, err)
+			wh.Enabled = false
 		}
+		if containsControlChars(wh.Method) {
+			if strict {
+				return out, &FieldValidationError{Field: "webhooks.method", Message: "webhook method must not contain control characters"}
+			}
+			wh.Method = stripControlChars(wh.Method)
+		}
+		wh.Method = strings.ToUpper(strings.TrimSpace(wh.Method))
 		if wh.Method == "" {
 			wh.Method = "POST"
 		}
+		if wh.Method != "POST" && wh.Method != "PUT" {
+			if strict {
+				return out, &FieldValidationError{Field: "webhooks.method", Message: fmt.Sprintf("webhook method %q must be POST or PUT", wh.Method)}
+			}
+			wh.Method = "POST"
+		}
+		if ct, err := validateSingleLine("webhooks.content_type", wh.ContentType, 128); err != nil {
+			if strict {
+				return out, err
+			}
+			wh.ContentType = "application/json"
+		} else {
+			wh.ContentType = ct
+		}
 		if wh.ContentType == "" {
 			wh.ContentType = "application/json"
+		}
+		if len(wh.Headers) > 0 {
+			normHeaders := make(map[string]string, len(wh.Headers))
+			for hk, hv := range wh.Headers {
+				if containsControlChars(hk) || containsControlChars(hv) {
+					if strict {
+						return out, &FieldValidationError{Field: "webhooks.headers", Message: "webhook headers must not contain control characters or CRLF"}
+					}
+					continue
+				}
+				kTrim := strings.TrimSpace(hk)
+				if !isValidHTTPToken(kTrim) {
+					if strict {
+						return out, &FieldValidationError{Field: "webhooks.headers", Message: fmt.Sprintf("invalid HTTP header name %q", hk)}
+					}
+					continue
+				}
+				normHeaders[kTrim] = strings.TrimSpace(hv)
+			}
+			wh.Headers = normHeaders
 		}
 		if wh.RuleID == "" {
 			wh.RuleID = "rule-warning"
@@ -340,7 +726,7 @@ func (s *Store) UpdateSettings(in NotificationSettings) (NotificationSettings, e
 	}
 	s.mu.Unlock()
 
-	norm, err := normalizeNotificationSettings(in, cur)
+	norm, err := normalizeNotificationSettings(in, cur, true)
 	if err != nil {
 		return NotificationSettings{}, err
 	}
@@ -380,7 +766,7 @@ func (s *Store) loadSettingsFromVault() error {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return err
 	}
-	norm, err := normalizeNotificationSettings(cfg, DefaultNotificationSettings())
+	norm, err := normalizeNotificationSettings(cfg, DefaultNotificationSettings(), false)
 	if err != nil {
 		return err
 	}

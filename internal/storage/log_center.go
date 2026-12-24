@@ -4,7 +4,6 @@ package storage
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -18,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/svc"
@@ -60,10 +61,20 @@ type LogSettings struct {
 	MaxTotalMB       int                `json:"max_total_mb"`
 	MaxFileSizeMB    int                `json:"max_file_size_mb"`
 	MaxRetentionDays int                `json:"max_retention_days"`
+	MaxArchives      int                `json:"max_archives"`
 	CompressRotated  bool               `json:"compress_rotated"`
 	MinLevel         string             `json:"min_level"` // "ERROR" | "WARN" | "INFO" | "DEBUG"
+	DockerMinLevel   string             `json:"docker_min_level"`
+	RateLimitPerMin  int                `json:"rate_limit_per_min"`
+	MutedSources     []string           `json:"muted_sources"`
 	Categories       LogCategoryToggles `json:"categories"`
 	Syslog           SyslogConfig       `json:"syslog"`
+}
+
+type logRateWindow struct {
+	windowStart time.Time
+	count       int
+	suppressed  int
 }
 
 // LogFileInfo describes one active or archived log file on disk.
@@ -141,11 +152,15 @@ type LogRotateResult struct {
 
 func defaultLogSettings() LogSettings {
 	return LogSettings{
-		MaxTotalMB:       1024,
-		MaxFileSizeMB:    20,
-		MaxRetentionDays: 30,
+		MaxTotalMB:       256,
+		MaxFileSizeMB:    5,
+		MaxRetentionDays: 14,
+		MaxArchives:      5,
 		CompressRotated:  true,
 		MinLevel:         "INFO",
+		DockerMinLevel:   "INFO",
+		RateLimitPerMin:  600,
+		MutedSources:     []string{},
 		Categories: LogCategoryToggles{
 			Services: true,
 			System:   true,
@@ -166,13 +181,13 @@ func defaultLogSettings() LogSettings {
 
 func normalizeLogSettings(in LogSettings) (LogSettings, error) {
 	if in.MaxTotalMB == 0 {
-		in.MaxTotalMB = 1024
+		in.MaxTotalMB = 256
 	}
 	if in.MaxTotalMB < 32 || in.MaxTotalMB > 1024*1024 {
 		return LogSettings{}, errors.New("max total log size must be between 32 MB and 1048576 MB")
 	}
 	if in.MaxFileSizeMB == 0 {
-		in.MaxFileSizeMB = 20
+		in.MaxFileSizeMB = 5
 	}
 	if in.MaxFileSizeMB < 1 || in.MaxFileSizeMB > in.MaxTotalMB {
 		return LogSettings{}, errors.New("max file size must be between 1 MB and max total log size")
@@ -180,7 +195,36 @@ func normalizeLogSettings(in LogSettings) (LogSettings, error) {
 	if in.MaxRetentionDays < 0 || in.MaxRetentionDays > 3650 {
 		return LogSettings{}, errors.New("retention days must be between 0 and 3650")
 	}
+	if in.MaxArchives == 0 {
+		in.MaxArchives = 5
+	}
+	if in.MaxArchives < 1 || in.MaxArchives > 200 {
+		return LogSettings{}, errors.New("max archives per source must be between 1 and 200")
+	}
 	in.MinLevel = normalizeLogLevel(in.MinLevel, "INFO")
+	in.DockerMinLevel = normalizeLogLevel(in.DockerMinLevel, "INFO")
+	if in.RateLimitPerMin < 0 || in.RateLimitPerMin > 100000 {
+		return LogSettings{}, errors.New("container rate limit must be between 0 and 100000 lines per minute")
+	}
+	mutedSet := make(map[string]struct{}, len(in.MutedSources))
+	muted := make([]string, 0, len(in.MutedSources))
+	for _, raw := range in.MutedSources {
+		clean := sanitizeLogSourceName(raw)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if _, dup := mutedSet[key]; dup {
+			continue
+		}
+		mutedSet[key] = struct{}{}
+		muted = append(muted, clean)
+		if len(muted) >= 128 {
+			break
+		}
+	}
+	sort.Strings(muted)
+	in.MutedSources = muted
 	if in.Syslog.Protocol == "" {
 		in.Syslog.Protocol = "udp"
 	}
@@ -275,7 +319,8 @@ func (m *Manager) SaveLogSettings(req LogSettings) (LogSettings, error) {
 			return LogSettings{}, err
 		}
 	}
-	m.AppendAuditLog("admin", "log_settings_updated", fmt.Sprintf("max_total=%dMB max_file=%dMB retention=%dd syslog=%v", norm.MaxTotalMB, norm.MaxFileSizeMB, norm.MaxRetentionDays, norm.Syslog.Enabled))
+	m.invalidateLogDiscoveryOnly()
+	m.AppendAuditLog("admin", "log_settings_updated", fmt.Sprintf("max_total=%dMB max_file=%dMB retention=%dd max_archives=%d syslog=%v", norm.MaxTotalMB, norm.MaxFileSizeMB, norm.MaxRetentionDays, norm.MaxArchives, norm.Syslog.Enabled))
 	return norm, nil
 }
 
@@ -320,24 +365,55 @@ func (m *Manager) resolveLogStorageBase() (configured bool, volID, volName, base
 	return configured, volID, volName, baseDir, rawSourceDirs
 }
 
-func (m *Manager) startLogCenterLoop(stopCh <-chan struct{}) {
-	// Wait briefly after startup before first sync/rotation pass.
-	select {
-	case <-time.After(10 * time.Second):
-	case <-stopCh:
-		return
-	}
-	_, _ = m.RunLogSyncAndRotate()
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
-	for {
+func (m *Manager) StartLogCenterWorker(stopCh <-chan struct{}) {
+	atomic.StoreInt32(&m.logWorkerActive, 1)
+	go func() {
 		select {
+		case <-time.After(1 * time.Second):
 		case <-stopCh:
 			return
-		case <-ticker.C:
-			_, _ = m.RunLogSyncAndRotate()
 		}
+		m.syncSystemLogsInternal(false)
+		m.warmupLogCache()
+		lastRotate := time.Now()
+		for {
+			diskBusy := len(readMDStatProgress()) > 0
+			if !diskBusy {
+				if locked, _ := m.lvmLockState(); locked {
+					diskBusy = true
+				}
+			}
+			interval := 4 * time.Second
+			if diskBusy {
+				interval = 12 * time.Second
+			}
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(interval):
+			}
+			m.syncSystemLogsInternal(diskBusy)
+			if time.Since(lastRotate) >= 60*time.Second {
+				_, _ = m.RotateAndPruneLogs()
+				lastRotate = time.Now()
+			}
+		}
+	}()
+}
+
+// TriggerLogSyncNow runs an immediate log synchronization (coalesced within 1 second) and returns last_sync_at.
+func (m *Manager) TriggerLogSyncNow() string {
+	m.logMu.Lock()
+	recent := !m.logLastManualSync.IsZero() && time.Since(m.logLastManualSync) < time.Second
+	if !recent {
+		m.logLastManualSync = time.Now()
 	}
+	m.logMu.Unlock()
+	if !recent {
+		m.SyncSystemLogs()
+	}
+	lastSync, _ := m.lastLogSyncAt.Load().(string)
+	return lastSync
 }
 
 // RunLogSyncAndRotate synchronizes OS/service logs into @puq-logs and applies rotation and retention caps.
@@ -372,10 +448,28 @@ func (m *Manager) AppendAuditLog(actor, action, detail string) {
 	}
 	_, _ = f.WriteString(line)
 	_ = f.Close()
+	m.invalidateLogDiscoveryOnly()
+}
+
+func buildMutedSourceSet(muted []string) map[string]bool {
+	if len(muted) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(muted))
+	for _, s := range muted {
+		if k := strings.ToLower(strings.TrimSpace(s)); k != "" {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // SyncSystemLogs incrementally copies new log bytes from supervisor service logs and kernel dmesg into @puq-logs.
 func (m *Manager) SyncSystemLogs() {
+	m.syncSystemLogsInternal(false)
+}
+
+func (m *Manager) syncSystemLogsInternal(throttled bool) {
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
 
@@ -384,6 +478,12 @@ func (m *Manager) SyncSystemLogs() {
 		return
 	}
 	settings := m.GetLogSettings()
+	mutedSet := buildMutedSourceSet(settings.MutedSources)
+	maxChunk := int64(8 * 1024 * 1024)
+	if throttled {
+		maxChunk = 256 * 1024
+	}
+	wroteAny := false
 
 	if settings.Categories.Services || settings.Categories.Docker || settings.Categories.Apps {
 		svcDstDir := filepath.Join(baseDir, LogCategoryServices)
@@ -406,14 +506,19 @@ func (m *Manager) SyncSystemLogs() {
 					if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
 						continue
 					}
+					srcName := strings.TrimSuffix(e.Name(), ".log")
 					if e.Name() == "dockerd.log" || e.Name() == "containerd.log" {
 						if settings.Categories.Docker {
-							m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(dockerDstDir, e.Name()), LogCategoryDocker, e.Name(), settings)
+							if m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(dockerDstDir, e.Name()), LogCategoryDocker, e.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())], maxChunk) {
+								wroteAny = true
+							}
 						}
 						continue
 					}
 					if settings.Categories.Services {
-						m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(svcDstDir, e.Name()), LogCategoryServices, e.Name(), settings)
+						if m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(svcDstDir, e.Name()), LogCategoryServices, e.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())], maxChunk) {
+							wroteAny = true
+						}
 					}
 				}
 				if settings.Categories.Apps {
@@ -423,54 +528,81 @@ func (m *Manager) SyncSystemLogs() {
 							if ae.IsDir() || !strings.HasSuffix(ae.Name(), ".log") {
 								continue
 							}
-							m.syncFileIncrementally(filepath.Join(appsSrcDir, ae.Name()), filepath.Join(appsDstDir, ae.Name()), LogCategoryApps, ae.Name(), settings)
+							srcName := strings.TrimSuffix(ae.Name(), ".log")
+							if m.syncFileIncrementally(filepath.Join(appsSrcDir, ae.Name()), filepath.Join(appsDstDir, ae.Name()), LogCategoryApps, ae.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(ae.Name())], maxChunk) {
+								wroteAny = true
+							}
 						}
 					}
 				}
 			} else if settings.Categories.Services {
-				m.syncFileIncrementally(src, filepath.Join(svcDstDir, filepath.Base(src)), LogCategoryServices, filepath.Base(src), settings)
+				base := filepath.Base(src)
+				if m.syncFileIncrementally(src, filepath.Join(svcDstDir, base), LogCategoryServices, base, settings, mutedSet[strings.ToLower(strings.TrimSuffix(base, ".log"))], maxChunk) {
+					wroteAny = true
+				}
 			}
 		}
 	}
 
 	if settings.Categories.Docker || settings.Categories.Apps {
-		m.syncDockerContainerLogs(baseDir, settings)
+		if m.syncDockerContainerLogs(baseDir, settings, mutedSet, maxChunk) {
+			wroteAny = true
+		}
 	}
 
 	if settings.Categories.System && m.logSourceDirsHook == nil {
-		m.syncKernelDmesg(filepath.Join(baseDir, LogCategorySystem, "kernel.log"), settings)
+		runDmesg := !throttled
+		if throttled {
+			m.logDmesgSkipCounter++
+			runDmesg = m.logDmesgSkipCounter%3 == 1
+		}
+		if runDmesg {
+			m.syncKernelDmesg(filepath.Join(baseDir, LogCategorySystem, "kernel.log"), settings)
+			wroteAny = true
+		}
 	}
+	if wroteAny {
+		m.invalidateLogDiscoveryOnly()
+	}
+	m.lastLogSyncAt.Store(time.Now().UTC().Format(time.RFC3339))
 }
 
-func (m *Manager) syncFileIncrementally(srcPath, dstPath, category, source string, settings LogSettings) {
+func (m *Manager) syncFileIncrementally(srcPath, dstPath, category, source string, settings LogSettings, muted bool, maxChunk int64) bool {
 	info, err := os.Stat(srcPath)
 	if err != nil || info.Size() == 0 {
-		return
+		return false
 	}
 	prevOffset := m.logSyncOffsets[srcPath]
 	if info.Size() < prevOffset {
 		prevOffset = 0 // source rotated
 	}
 	if info.Size() == prevOffset {
-		return
+		return false
+	}
+	if muted && category != LogCategoryAudit {
+		m.logSyncOffsets[srcPath] = info.Size()
+		return false
 	}
 	inF, err := os.Open(srcPath)
 	if err != nil {
-		return
+		return false
 	}
 	defer func() { _ = inF.Close() }()
 	if _, err := inF.Seek(prevOffset, io.SeekStart); err != nil {
-		return
+		return false
 	}
-	newBytes, err := io.ReadAll(io.LimitReader(inF, 8*1024*1024))
+	if maxChunk <= 0 {
+		maxChunk = 8 * 1024 * 1024
+	}
+	newBytes, err := io.ReadAll(io.LimitReader(inF, maxChunk))
 	if err != nil || len(newBytes) == 0 {
-		return
+		return false
 	}
 	m.logSyncOffsets[srcPath] = prevOffset + int64(len(newBytes))
 
 	outF, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
-		return
+		return false
 	}
 	_, _ = outF.Write(newBytes)
 	_ = outF.Close()
@@ -487,6 +619,7 @@ func (m *Manager) syncFileIncrementally(srcPath, dstPath, category, source strin
 			}
 		}
 	}
+	return true
 }
 
 func (m *Manager) resolveDockerContainersDir() string {
@@ -511,14 +644,44 @@ func (m *Manager) resolveDockerContainersDir() string {
 	return filepath.Join(filepath.Clean(vol.MountPath), "@puq-docker", "data-root", "containers")
 }
 
-func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) {
+func (m *Manager) allowDockerLogLineLocked(source string, limitPerMin int) (allow bool, suppressedSummary string) {
+	if limitPerMin <= 0 {
+		return true, ""
+	}
+	if m.logRateWindows == nil {
+		m.logRateWindows = make(map[string]*logRateWindow)
+	}
+	now := time.Now()
+	w := m.logRateWindows[source]
+	if w == nil {
+		w = &logRateWindow{windowStart: now}
+		m.logRateWindows[source] = w
+	}
+	if now.Sub(w.windowStart) >= time.Minute {
+		if w.suppressed > 0 {
+			suppressedSummary = fmt.Sprintf("%s [WARN] noisy container log rate-limited: suppressed %d excess lines in previous minute\n",
+				now.UTC().Format(time.RFC3339), w.suppressed)
+		}
+		w.windowStart = now
+		w.count = 0
+		w.suppressed = 0
+	}
+	w.count++
+	if w.count > limitPerMin {
+		w.suppressed++
+		return false, suppressedSummary
+	}
+	return true, suppressedSummary
+}
+
+func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings, mutedSet map[string]bool, maxChunk int64) bool {
 	containersDir := m.resolveDockerContainersDir()
 	if containersDir == "" {
-		return
+		return false
 	}
 	entries, err := os.ReadDir(containersDir)
 	if err != nil {
-		return
+		return false
 	}
 	dockerDstDir := filepath.Join(baseDir, LogCategoryDocker)
 	appsDstDir := filepath.Join(baseDir, LogCategoryApps)
@@ -528,6 +691,15 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 	if settings.Categories.Apps {
 		_ = os.MkdirAll(appsDstDir, 0o750)
 	}
+	if maxChunk <= 0 {
+		maxChunk = 8 * 1024 * 1024
+	}
+	minDockerRank := logLevelRank(settings.MinLevel)
+	if dr := logLevelRank(settings.DockerMinLevel); dr > minDockerRank {
+		minDockerRank = dr
+	}
+	minAppsRank := logLevelRank(settings.MinLevel)
+	wroteAny := false
 
 	for _, ent := range entries {
 		if !ent.IsDir() {
@@ -550,6 +722,13 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 		}
 
 		cName, labels := readDockerContainerMeta(filepath.Join(cDir, "config.v2.json"), cid)
+		isPUQApp := labels["puqnas.scope"] == "app" && labels["puqnas.app_id"] != ""
+		appID := sanitizeLogSourceName(labels["puqnas.app_id"])
+		if mutedSet[strings.ToLower(cName)] || (appID != "" && mutedSet[strings.ToLower(appID)]) {
+			m.logSyncOffsets[offsetKey] = info.Size()
+			continue
+		}
+
 		inF, oErr := os.Open(jsonLogPath)
 		if oErr != nil {
 			continue
@@ -558,7 +737,7 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 			_ = inF.Close()
 			continue
 		}
-		newBytes, rErr := io.ReadAll(io.LimitReader(inF, 8*1024*1024))
+		newBytes, rErr := io.ReadAll(io.LimitReader(inF, maxChunk))
 		_ = inF.Close()
 		if rErr != nil || len(newBytes) == 0 {
 			continue
@@ -567,8 +746,6 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 
 		var dockerBuf strings.Builder
 		var appBuf strings.Builder
-		isPUQApp := labels["puqnas.scope"] == "app" && labels["puqnas.app_id"] != ""
-		appID := sanitizeLogSourceName(labels["puqnas.app_id"])
 		svcName := labels["com.docker.compose.service"]
 		if svcName == "" {
 			svcName = cName
@@ -599,16 +776,23 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 			if strings.EqualFold(jl.Stream, "stderr") && detectEntryLevel(msg) == "INFO" {
 				msg = "[WARN] " + msg
 			}
-			line := fmt.Sprintf("%s %s\n", ts, msg)
-			dockerBuf.WriteString(line)
-			if isPUQApp {
+			lvl := detectEntryLevel(msg)
+			rank := logLevelRank(lvl)
+
+			if settings.Categories.Docker && rank >= minDockerRank {
+				allow, supNote := m.allowDockerLogLineLocked(cName, settings.RateLimitPerMin)
+				if supNote != "" {
+					dockerBuf.WriteString(supNote)
+				}
+				if allow {
+					dockerBuf.WriteString(fmt.Sprintf("%s %s\n", ts, msg))
+				}
+			}
+			if settings.Categories.Apps && isPUQApp && appID != "" && rank >= minAppsRank {
 				appBuf.WriteString(fmt.Sprintf("%s [container:%s] %s\n", ts, svcName, msg))
 			}
-			if settings.Syslog.Enabled {
-				lvl := detectEntryLevel(msg)
-				if logLevelRank(lvl) >= logLevelRank(settings.Syslog.MinLevel) {
-					_ = sendSyslogLine(settings.Syslog, LogCategoryDocker, cName, lvl, msg)
-				}
+			if settings.Syslog.Enabled && rank >= logLevelRank(settings.Syslog.MinLevel) {
+				_ = sendSyslogLine(settings.Syslog, LogCategoryDocker, cName, lvl, msg)
 			}
 		}
 
@@ -617,6 +801,7 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 			if outF, fErr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640); fErr == nil {
 				_, _ = outF.WriteString(dockerBuf.String())
 				_ = outF.Close()
+				wroteAny = true
 			}
 		}
 		if settings.Categories.Apps && isPUQApp && appID != "" && appBuf.Len() > 0 {
@@ -624,9 +809,11 @@ func (m *Manager) syncDockerContainerLogs(baseDir string, settings LogSettings) 
 			if outF, fErr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640); fErr == nil {
 				_, _ = outF.WriteString(appBuf.String())
 				_ = outF.Close()
+				wroteAny = true
 			}
 		}
 	}
+	return wroteAny
 }
 
 func readDockerContainerMeta(cfgPath, fallbackID string) (string, map[string]string) {
@@ -816,8 +1003,33 @@ func (m *Manager) RotateAndPruneLogs() (LogRotateResult, error) {
 		}
 	}
 
-	// 2. Prune rotated archives older than MaxRetentionDays.
+	// 2. Enforce per-source archive cap (settings.MaxArchives) and MaxRetentionDays.
 	allFiles = m.discoverLogFiles(baseDir, configured)
+	if settings.MaxArchives > 0 {
+		bySource := make(map[string][]discoveredLogFile)
+		for _, lf := range allFiles {
+			if lf.isActive {
+				continue
+			}
+			key := lf.info.Category + "/" + lf.info.Source
+			bySource[key] = append(bySource[key], lf)
+		}
+		for _, group := range bySource {
+			if len(group) <= settings.MaxArchives {
+				continue
+			}
+			sort.Slice(group, func(i, j int) bool {
+				return group[i].modTime.After(group[j].modTime)
+			})
+			for _, extra := range group[settings.MaxArchives:] {
+				if err := os.Remove(extra.absPath); err == nil {
+					res.PrunedCount++
+					res.FreedBytes += uint64(max(int64(0), extra.info.SizeBytes))
+				}
+			}
+		}
+		allFiles = m.discoverLogFiles(baseDir, configured)
+	}
 	if settings.MaxRetentionDays > 0 {
 		cutoff := time.Now().Add(-time.Duration(settings.MaxRetentionDays) * 24 * time.Hour)
 		for _, lf := range allFiles {
@@ -890,6 +1102,10 @@ func (m *Manager) RotateAndPruneLogs() (LogRotateResult, error) {
 	}
 
 	res.UsedBytes = totalBytes
+	m.invalidateLogDiscoveryOnly()
+	if atomic.LoadInt32(&m.logWorkerActive) == 1 {
+		go m.warmupLogCache()
+	}
 	return res, nil
 }
 
@@ -951,10 +1167,12 @@ func trimLogTail(path string, keepBytes int64) error {
 
 // GetLogOverview returns centralized log storage health, quota usage, categories, and file list.
 func (m *Manager) GetLogOverview() LogOverview {
-	m.SyncSystemLogs()
-	configured, storageStatus, storageWarning, volID, volName, baseDir, _ := m.resolveLogStorageState()
+	if atomic.LoadInt32(&m.logWorkerActive) == 0 {
+		m.SyncSystemLogs()
+	}
+	configured, storageStatus, storageWarning, volID, volName, baseDir, _ := m.resolveLogStorageStateCached()
 	settings := m.GetLogSettings()
-	discovered := m.discoverLogFiles(baseDir, configured)
+	discovered := m.discoverLogFilesCached(baseDir, configured)
 
 	catMap := map[string]*LogCategoryStats{
 		LogCategoryServices: {Category: LogCategoryServices, Label: "PUQ-NAS Services"},
@@ -987,6 +1205,7 @@ func (m *Manager) GetLogOverview() LogOverview {
 		cats = append(cats, *catMap[key])
 	}
 
+	lastSync, _ := m.lastLogSyncAt.Load().(string)
 	return LogOverview{
 		Configured:     configured,
 		StorageStatus:  storageStatus,
@@ -1002,125 +1221,8 @@ func (m *Manager) GetLogOverview() LogOverview {
 		Categories:     cats,
 		Files:          files,
 		Settings:       settings,
+		LastSyncAt:     lastSync,
 	}
-}
-
-// QueryLogs filters log lines across active (and optionally archived .gz) files and returns newest first.
-func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
-	m.SyncSystemLogs()
-	configured, _, _, baseDir, _ := m.resolveLogStorageBase()
-	discovered := m.discoverLogFiles(baseDir, configured)
-
-	limit := req.Limit
-	if limit <= 0 || limit > 2000 {
-		limit = 300
-	}
-	minLevel := strings.ToUpper(strings.TrimSpace(req.Level))
-	if minLevel == "ALL" {
-		minLevel = ""
-	}
-	qLower := strings.ToLower(strings.TrimSpace(req.Query))
-	catFilter := strings.TrimSpace(req.Category)
-	if catFilter == "all" {
-		catFilter = ""
-	}
-	srcFilter := strings.TrimSpace(req.Source)
-
-	sourceSet := make(map[string]struct{})
-	var matched []LogCenterEntry
-
-	sort.Slice(discovered, func(i, j int) bool {
-		return discovered[i].modTime.After(discovered[j].modTime)
-	})
-
-	for _, df := range discovered {
-		sourceSet[df.info.Source] = struct{}{}
-		if df.info.Compressed && !req.IncludeArchived {
-			continue
-		}
-		if catFilter != "" && df.info.Category != catFilter {
-			continue
-		}
-		if srcFilter != "" && df.info.Source != srcFilter {
-			continue
-		}
-		entries, err := parseLogFileLines(df.absPath, df.info.RelPath, df.info.Category, df.info.Source, df.info.Compressed)
-		if err != nil {
-			continue
-		}
-		for i := len(entries) - 1; i >= 0; i-- {
-			e := entries[i]
-			if minLevel != "" && logLevelRank(e.Level) < logLevelRank(minLevel) {
-				continue
-			}
-			if qLower != "" {
-				hay := strings.ToLower(e.Message + " " + e.Source + " " + e.Category)
-				if !strings.Contains(hay, qLower) {
-					continue
-				}
-			}
-			matched = append(matched, e)
-		}
-	}
-
-	sort.SliceStable(matched, func(i, j int) bool {
-		return matched[i].Timestamp > matched[j].Timestamp
-	})
-
-	total := len(matched)
-	if len(matched) > limit {
-		matched = matched[:limit]
-	}
-
-	sources := make([]string, 0, len(sourceSet))
-	for s := range sourceSet {
-		sources = append(sources, s)
-	}
-	sort.Strings(sources)
-
-	return LogQueryResponse{
-		Entries: matched,
-		Total:   total,
-		Sources: sources,
-	}, nil
-}
-
-func parseLogFileLines(absPath, relPath, category, source string, compressed bool) ([]LogCenterEntry, error) {
-	f, err := os.Open(absPath)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = f
-	if compressed {
-		gzr, gErr := gzip.NewReader(f)
-		if gErr != nil {
-			return nil, gErr
-		}
-		defer func() { _ = gzr.Close() }()
-		r = gzr
-	} else {
-		// Cap single active file read tail to last 2 MiB for crisp UI responsiveness.
-		if st, sErr := f.Stat(); sErr == nil && st.Size() > 2*1024*1024 {
-			_, _ = f.Seek(st.Size()-2*1024*1024, io.SeekStart)
-			br := bufio.NewReader(f)
-			_, _ = br.ReadString('\n') // discard partial first line
-			r = br
-		}
-	}
-
-	var out []LogCenterEntry
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 512*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		out = append(out, parseNormalizedLogLine(line, relPath, category, source))
-	}
-	return out, nil
 }
 
 func parseNormalizedLogLine(raw, fileRel, category, source string) LogCenterEntry {
@@ -1210,20 +1312,30 @@ func parseStdlibOrBootLogTimestamp(raw string) (string, string, bool) {
 	return "", raw, false
 }
 
+var (
+	bootTimeOnce   sync.Once
+	cachedBootTime time.Time
+	cachedBootOK   bool
+)
+
 func systemBootTimeUTC() (time.Time, bool) {
-	raw, err := os.ReadFile("/proc/uptime")
-	if err != nil {
-		return time.Time{}, false
-	}
-	fields := strings.Fields(string(raw))
-	if len(fields) == 0 {
-		return time.Time{}, false
-	}
-	upSec, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil || upSec < 0 {
-		return time.Time{}, false
-	}
-	return time.Now().UTC().Add(-time.Duration(upSec * float64(time.Second))), true
+	bootTimeOnce.Do(func() {
+		raw, err := os.ReadFile("/proc/uptime")
+		if err != nil {
+			return
+		}
+		fields := strings.Fields(string(raw))
+		if len(fields) == 0 {
+			return
+		}
+		upSec, err := strconv.ParseFloat(fields[0], 64)
+		if err != nil || upSec < 0 {
+			return
+		}
+		cachedBootTime = time.Now().UTC().Add(-time.Duration(upSec * float64(time.Second)))
+		cachedBootOK = true
+	})
+	return cachedBootTime, cachedBootOK
 }
 
 func detectEntryLevel(msg string) string {
@@ -1252,6 +1364,7 @@ func (m *Manager) ClearLogs(category string) (int, error) {
 		catFilter = ""
 	}
 	cleared := 0
+	var clearedPaths []string
 	for _, df := range discovered {
 		if catFilter != "" && df.info.Category != catFilter {
 			continue
@@ -1259,11 +1372,27 @@ func (m *Manager) ClearLogs(category string) (int, error) {
 		if df.isActive {
 			if os.Truncate(df.absPath, 0) == nil {
 				cleared++
+				clearedPaths = append(clearedPaths, df.absPath)
 			}
 		} else {
 			if os.Remove(df.absPath) == nil {
 				cleared++
+				clearedPaths = append(clearedPaths, df.absPath)
 			}
+		}
+	}
+	if cleared > 0 {
+		m.logCacheMu.Lock()
+		if m.logParsedFiles != nil {
+			for _, p := range clearedPaths {
+				delete(m.logParsedFiles, p)
+			}
+		}
+		m.logDiscoveredAt = time.Time{}
+		m.logStateCacheAt = time.Time{}
+		m.logCacheMu.Unlock()
+		if atomic.LoadInt32(&m.logWorkerActive) == 1 {
+			go m.warmupLogCache()
 		}
 	}
 	return cleared, nil

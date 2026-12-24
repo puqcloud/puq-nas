@@ -60,7 +60,7 @@ func (s *Server) handleNotificationsSettingsPut(w http.ResponseWriter, r *http.R
 	}
 	updated, err := s.notifications.UpdateSettings(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeValidationOrBadRequest(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

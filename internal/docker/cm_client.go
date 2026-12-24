@@ -55,40 +55,65 @@ type ContainerDeviceMapping struct {
 	CgroupPermissions string `json:"CgroupPermissions"`
 }
 
+// ContainerHealthLogEntry is one Docker healthcheck probe result.
+type ContainerHealthLogEntry struct {
+	Start    string `json:"Start"`
+	End      string `json:"End"`
+	ExitCode int    `json:"ExitCode"`
+	Output   string `json:"Output"`
+}
+
+// ContainerHealthState describes Docker's healthcheck status and recent probes.
+type ContainerHealthState struct {
+	Status        string                    `json:"Status"`
+	FailingStreak int                       `json:"FailingStreak"`
+	Log           []ContainerHealthLogEntry `json:"Log,omitempty"`
+}
+
+// ContainerHealthcheckConfig describes the configured healthcheck on a container.
+type ContainerHealthcheckConfig struct {
+	Test          []string `json:"Test"`
+	Interval      int64    `json:"Interval"`
+	Timeout       int64    `json:"Timeout"`
+	Retries       int      `json:"Retries"`
+	StartPeriod   int64    `json:"StartPeriod"`
+	StartInterval int64    `json:"StartInterval"`
+}
+
 // ContainerInspect represents key fields from GET /containers/{id}/json.
 type ContainerInspect struct {
-	ID      string `json:"Id"`
-	Name    string `json:"Name"`
-	Created string `json:"Created"`
-	Path    string `json:"Path"`
-	Args    []string `json:"Args"`
-	State   struct {
-		Status     string `json:"Status"`
-		Running    bool   `json:"Running"`
-		Paused     bool   `json:"Paused"`
-		Restarting bool   `json:"Restarting"`
-		OOMKilled  bool   `json:"OOMKilled"`
-		Dead       bool   `json:"Dead"`
-		Pid        int    `json:"Pid"`
-		ExitCode   int    `json:"ExitCode"`
-		Error      string `json:"Error"`
-		StartedAt  string `json:"StartedAt"`
-		FinishedAt string `json:"FinishedAt"`
-		Health     *struct {
-			Status string `json:"Status"`
-		} `json:"Health,omitempty"`
+	ID           string   `json:"Id"`
+	Name         string   `json:"Name"`
+	Created      string   `json:"Created"`
+	Path         string   `json:"Path"`
+	Args         []string `json:"Args"`
+	RestartCount int      `json:"RestartCount"`
+	State        struct {
+		Status     string                `json:"Status"`
+		Running    bool                  `json:"Running"`
+		Paused     bool                  `json:"Paused"`
+		Restarting bool                  `json:"Restarting"`
+		OOMKilled  bool                  `json:"OOMKilled"`
+		Dead       bool                  `json:"Dead"`
+		Pid        int                   `json:"Pid"`
+		ExitCode   int                   `json:"ExitCode"`
+		Error      string                `json:"Error"`
+		StartedAt  string                `json:"StartedAt"`
+		FinishedAt string                `json:"FinishedAt"`
+		Health     *ContainerHealthState `json:"Health,omitempty"`
 	} `json:"State"`
 	Image  string `json:"Image"`
 	Config struct {
-		Hostname   string              `json:"Hostname"`
-		User       string              `json:"User"`
-		Env        []string            `json:"Env"`
-		Cmd        []string            `json:"Cmd"`
-		Entrypoint []string            `json:"Entrypoint"`
-		Image      string              `json:"Image"`
-		Labels     map[string]string   `json:"Labels"`
-		WorkingDir string              `json:"WorkingDir"`
-		Tty        bool                `json:"Tty"`
+		Hostname    string                      `json:"Hostname"`
+		User        string                      `json:"User"`
+		Env         []string                    `json:"Env"`
+		Cmd         []string                    `json:"Cmd"`
+		Entrypoint  []string                    `json:"Entrypoint"`
+		Image       string                      `json:"Image"`
+		Labels      map[string]string           `json:"Labels"`
+		WorkingDir  string                      `json:"WorkingDir"`
+		Tty         bool                        `json:"Tty"`
+		Healthcheck *ContainerHealthcheckConfig `json:"Healthcheck,omitempty"`
 	} `json:"Config"`
 	HostConfig struct {
 		Memory            int64                    `json:"Memory"`
@@ -118,8 +143,8 @@ type ContainerInspect struct {
 		} `json:"LogConfig"`
 	} `json:"HostConfig"`
 	NetworkSettings struct {
-		Ports    map[string][]ContainerPortBinding    `json:"Ports"`
-		Networks map[string]ContainerNetworkEndpoint  `json:"Networks"`
+		Ports    map[string][]ContainerPortBinding   `json:"Ports"`
+		Networks map[string]ContainerNetworkEndpoint `json:"Networks"`
 	} `json:"NetworkSettings"`
 	Mounts []ContainerMountInfo `json:"Mounts"`
 }
@@ -132,9 +157,16 @@ type ContainerStatsSnapshot struct {
 	MemoryPercent float64 `json:"memory_percent"`
 	NetRxBytes    uint64  `json:"net_rx_bytes"`
 	NetTxBytes    uint64  `json:"net_tx_bytes"`
+	NetRxBps      float64 `json:"net_rx_bps"`
+	NetTxBps      float64 `json:"net_tx_bps"`
 	BlockRead     uint64  `json:"block_read"`
 	BlockWrite    uint64  `json:"block_write"`
+	BlockReadBps  float64 `json:"block_read_bps"`
+	BlockWriteBps float64 `json:"block_write_bps"`
 	PIDs          uint64  `json:"pids"`
+	RawTotalCPU   uint64  `json:"-"`
+	RawSystemCPU  uint64  `json:"-"`
+	OnlineCPUs    uint32  `json:"-"`
 }
 
 // ContainerTopResult holds running process rows from /containers/{id}/top.
@@ -240,6 +272,15 @@ func (c *EngineClient) RestartContainer(ctx context.Context, id string, timeoutS
 
 // ContainerStatsOnce fetches a single non-streaming stats snapshot.
 func (c *EngineClient) ContainerStatsOnce(ctx context.Context, id string) (ContainerStatsSnapshot, error) {
+	return c.fetchContainerStats(ctx, id, false)
+}
+
+// ContainerStatsOneShot fetches an immediate one-shot stats snapshot without Docker's 1s pre-cpu wait.
+func (c *EngineClient) ContainerStatsOneShot(ctx context.Context, id string) (ContainerStatsSnapshot, error) {
+	return c.fetchContainerStats(ctx, id, true)
+}
+
+func (c *EngineClient) fetchContainerStats(ctx context.Context, id string, oneShot bool) (ContainerStatsSnapshot, error) {
 	var raw struct {
 		CPUStats struct {
 			CPUUsage struct {
@@ -274,11 +315,25 @@ func (c *EngineClient) ContainerStatsOnce(ctx context.Context, id string) (Conta
 			Current uint64 `json:"current"`
 		} `json:"pids_stats"`
 	}
-	if err := c.getJSON(ctx, "/containers/"+url.PathEscape(id)+"/stats?stream=false", &raw); err != nil {
+	endpoint := "/containers/" + url.PathEscape(id) + "/stats?stream=false"
+	if oneShot {
+		endpoint += "&one-shot=true"
+	}
+	if err := c.getJSON(ctx, endpoint, &raw); err != nil {
 		return ContainerStatsSnapshot{}, err
 	}
 
 	var out ContainerStatsSnapshot
+	out.RawTotalCPU = raw.CPUStats.CPUUsage.TotalUsage
+	out.RawSystemCPU = raw.CPUStats.SystemCPUUsage
+	online := raw.CPUStats.OnlineCPUs
+	if online == 0 {
+		online = uint32(len(raw.CPUStats.CPUUsage.PercpuUsage))
+	}
+	if online == 0 {
+		online = 1
+	}
+	out.OnlineCPUs = online
 	cpuDelta := float64(0)
 	if raw.CPUStats.CPUUsage.TotalUsage >= raw.PreCPUStats.CPUUsage.TotalUsage {
 		cpuDelta = float64(raw.CPUStats.CPUUsage.TotalUsage - raw.PreCPUStats.CPUUsage.TotalUsage)
@@ -287,15 +342,8 @@ func (c *EngineClient) ContainerStatsOnce(ctx context.Context, id string) (Conta
 	if raw.CPUStats.SystemCPUUsage >= raw.PreCPUStats.SystemCPUUsage {
 		sysDelta = float64(raw.CPUStats.SystemCPUUsage - raw.PreCPUStats.SystemCPUUsage)
 	}
-	onlineCPUs := float64(raw.CPUStats.OnlineCPUs)
-	if onlineCPUs == 0 {
-		onlineCPUs = float64(len(raw.CPUStats.CPUUsage.PercpuUsage))
-	}
-	if onlineCPUs == 0 {
-		onlineCPUs = 1
-	}
 	if sysDelta > 0 && cpuDelta > 0 {
-		out.CPUPercent = (cpuDelta / sysDelta) * onlineCPUs * 100.0
+		out.CPUPercent = (cpuDelta / sysDelta) * float64(online) * 100.0
 	}
 
 	memUsage := raw.MemoryStats.Usage
