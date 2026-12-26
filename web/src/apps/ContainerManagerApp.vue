@@ -4,11 +4,12 @@ import {
   LayoutDashboard, FolderKanban, Box, HardDrive, Layers, Globe, Network, ScrollText,
   Settings, Play, Square, RotateCw, Trash2, Plus, Terminal, Download, Upload,
   ExternalLink, Search, AlertTriangle, RefreshCw, X, ChevronDown, ChevronRight,
-  Loader2, Archive, Scissors, FolderInput, CheckCircle2, Copy, Check,
+  Archive, Scissors, FolderInput, CheckCircle2, Copy, Check,
   Activity, Cpu, MemoryStick, HeartPulse, Pause, Clock, Eye, EyeOff,
   ChevronUp, ArrowUpDown, Server, Image as ImageIcon, FolderClosed,
   XCircle, Info, ShieldCheck, Wrench, ListChecks, Database, Gauge,
 } from 'lucide-vue-next'
+import PuqLoader from '../components/PuqLoader.vue'
 import VisualComposeEditor, { type VisualModel } from '../components/container-manager/VisualComposeEditor.vue'
 import ContainerTerminalModal from '../components/container-manager/ContainerTerminalModal.vue'
 import QuotaVolumeModal from '../components/container-manager/QuotaVolumeModal.vue'
@@ -17,6 +18,7 @@ import ImportProjectModal from '../components/container-manager/ImportProjectMod
 import ContainerStatusBadge from '../components/container-manager/ContainerStatusBadge.vue'
 import ContainerSortHeader from '../components/container-manager/ContainerSortHeader.vue'
 import OverviewPanel from '../components/container-manager/OverviewPanel.vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import { useContainerLiveStats, mergeLiveStats, formatBps, type ContainerLiveStats } from '../composables/useContainerLiveStats'
@@ -76,14 +78,19 @@ function openTaskMonitor(tab?: DockerTaskFilterTab) {
 
 function setTaskQueuedBanner(msg: string, tab: DockerTaskFilterTab) {
   bannerError.value = ''
-  bannerSuccess.value = msg
-  bannerTaskTab.value = tab
+  bannerSuccess.value = ''
+  bannerTaskTab.value = null
+  pushSuccess(msg, 'Container Manager', {
+    actionLabel: 'Open Task Monitor',
+    onAction: () => openTaskMonitor(tab),
+  })
 }
 
 function setSimpleSuccess(msg: string) {
   bannerError.value = ''
-  bannerSuccess.value = msg
+  bannerSuccess.value = ''
   bannerTaskTab.value = null
+  pushSuccess(msg, 'Container Manager')
 }
 
 // Overview
@@ -1821,10 +1828,11 @@ async function confirmDeleteProject() {
       qs.set('delete_vdisks', deleteProjectModal.value.deleteVDiskIds.join(','))
     }
     await apiJson(`/api/v1/docker/projects/${encodeURIComponent(proj.id)}?${qs.toString()}`, { method: 'DELETE' })
+    projects.value = projects.value.filter((p) => p.id !== proj.id)
     deleteProjectModal.value.open = false
     if (selectedProject.value?.project?.id === proj.id) selectedProject.value = null
-    await loadProjects()
     setSimpleSuccess(`Project ${proj.name} deleted.`)
+    void loadProjects()
   } catch (e: unknown) {
     deleteProjectError.value = e instanceof Error ? e.message : 'Failed to delete project'
   } finally {
@@ -2202,6 +2210,19 @@ watch(containerTab, (tab) => {
 watch(
   () => dockerTaskStore.lastChange.seq,
   () => {
+    for (const t of dockerTaskStore.lastChange.completedTasks) {
+      if (t.status !== 'completed' || !t.target) continue
+      if (t.kind === 'container.delete') {
+        containers.value = containers.value.filter((c) => c.id !== t.target && c.name !== t.target)
+        if (selectedContainer.value?.id === t.target) selectedContainer.value = null
+      } else if (t.kind === 'project.delete') {
+        projects.value = projects.value.filter((p) => p.id !== t.target && p.name !== t.target)
+      } else if (t.kind === 'image.delete') {
+        images.value = images.value.filter((im) => im.id !== t.target)
+      } else if (t.kind === 'network.delete') {
+        networks.value = networks.value.filter((n) => n.id !== t.target && n.name !== t.target)
+      }
+    }
     void refreshActive(true)
     if (activeSection.value === 'container' || activeSection.value === 'project') {
       void refreshLiveStats()
@@ -2297,7 +2318,7 @@ onBeforeUnmount(() => {
         style="color: var(--puq-text);"
         @click="openSettingsModal"
       >
-        <Loader2 v-if="isBusy('settings-open')" class="w-4 h-4 shrink-0 animate-spin text-sky-500" />
+        <PuqLoader variant="spinner" v-if="isBusy('settings-open')" class="w-4 h-4 shrink-0" />
         <Settings v-else class="w-4 h-4 shrink-0" />
         <span>Settings</span>
       </button>
@@ -2326,7 +2347,7 @@ onBeforeUnmount(() => {
             @pointerdown.stop
             @click="openTaskMonitor()"
           >
-            <Loader2 v-if="dockerActiveCount > 0" class="w-3.5 h-3.5 animate-spin text-sky-500" />
+            <PuqLoader variant="spinner" v-if="dockerActiveCount> 0" class="w-3.5 h-3.5" />
             <Archive v-else class="w-3.5 h-3.5" />
             <span>Task Monitor</span>
             <span
@@ -2350,14 +2371,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div
-        v-if="engineUnavailable || bannerError || bannerSuccess || migrationShowBanner"
+        v-if="engineUnavailable || bannerError || migrationShowBanner"
         class="px-5 py-3 space-y-2.5 border-b shrink-0"
         style="border-color: var(--puq-border);"
       >
         <div v-if="engineUnavailable" class="px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3"
           :class="engineStarting ? 'border-sky-500/40 bg-sky-500/10 text-sky-500' : 'border-amber-500/40 bg-amber-500/15 text-amber-500'">
           <div class="flex items-center gap-2.5 min-w-0">
-            <Loader2 v-if="engineStarting" class="w-4 h-4 shrink-0 animate-spin" />
+            <PuqLoader variant="spinner" v-if="engineStarting" class="w-4 h-4 shrink-0" />
             <AlertTriangle v-else class="w-4 h-4 shrink-0" />
             <div class="min-w-0">
               <div class="font-semibold">
@@ -2388,24 +2409,6 @@ onBeforeUnmount(() => {
           </div>
           <button type="button" class="cursor-pointer shrink-0" @click="bannerError = ''"><X class="w-3.5 h-3.5" /></button>
         </div>
-        <div v-if="bannerSuccess" class="px-3.5 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-500 flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <CheckCircle2 class="w-4 h-4 shrink-0" />
-            <span class="truncate">{{ bannerSuccess }}</span>
-          </div>
-          <div class="flex items-center gap-2 shrink-0">
-            <button
-              v-if="bannerTaskTab"
-              type="button"
-              class="px-2 py-0.5 rounded-md bg-sky-500/20 text-sky-500 hover:bg-sky-500/30 font-semibold text-[11px] cursor-pointer"
-              @pointerdown.stop
-              @click="openTaskMonitor(bannerTaskTab)"
-            >
-              Open Task Monitor
-            </button>
-            <button type="button" class="cursor-pointer" @click="bannerSuccess = ''; bannerTaskTab = null"><X class="w-3.5 h-3.5" /></button>
-          </div>
-        </div>
 
         <div
           v-if="migrationShowBanner"
@@ -2420,7 +2423,7 @@ onBeforeUnmount(() => {
         >
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
-              <Loader2 v-if="migrationStatus.status === 'running'" class="w-4 h-4 shrink-0 animate-spin text-sky-500" />
+              <PuqLoader variant="spinner" v-if="migrationStatus.status === 'running'" class="w-4 h-4 shrink-0" />
               <AlertTriangle v-else-if="migrationHasErrors || migrationStatus.status === 'failed'" class="w-4 h-4 shrink-0 text-amber-500" />
               <CheckCircle2 v-else class="w-4 h-4 shrink-0 text-emerald-500" />
               <div class="min-w-0">
@@ -2448,7 +2451,7 @@ onBeforeUnmount(() => {
                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 font-medium cursor-pointer disabled:opacity-50"
                 @click="retryServiceMigration"
               >
-                <Loader2 v-if="migrationRetrying" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="migrationRetrying" class="w-3.5 h-3.5" />
                 <RotateCw v-else class="w-3.5 h-3.5" />
                 <span>{{ migrationRetrying ? 'Retrying...' : 'Retry Migration' }}</span>
               </button>
@@ -2549,7 +2552,7 @@ onBeforeUnmount(() => {
                         @pointerdown.stop
                         @click="openTaskMonitor('projects')"
                       >
-                        <Loader2 v-if="runningOpForProject(p.id)!.status !== 'queued'" class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="runningOpForProject(p.id)!.status !== 'queued'" class="w-3 h-3" />
                         <Clock v-else class="w-3 h-3" />
                         <span>{{ runningOpForProject(p.id)!.status === 'queued' ? `Queued (${runningOpForProject(p.id)!.action})...` : `${runningOpForProject(p.id)!.action}...` }}</span>
                       </button>
@@ -2572,7 +2575,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         @click="runProjectActionSSE(p.id, p.name, 'up')"
                       >
-                        <Loader2 v-if="isBusy(`proj-action:${p.id}:up`) || runningOpForProject(p.id)?.action === 'up'" class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:up`) || runningOpForProject(p.id)?.action === 'up'" class="w-3 h-3" />
                         <span>Up</span>
                       </button>
                       <button
@@ -2582,7 +2585,7 @@ onBeforeUnmount(() => {
                         style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                         @click="runProjectActionSSE(p.id, p.name, 'stop')"
                       >
-                        <Loader2 v-if="isBusy(`proj-action:${p.id}:stop`) || runningOpForProject(p.id)?.action === 'stop'" class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:stop`) || runningOpForProject(p.id)?.action === 'stop'" class="w-3 h-3" />
                         <span>Stop</span>
                       </button>
                       <button
@@ -2591,7 +2594,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 text-sky-500 hover:bg-sky-500/25 cursor-pointer disabled:opacity-45"
                         @click="openProjectDetail(p.id)"
                       >
-                        <Loader2 v-if="isBusy(`proj-open:${p.id}`)" class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-open:${p.id}`)" class="w-3 h-3" />
                         <span>Edit</span>
                       </button>
                       <button
@@ -2600,7 +2603,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-45"
                         @click="openDeleteProjectModal(p, false)"
                       >
-                        <Loader2 v-if="isBusy(`proj-del-open:${p.id}`)" class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-del-open:${p.id}`)" class="w-3 h-3" />
                         <span>Delete</span>
                       </button>
                     </td>
@@ -2626,7 +2629,7 @@ onBeforeUnmount(() => {
                   @pointerdown.stop
                   @click="openTaskMonitor('projects')"
                 >
-                  <Loader2 class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" class="w-3.5 h-3.5" />
                   <span>Running ({{ runningOpForProject(selectedProject.project.id)!.action }})...</span>
                 </button>
                 <button
@@ -2635,7 +2638,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   @click="runProjectActionSSE(selectedProject.project.id, selectedProject.project.name, 'up')"
                 >
-                  <Loader2 v-if="isBusy(`proj-action:${selectedProject.project.id}:up`) || runningOpForProject(selectedProject.project.id)?.action === 'up'" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${selectedProject.project.id}:up`) || runningOpForProject(selectedProject.project.id)?.action === 'up'" class="w-3.5 h-3.5" />
                   <span>Build / Up</span>
                 </button>
                 <button
@@ -2645,7 +2648,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="runProjectActionSSE(selectedProject.project.id, selectedProject.project.name, 'restart')"
                 >
-                  <Loader2 v-if="isBusy(`proj-action:${selectedProject.project.id}:restart`) || runningOpForProject(selectedProject.project.id)?.action === 'restart'" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${selectedProject.project.id}:restart`) || runningOpForProject(selectedProject.project.id)?.action === 'restart'" class="w-3.5 h-3.5" />
                   <span>Restart</span>
                 </button>
                 <button
@@ -2655,7 +2658,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="runProjectActionSSE(selectedProject.project.id, selectedProject.project.name, 'pull')"
                 >
-                  <Loader2 v-if="isBusy(`proj-action:${selectedProject.project.id}:pull`) || runningOpForProject(selectedProject.project.id)?.action === 'pull'" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${selectedProject.project.id}:pull`) || runningOpForProject(selectedProject.project.id)?.action === 'pull'" class="w-3.5 h-3.5" />
                   <span>Pull</span>
                 </button>
                 <button
@@ -2665,7 +2668,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="runProjectActionSSE(selectedProject.project.id, selectedProject.project.name, 'down')"
                 >
-                  <Loader2 v-if="isBusy(`proj-action:${selectedProject.project.id}:down`) || runningOpForProject(selectedProject.project.id)?.action === 'down'" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${selectedProject.project.id}:down`) || runningOpForProject(selectedProject.project.id)?.action === 'down'" class="w-3.5 h-3.5" />
                   <span>Down</span>
                 </button>
                 <button
@@ -2675,7 +2678,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="exportProject(selectedProject.project.id, selectedProject.project.name)"
                 >
-                  <Loader2 v-if="isBusy(`proj-export:${selectedProject.project.id}`)" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-export:${selectedProject.project.id}`)" class="w-3.5 h-3.5" />
                   <span>Export</span>
                 </button>
               </div>
@@ -2709,7 +2712,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="refreshLiveStats()"
                 >
-                  <Loader2 v-if="liveStatsLoading" class="w-3 h-3 animate-spin text-sky-500" />
+                  <PuqLoader variant="spinner" v-if="liveStatsLoading" class="w-3 h-3" />
                   <RefreshCw v-else class="w-3 h-3" />
                   <span>Refresh Metrics</span>
                 </button>
@@ -2739,7 +2742,7 @@ onBeforeUnmount(() => {
                         @pointerdown.stop
                         @click="openTaskMonitor('projects')"
                       >
-                        <Loader2 class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" class="w-3 h-3" />
                         <span>{{ runningOpForContainer(c)!.action }}...</span>
                       </button>
                       <ContainerStatusBadge v-else :container="c" />
@@ -2799,7 +2802,7 @@ onBeforeUnmount(() => {
                         title="Start"
                         @click="runContainerAction(c.id, 'start', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:start`) || runningOpForContainer(c)?.action === 'start'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:start`) || runningOpForContainer(c)?.action === 'start'" class="w-3.5 h-3.5" />
                         <Play v-else class="w-3.5 h-3.5" />
                       </button>
                       <button
@@ -2810,7 +2813,7 @@ onBeforeUnmount(() => {
                         title="Stop"
                         @click="runContainerAction(c.id, 'stop', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:stop`) || runningOpForContainer(c)?.action === 'stop'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:stop`) || runningOpForContainer(c)?.action === 'stop'" class="w-3.5 h-3.5" />
                         <Square v-else class="w-3.5 h-3.5" />
                       </button>
                       <button
@@ -2820,7 +2823,7 @@ onBeforeUnmount(() => {
                         title="Restart"
                         @click="runContainerAction(c.id, 'restart', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:restart`) || runningOpForContainer(c)?.action === 'restart'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:restart`) || runningOpForContainer(c)?.action === 'restart'" class="w-3.5 h-3.5" />
                         <RotateCw v-else class="w-3.5 h-3.5" />
                       </button>
                       <button type="button" class="p-1 rounded hover:bg-sky-500/15 cursor-pointer" style="color: var(--puq-text-muted);" title="Container Logs" @click="openContainerInSection(c, 'log')"><ScrollText class="w-3.5 h-3.5" /></button>
@@ -2832,7 +2835,7 @@ onBeforeUnmount(() => {
                         title="Delete"
                         @click="runContainerAction(c.id, 'delete', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:delete`) || runningOpForContainer(c)?.action === 'delete'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:delete`) || runningOpForContainer(c)?.action === 'delete'" class="w-3.5 h-3.5" />
                         <Trash2 v-else class="w-3.5 h-3.5" />
                       </button>
                     </td>
@@ -2956,7 +2959,7 @@ onBeforeUnmount(() => {
                   @pointerdown.stop
                   @click="openTaskMonitor('projects')"
                 >
-                  <Loader2 class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" class="w-3.5 h-3.5" />
                   <span>Task Running ({{ runningOpForProject(selectedProject.project.id)!.action }} {{ runningOpForProject(selectedProject.project.id)!.percent.toFixed(0) }}%) — View</span>
                 </button>
                 <span v-else-if="projectSavedFlash" class="inline-flex items-center gap-1 text-emerald-500 font-medium">
@@ -2968,7 +2971,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 font-medium cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(true, false)"
                 >
-                  <Loader2 v-if="isBusy('proj-save')" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy('proj-save')" class="w-3.5 h-3.5" />
                   <span>{{ isBusy('proj-save') ? 'Saving...' : 'Save' }}</span>
                 </button>
                 <button
@@ -2977,7 +2980,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(true, true)"
                 >
-                  <Loader2 v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5" />
                   <span>{{
                     isBusy('proj-redeploy')
                       ? 'Saving & Queuing...'
@@ -3011,7 +3014,7 @@ onBeforeUnmount(() => {
                   @pointerdown.stop
                   @click="openTaskMonitor('projects')"
                 >
-                  <Loader2 class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" class="w-3.5 h-3.5" />
                   <span>Task Running ({{ runningOpForProject(selectedProject.project.id)!.action }} {{ runningOpForProject(selectedProject.project.id)!.percent.toFixed(0) }}%) — View</span>
                 </button>
                 <span v-else-if="projectSavedFlash" class="inline-flex items-center gap-1 text-emerald-500 font-medium">
@@ -3031,7 +3034,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 text-emerald-500 hover:bg-emerald-500/10 cursor-pointer disabled:opacity-50"
                   @click="validateYAML(selectedProject.project.id)"
                 >
-                  <Loader2 v-if="isBusy('yaml-validate')" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy('yaml-validate')" class="w-3.5 h-3.5" />
                   <span>{{ isBusy('yaml-validate') ? 'Validating...' : 'Validate' }}</span>
                 </button>
                 <button
@@ -3040,7 +3043,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 font-medium cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(false, false)"
                 >
-                  <Loader2 v-if="isBusy('proj-save')" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy('proj-save')" class="w-3.5 h-3.5" />
                   <span>{{ isBusy('proj-save') ? 'Saving...' : 'Save' }}</span>
                 </button>
                 <button
@@ -3049,7 +3052,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(false, true)"
                 >
-                  <Loader2 v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5" />
                   <span>{{
                     isBusy('proj-redeploy')
                       ? 'Saving & Queuing...'
@@ -3071,7 +3074,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                   @click="openDeleteProjectModal(selectedProject.project, false)"
                 >
-                  <Loader2 v-if="isBusy(`proj-del-open:${selectedProject.project.id}`)" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-del-open:${selectedProject.project.id}`)" class="w-3.5 h-3.5" />
                   <span>Delete Stack Only</span>
                 </button>
                 <button
@@ -3080,7 +3083,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50"
                   @click="openDeleteProjectModal(selectedProject.project, true)"
                 >
-                  <Loader2 v-if="isBusy(`proj-del-open:${selectedProject.project.id}`)" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`proj-del-open:${selectedProject.project.id}`)" class="w-3.5 h-3.5" />
                   <span>Delete Stack &amp; Files</span>
                 </button>
               </div>
@@ -3115,7 +3118,7 @@ onBeforeUnmount(() => {
                 style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                 @click="refreshLiveStats()"
               >
-                <Loader2 v-if="liveStatsLoading" class="w-3 h-3 animate-spin text-sky-500" />
+                <PuqLoader variant="spinner" v-if="liveStatsLoading" class="w-3 h-3" />
                 <RefreshCw v-else class="w-3 h-3" />
                 <span>Refresh Metrics</span>
               </button>
@@ -3146,7 +3149,7 @@ onBeforeUnmount(() => {
                         @pointerdown.stop
                         @click="openTaskMonitor('projects')"
                       >
-                        <Loader2 class="w-3 h-3 animate-spin" />
+                        <PuqLoader variant="spinner" class="w-3 h-3" />
                         <span>{{ runningOpForContainer(c)!.action }}...</span>
                       </button>
                       <ContainerStatusBadge v-else :container="c" />
@@ -3206,7 +3209,7 @@ onBeforeUnmount(() => {
                         title="Start"
                         @click="runContainerAction(c.id, 'start', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:start`) || runningOpForContainer(c)?.action === 'start'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:start`) || runningOpForContainer(c)?.action === 'start'" class="w-3.5 h-3.5" />
                         <Play v-else class="w-3.5 h-3.5" />
                       </button>
                       <button
@@ -3217,7 +3220,7 @@ onBeforeUnmount(() => {
                         title="Stop"
                         @click="runContainerAction(c.id, 'stop', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:stop`) || runningOpForContainer(c)?.action === 'stop'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:stop`) || runningOpForContainer(c)?.action === 'stop'" class="w-3.5 h-3.5" />
                         <Square v-else class="w-3.5 h-3.5" />
                       </button>
                       <button
@@ -3227,7 +3230,7 @@ onBeforeUnmount(() => {
                         title="Restart"
                         @click="runContainerAction(c.id, 'restart', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:restart`) || runningOpForContainer(c)?.action === 'restart'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:restart`) || runningOpForContainer(c)?.action === 'restart'" class="w-3.5 h-3.5" />
                         <RotateCw v-else class="w-3.5 h-3.5" />
                       </button>
                       <button type="button" class="p-1 rounded hover:bg-sky-500/15 cursor-pointer" style="color: var(--puq-text-muted);" title="Container Logs" @click="openContainerInSection(c, 'log')"><ScrollText class="w-3.5 h-3.5" /></button>
@@ -3239,7 +3242,7 @@ onBeforeUnmount(() => {
                         title="Delete"
                         @click="runContainerAction(c.id, 'delete', c.name)"
                       >
-                        <Loader2 v-if="isBusy(`cont:${c.id}:delete`) || runningOpForContainer(c)?.action === 'delete'" class="w-3.5 h-3.5 animate-spin" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`cont:${c.id}:delete`) || runningOpForContainer(c)?.action === 'delete'" class="w-3.5 h-3.5" />
                         <Trash2 v-else class="w-3.5 h-3.5" />
                       </button>
                     </td>
@@ -3292,7 +3295,7 @@ onBeforeUnmount(() => {
                     class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-45"
                     @click="runContainerAction(selectedContainer.id, 'start', selectedContainer.name)"
                   >
-                    <Loader2 v-if="isBusy(`cont:${selectedContainer.id}:start`) || runningOpForContainer(selectedContainer)?.action === 'start'" class="w-3.5 h-3.5 animate-spin" />
+                    <PuqLoader variant="spinner" v-if="isBusy(`cont:${selectedContainer.id}:start`) || runningOpForContainer(selectedContainer)?.action === 'start'" class="w-3.5 h-3.5" />
                     <Play v-else class="w-3.5 h-3.5" />
                     <span>Start</span>
                   </button>
@@ -3304,7 +3307,7 @@ onBeforeUnmount(() => {
                     style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);"
                     @click="runContainerAction(selectedContainer.id, 'stop', selectedContainer.name)"
                   >
-                    <Loader2 v-if="isBusy(`cont:${selectedContainer.id}:stop`) || runningOpForContainer(selectedContainer)?.action === 'stop'" class="w-3.5 h-3.5 animate-spin" />
+                    <PuqLoader variant="spinner" v-if="isBusy(`cont:${selectedContainer.id}:stop`) || runningOpForContainer(selectedContainer)?.action === 'stop'" class="w-3.5 h-3.5" />
                     <Square v-else class="w-3.5 h-3.5" />
                     <span>Stop</span>
                   </button>
@@ -3315,7 +3318,7 @@ onBeforeUnmount(() => {
                     style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                     @click="runContainerAction(selectedContainer.id, 'restart', selectedContainer.name)"
                   >
-                    <Loader2 v-if="isBusy(`cont:${selectedContainer.id}:restart`) || runningOpForContainer(selectedContainer)?.action === 'restart'" class="w-3.5 h-3.5 animate-spin" />
+                    <PuqLoader variant="spinner" v-if="isBusy(`cont:${selectedContainer.id}:restart`) || runningOpForContainer(selectedContainer)?.action === 'restart'" class="w-3.5 h-3.5" />
                     <RotateCw v-else class="w-3.5 h-3.5" />
                     <span>Restart</span>
                   </button>
@@ -3338,7 +3341,7 @@ onBeforeUnmount(() => {
                   <Activity class="w-3.5 h-3.5" /> Overview
                 </button>
                 <button type="button" class="px-3 py-1 rounded-lg cursor-pointer transition inline-flex items-center gap-1.5" :class="containerTab === 'log' ? 'bg-sky-500/15 text-sky-500 font-semibold' : 'hover:bg-sky-500/10'" :style="containerTab === 'log' ? undefined : { color: 'var(--puq-text-muted)' }" @click="openContainerLogTab">
-                  <Loader2 v-if="containerLogsLoading && containerTab === 'log'" class="w-3.5 h-3.5 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="containerLogsLoading && containerTab === 'log'" class="w-3.5 h-3.5" />
                   <ScrollText v-else class="w-3.5 h-3.5" /> Logs
                 </button>
               </div>
@@ -3366,7 +3369,7 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                   @click="refreshContainerDetail"
                 >
-                  <Loader2 v-if="containerStatsLoading" class="w-3 h-3 animate-spin text-sky-500" />
+                  <PuqLoader variant="spinner" v-if="containerStatsLoading" class="w-3 h-3" />
                   <RefreshCw v-else class="w-3 h-3" />
                   <span>Refresh</span>
                 </button>
@@ -3707,7 +3710,7 @@ onBeforeUnmount(() => {
                     <Activity class="w-4 h-4 text-sky-500" /> Processes
                     <span v-if="containerProcessRows.length" class="px-1.5 py-0.5 rounded-full text-[10px] font-normal" style="background-color: var(--puq-bg-muted); color: var(--puq-text-muted);">{{ containerProcessRows.length }}</span>
                   </div>
-                  <Loader2 v-if="containerStatsLoading" class="w-3.5 h-3.5 animate-spin text-sky-500" />
+                  <PuqLoader variant="spinner" v-if="containerStatsLoading" class="w-3.5 h-3.5" />
                 </div>
                 <div v-if="containerProcessTitles.length && containerProcessRows.length" class="overflow-x-auto">
                   <table class="w-full text-left">
@@ -3832,7 +3835,7 @@ onBeforeUnmount(() => {
                 class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50"
                 @click="trimAllQuotaVolumes"
               >
-                <Loader2 v-if="isBusy('vdisk-trim-all') || isTrimAllRunning" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="isBusy('vdisk-trim-all') || isTrimAllRunning" class="w-3.5 h-3.5" />
                 <Scissors v-else class="w-3.5 h-3.5" />
                 <span>{{ isTrimAllRunning ? 'Trimming All...' : 'TRIM All' }}</span>
               </button>
@@ -3886,7 +3889,7 @@ onBeforeUnmount(() => {
                 <input v-model="dockerTrimDraft.start_time" type="time" class="rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
               </div>
               <button type="button" :disabled="dockerTrimSaving" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer disabled:opacity-60" @click="saveDockerTrimSchedule">
-                <Loader2 v-if="dockerTrimSaving" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="dockerTrimSaving" class="w-3.5 h-3.5" />
                 <span>{{ dockerTrimSaving ? 'Saving...' : 'Save Schedule' }}</span>
               </button>
             </div>
@@ -3918,7 +3921,7 @@ onBeforeUnmount(() => {
                       @pointerdown.stop
                       @click="openTaskMonitor('disks')"
                     >
-                      <Loader2 class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" class="w-3 h-3" />
                       <span>{{ runningOpForVDisk(v)!.action }} {{ runningOpForVDisk(v)!.percent.toFixed(0) }}%</span>
                     </button>
                     <span
@@ -3999,7 +4002,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-50"
                       @click="mountQuotaVolume(v.id)"
                     >
-                      <Loader2 v-if="isBusy(`vdisk-mount:${v.id}`)" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="isBusy(`vdisk-mount:${v.id}`)" class="w-3 h-3" />
                       <span>{{ isBusy(`vdisk-mount:${v.id}`) ? 'Mounting...' : 'Mount' }}</span>
                     </button>
                     <button
@@ -4009,7 +4012,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 cursor-pointer disabled:opacity-50"
                       @click="unmountQuotaVolume(v.id)"
                     >
-                      <Loader2 v-if="isBusy(`vdisk-unmount:${v.id}`)" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="isBusy(`vdisk-unmount:${v.id}`)" class="w-3 h-3" />
                       <span>{{ isBusy(`vdisk-unmount:${v.id}`) ? 'Unmounting...' : 'Unmount' }}</span>
                     </button>
                     <button
@@ -4019,7 +4022,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-500/15 text-indigo-500 hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
                       @click="quotaModal = { open: true, mode: 'move', existing: v }"
                     >
-                      <Loader2 v-if="runningOpForVDisk(v)?.kind === 'vdisk_move'" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="runningOpForVDisk(v)?.kind === 'vdisk_move'" class="w-3 h-3" />
                       <span>Move</span>
                     </button>
                     <button
@@ -4029,7 +4032,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 text-sky-500 hover:bg-sky-500/25 cursor-pointer disabled:opacity-50"
                       @click="quotaModal = { open: true, mode: 'resize', existing: v }"
                     >
-                      <Loader2 v-if="runningOpForVDisk(v)?.kind === 'vdisk_resize'" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="runningOpForVDisk(v)?.kind === 'vdisk_resize'" class="w-3 h-3" />
                       <span>Resize</span>
                     </button>
                     <button
@@ -4039,7 +4042,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-50"
                       @click="trimQuotaVolume(v)"
                     >
-                      <Loader2 v-if="isBusy(`vdisk-trim:${v.id}`) || runningOpForVDisk(v)?.kind === 'vdisk_trim'" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="isBusy(`vdisk-trim:${v.id}`) || runningOpForVDisk(v)?.kind === 'vdisk_trim'" class="w-3 h-3" />
                       <span>TRIM</span>
                     </button>
                     <button
@@ -4071,7 +4074,7 @@ onBeforeUnmount(() => {
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer disabled:opacity-50"
                 @click="pullImageSSE(pullImageInput)"
               >
-                <Loader2 v-if="isBusy('img-pull') || Boolean(runningPullForImage(pullImageInput))" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="isBusy('img-pull') || Boolean(runningPullForImage(pullImageInput))" class="w-3.5 h-3.5" />
                 <Download v-else class="w-3.5 h-3.5" />
                 <span>{{ isBusy('img-pull') ? 'Pulling...' : 'Pull' }}</span>
               </button>
@@ -4085,7 +4088,7 @@ onBeforeUnmount(() => {
                 style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                 @click="tarInputRef?.click()"
               >
-                <Loader2 v-if="dockerTaskStore.activeImports.value.length > 0" class="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                <PuqLoader variant="spinner" v-if="dockerTaskStore.activeImports.value.length> 0" class="w-3.5 h-3.5" />
                 <Upload v-else class="w-3.5 h-3.5" />
                 <span>Import .tar</span>
               </button>
@@ -4095,7 +4098,7 @@ onBeforeUnmount(() => {
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 font-medium cursor-pointer disabled:opacity-50"
                 @click="pruneImages"
               >
-                <Loader2 v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3.5 h-3.5" />
                 <span>{{ isImagePruneRunning ? 'Removing...' : 'Remove Unused' }}</span>
               </button>
             </div>
@@ -4147,7 +4150,7 @@ onBeforeUnmount(() => {
                 <input v-model="dockerPruneDraft.start_time" type="time" class="rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
               </div>
               <button type="button" :disabled="dockerPruneSaving" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-60" @click="saveDockerPruneSchedule">
-                <Loader2 v-if="dockerPruneSaving" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="dockerPruneSaving" class="w-3.5 h-3.5" />
                 <span>{{ dockerPruneSaving ? 'Saving...' : 'Save Schedule' }}</span>
               </button>
             </div>
@@ -4194,7 +4197,7 @@ onBeforeUnmount(() => {
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                       @click="requestDeleteImage(im)"
                     >
-                      <Loader2 v-if="isBusy(`img-del:${im.id}`)" class="w-3 h-3 animate-spin" />
+                      <PuqLoader variant="spinner" v-if="isBusy(`img-del:${im.id}`)" class="w-3 h-3" />
                       <span>Delete</span>
                     </button>
                   </td>
@@ -4213,7 +4216,7 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-2 flex-1 max-w-md">
               <input v-model="registryQuery" type="text" placeholder="Search Docker Hub..." class="flex-1 rounded-lg border px-3 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" @keyup.enter="searchRegistry" />
               <button type="button" :disabled="registrySearching" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer disabled:opacity-50" @click="searchRegistry">
-                <Loader2 v-if="registrySearching" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="registrySearching" class="w-3.5 h-3.5" />
                 <Search v-else class="w-3.5 h-3.5" />
                 <span>{{ registrySearching ? 'Searching...' : 'Search' }}</span>
               </button>
@@ -4280,7 +4283,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                   @click.stop="requestDeleteNetwork(n)"
                 >
-                  <Loader2 v-if="isBusy(`net-del:${n.id}`)" class="w-3 h-3 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`net-del:${n.id}`)" class="w-3 h-3" />
                   <span>Delete</span>
                 </button>
               </div>
@@ -4351,7 +4354,7 @@ onBeforeUnmount(() => {
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 cursor-pointer disabled:opacity-45"
                 @click="requestClearLogs"
               >
-                <Loader2 v-if="isBusy('logs-clear')" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="isBusy('logs-clear')" class="w-3.5 h-3.5" />
                 <span>Clear</span>
               </button>
             </div>
@@ -4436,8 +4439,10 @@ onBeforeUnmount(() => {
     />
 
     <!-- Create Project Modal -->
-    <div v-if="showCreateProject" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!isBusy('proj-create') && (showCreateProject = false)">
-      <div class="w-full max-w-4xl max-h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="showCreateProject" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('proj-create') && (showCreateProject = false)">
+      <div class="relative w-full max-w-4xl max-h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="isBusy('proj-create')" label="Creating project..." />
+        <div :inert="isBusy('proj-create')" class="flex flex-col flex-1 min-h-0">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm">Create Compose Project</span>
           <button type="button" :disabled="isBusy('proj-create')" class="cursor-pointer disabled:opacity-40" style="color: var(--puq-text-muted);" @click="showCreateProject = false"><X class="w-4 h-4" /></button>
@@ -4485,16 +4490,19 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="isBusy('proj-create')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showCreateProject = false">Cancel</button>
           <button type="button" :disabled="isBusy('proj-create')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="submitCreateProject">
-            <Loader2 v-if="isBusy('proj-create')" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="isBusy('proj-create')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('proj-create') ? 'Creating...' : 'Create Project' }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
 
     <!-- Create Network Modal -->
-    <div v-if="showCreateNetwork" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!isBusy('net-create') && (showCreateNetwork = false)">
-      <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="showCreateNetwork" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('net-create') && (showCreateNetwork = false)">
+      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="isBusy('net-create')" label="Creating network..." />
+        <div :inert="isBusy('net-create')">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm">Create Docker Network</span>
           <button type="button" :disabled="isBusy('net-create')" class="cursor-pointer disabled:opacity-40" style="color: var(--puq-text-muted);" @click="showCreateNetwork = false"><X class="w-4 h-4" /></button>
@@ -4516,9 +4524,10 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="isBusy('net-create')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showCreateNetwork = false">Cancel</button>
           <button type="button" :disabled="isBusy('net-create')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="createNetwork">
-            <Loader2 v-if="isBusy('net-create')" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="isBusy('net-create')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('net-create') ? 'Creating...' : 'Create' }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
@@ -4536,7 +4545,7 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" class="px-3 py-1.5 rounded-lg border cursor-pointer" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="downloadTagModal.open = false">Cancel</button>
           <button type="button" :disabled="isBusy('img-pull')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="pullImageSSE(`${downloadTagModal.repo}:${downloadTagModal.tag || 'latest'}`); downloadTagModal.open = false; activeSection = 'image'">
-            <Loader2 v-if="isBusy('img-pull')" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="isBusy('img-pull')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('img-pull') ? 'Downloading...' : 'Download' }}</span>
           </button>
         </div>
@@ -4564,7 +4573,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 text-sky-500 hover:underline cursor-pointer disabled:opacity-50"
                   @click="activateRegistry(r.id)"
                 >
-                  <Loader2 v-if="isBusy(`reg-use:${r.id}`)" class="w-3 h-3 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`reg-use:${r.id}`)" class="w-3 h-3" />
                   <span>Use</span>
                 </button>
                 <button
@@ -4574,7 +4583,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 text-rose-500 hover:underline cursor-pointer disabled:opacity-50"
                   @click="requestDeleteRegistry(r)"
                 >
-                  <Loader2 v-if="isBusy(`reg-del:${r.id}`)" class="w-3 h-3 animate-spin" />
+                  <PuqLoader variant="spinner" v-if="isBusy(`reg-del:${r.id}`)" class="w-3 h-3" />
                   <span>Delete</span>
                 </button>
               </div>
@@ -4595,7 +4604,7 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
               @click="saveRegistry"
             >
-              <Loader2 v-if="isBusy('reg-save')" class="w-3.5 h-3.5 animate-spin" />
+              <PuqLoader variant="spinner" v-if="isBusy('reg-save')" class="w-3.5 h-3.5" />
               <span>{{ isBusy('reg-save') ? 'Saving...' : 'Save Registry' }}</span>
             </button>
           </div>
@@ -4604,8 +4613,10 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Settings Modal -->
-    <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!isBusy('settings-save') && (showSettingsModal = false)">
-      <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('settings-save') && (showSettingsModal = false)">
+      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="isBusy('settings-save')" label="Saving settings..." />
+        <div :inert="isBusy('settings-save')">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm">Container Manager Global Settings</span>
           <button type="button" :disabled="isBusy('settings-save')" class="cursor-pointer disabled:opacity-40" style="color: var(--puq-text-muted);" @click="showSettingsModal = false"><X class="w-4 h-4" /></button>
@@ -4627,7 +4638,7 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 cursor-pointer disabled:opacity-50"
               @click="pruneImages"
             >
-              <Loader2 v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3 h-3 animate-spin" />
+              <PuqLoader variant="spinner" v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3 h-3" />
               <span>{{ isImagePruneRunning ? 'Pruning...' : 'Prune Unused Images Now' }}</span>
             </button>
           </div>
@@ -4635,9 +4646,10 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="isBusy('settings-save')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showSettingsModal = false">Cancel</button>
           <button type="button" :disabled="isBusy('settings-save')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="saveSettings">
-            <Loader2 v-if="isBusy('settings-save')" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="isBusy('settings-save')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('settings-save') ? 'Saving...' : 'Save' }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
@@ -4677,8 +4689,10 @@ onBeforeUnmount(() => {
     />
 
     <!-- Delete Project Confirmation Modal -->
-    <div v-if="deleteProjectModal.open && deleteProjectModal.project" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!deleteProjectModal.busy && (deleteProjectModal.open = false)">
-      <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="deleteProjectModal.open && deleteProjectModal.project" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!deleteProjectModal.busy && (deleteProjectModal.open = false)">
+      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="deleteProjectModal.busy" label="Deleting project..." />
+        <div :inert="deleteProjectModal.busy">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <div class="flex items-center gap-2 font-semibold text-sm text-rose-500">
             <AlertTriangle class="w-4 h-4" />
@@ -4717,16 +4731,19 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="deleteProjectModal.busy" class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input);" @click="deleteProjectModal.open = false">Cancel</button>
           <button type="button" :disabled="deleteProjectModal.busy" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50" @click="confirmDeleteProject">
-            <Loader2 v-if="deleteProjectModal.busy" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="deleteProjectModal.busy" class="w-3.5 h-3.5" />
             <span>{{ deleteProjectModal.busy ? 'Deleting...' : 'Confirm Delete' }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
 
     <!-- Delete Quota Volume Confirmation Modal -->
-    <div v-if="deleteQuotaModal.open && deleteQuotaModal.volume" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!deleteQuotaModal.busy && (deleteQuotaModal.open = false)">
-      <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="deleteQuotaModal.open && deleteQuotaModal.volume" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!deleteQuotaModal.busy && (deleteQuotaModal.open = false)">
+      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="deleteQuotaModal.busy" label="Deleting quota volume..." />
+        <div :inert="deleteQuotaModal.busy">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <div class="flex items-center gap-2 font-semibold text-sm text-rose-500">
             <AlertTriangle class="w-4 h-4" />
@@ -4752,16 +4769,19 @@ onBeforeUnmount(() => {
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="deleteQuotaModal.busy" class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input);" @click="deleteQuotaModal.open = false">Cancel</button>
           <button type="button" :disabled="deleteQuotaModal.busy" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50" @click="confirmDeleteQuotaVolume">
-            <Loader2 v-if="deleteQuotaModal.busy" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="deleteQuotaModal.busy" class="w-3.5 h-3.5" />
             <span>{{ deleteQuotaModal.busy ? 'Deleting...' : 'Delete' }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
 
     <!-- Reusable Confirmation Modal -->
-    <div v-if="confirmModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!confirmModal.busy && (confirmModal.open = false)">
-      <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+    <div v-if="confirmModal.open" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!confirmModal.busy && (confirmModal.open = false)">
+      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <WindowLoaderOverlay :loading="confirmModal.busy" label="Applying..." />
+        <div :inert="confirmModal.busy">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <div class="flex items-center gap-2 font-semibold text-sm" :class="confirmModal.danger ? 'text-rose-500' : 'text-sky-500'">
             <AlertTriangle class="w-4 h-4" />
@@ -4782,9 +4802,10 @@ onBeforeUnmount(() => {
             :class="confirmModal.danger ? 'bg-rose-600 hover:bg-rose-500' : 'bg-sky-600 hover:bg-sky-500'"
             @click="runConfirmModal"
           >
-            <Loader2 v-if="confirmModal.busy" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="confirmModal.busy" class="w-3.5 h-3.5" />
             <span>{{ confirmModal.busy ? 'Working...' : confirmModal.confirmLabel }}</span>
           </button>
+        </div>
         </div>
       </div>
     </div>

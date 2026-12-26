@@ -83,6 +83,7 @@ type InstalledApp struct {
 	IconData         []byte                       `json:"icon_data,omitempty"`
 	IconMediaType    string                       `json:"icon_media_type,omitempty"`
 	Icons            map[string]AppIconAsset      `json:"icons,omitempty"`
+	Screenshots      []AppIconAsset               `json:"screenshots,omitempty"`
 	SlotVolumes      map[string]string            `json:"slot_volumes"`    // slot_id -> volume mount path
 	SlotVolumeIDs    map[string]string            `json:"slot_volume_ids"` // slot_id -> volume_id
 	AssignedPorts    map[string]AssignedPort      `json:"assigned_ports,omitempty"`
@@ -123,6 +124,9 @@ type PublicAppView struct {
 	AssignedPorts   map[string]AssignedPort `json:"assigned_ports,omitempty"`
 	AssignedGPUs    []string                `json:"assigned_gpus,omitempty"`
 	Permissions     []string                `json:"permissions,omitempty"`
+	ConfigSchema    []ConfigFieldSpec       `json:"config_schema,omitempty"`
+	ConfigValues    map[string]any          `json:"config_values,omitempty"`
+	ScreenshotURLs  []string                `json:"screenshot_urls,omitempty"`
 	ReleaseNotes    []string                `json:"release_notes,omitempty"`
 	Beta            bool                    `json:"beta,omitempty"`
 	Source          string                  `json:"source,omitempty"`
@@ -169,6 +173,7 @@ type CatalogAppInfo struct {
 	StorageSlots             []StorageSlotSpec `json:"storage_slots,omitempty"`
 	Ports                    []PortSpec        `json:"ports,omitempty"`
 	ConfigSchema             []ConfigFieldSpec `json:"config_schema,omitempty"`
+	ScreenshotURLs           []string          `json:"screenshot_urls,omitempty"`
 	License                  *LicenseSpec      `json:"license,omitempty"`
 	EULASHA256               string            `json:"eula_sha256,omitempty"`
 	LicenseAccepted          bool              `json:"license_accepted,omitempty"`
@@ -217,12 +222,14 @@ type Manager struct {
 	opsMu              sync.RWMutex
 	ops                map[string]AppOperationProgress
 	opsLastEmit        map[string]time.Time
+	opCancels          map[string]context.CancelFunc
 	catalogMu          sync.RWMutex
 	catalogHTTP        *http.Client
 	officialCatalogURL string
 	devCatalogURL      string
-	catalogCache       map[string]cachedCatalogSource
-	catalogIconCache   map[string]AppIconAsset
+	catalogCache           map[string]cachedCatalogSource
+	catalogIconCache       map[string]AppIconAsset
+	catalogScreenshotCache map[string]AppIconAsset
 	trayCacheMu        sync.RWMutex
 	trayCache          map[string]cachedTrayEntry
 	licenseMu          sync.Mutex
@@ -250,6 +257,10 @@ type Manager struct {
 	cmOverviewAt       time.Time
 	cmOverviewInflight bool
 	cmOverviewWait     chan struct{}
+
+	autostartActive atomic.Bool
+	autostartDone   atomic.Int64
+	autostartTotal  atomic.Int64
 
 	cmMigrateMu    sync.Mutex
 	cmMigrateState CMServiceMigrationStatus
@@ -305,10 +316,12 @@ func NewManager(systemSock, storageSock, gatewaySock, runBaseDir, seedDir string
 		runtimes:      make(map[string]*activeAppRuntime),
 		userInstances: make(map[string]*userInstanceRuntime),
 		instLocks:     make(map[string]*sync.Mutex),
-		ops:              make(map[string]AppOperationProgress),
-		opsLastEmit:      make(map[string]time.Time),
-		catalogCache:     make(map[string]cachedCatalogSource),
-		catalogIconCache: make(map[string]AppIconAsset),
+		ops:                    make(map[string]AppOperationProgress),
+		opsLastEmit:            make(map[string]time.Time),
+		opCancels:              make(map[string]context.CancelFunc),
+		catalogCache:           make(map[string]cachedCatalogSource),
+		catalogIconCache:       make(map[string]AppIconAsset),
+		catalogScreenshotCache: make(map[string]AppIconAsset),
 		trayCache:        make(map[string]cachedTrayEntry),
 	}
 }
@@ -409,14 +422,171 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 		return err
 	}
 	m.appendAppLog("app-center", "INFO", "Docker engine started on volume %s (%s)", vname, mpath)
+	autostartCands := m.daemon.ConsumePendingAutostart()
 	if m.daemon.ConsumeNetworkDBRecovered() {
 		m.cleanupAppContainersForNetworkRecovery(ctx)
 		go m.reconcileUserProjectsAfterNetworkRecovery()
 	}
 	m.reconcileInstalled(ctx)
+	m.restoreAutostartContainersAsync(autostartCands)
 	go m.healDanglingProjectNetworks()
 	m.startIdleReaper()
 	return nil
+}
+
+// AutostartProgress reports whether initial Docker container autostart is in progress and its done/total counts.
+func (m *Manager) AutostartProgress() (active bool, done, total int64) {
+	return m.autostartActive.Load(), m.autostartDone.Load(), m.autostartTotal.Load()
+}
+
+// AreDockerPrerequisitesReady checks storage startup status and Btrfs mount readiness before starting Docker Engine.
+func (m *Manager) AreDockerPrerequisitesReady(ctx context.Context) (ready bool, detachedOrNoStorage bool, waitReason string) {
+	m.loadFromVault()
+
+	m.mu.RLock()
+	detached := m.cfg.DockerLocationDetached
+	mpath := m.cfg.EngineMountPath
+	m.mu.RUnlock()
+	if detached {
+		return false, true, ""
+	}
+
+	storageInitializing := false
+	if m.storageHTTP != nil {
+		sCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		req, err := http.NewRequestWithContext(sCtx, http.MethodGet, "http://unix/internal/v1/storage/startup-status", nil)
+		if err == nil {
+			res, rerr := m.storageHTTP.Do(req)
+			if rerr == nil {
+				var st struct {
+					Initializing bool   `json:"initializing"`
+					Phase        string `json:"phase"`
+				}
+				if json.NewDecoder(io.LimitReader(res.Body, 8*1024)).Decode(&st) == nil {
+					storageInitializing = st.Initializing
+				}
+				_ = res.Body.Close()
+			} else {
+				storageInitializing = true
+			}
+		}
+		cancel()
+	}
+	if storageInitializing {
+		return false, false, "Waiting for encrypted storage pools to mount before starting Docker Engine..."
+	}
+
+	locs, locErr := m.FetchStorageLocations(ctx)
+	if locErr != nil {
+		return false, false, "Waiting for storage locations to become available for Docker Engine..."
+	}
+
+	for _, role := range locs.Roles {
+		if role.Role == storage.RoleDockerEngine {
+			if role.VolumeID != "" && role.MountPath != "" && role.Status != "locked" && role.Status != "missing" {
+				mpath = role.MountPath
+			}
+			break
+		}
+	}
+
+	if mpath == "" {
+		hasEligibleMounted := false
+		for _, v := range locs.Volumes {
+			if v.Mounted && v.Eligible && v.MountPath != "" {
+				hasEligibleMounted = true
+				mpath = v.MountPath
+				break
+			}
+		}
+		if !hasEligibleMounted {
+			return false, true, ""
+		}
+	}
+
+	if !isMountedBtrfsPath(mpath) {
+		return false, false, "Waiting for Docker volume mount..."
+	}
+	if _, err := os.Stat("/proc/sys/net/ipv4/ip_forward"); err != nil {
+		return false, false, "Waiting for network stack before starting Docker Engine..."
+	}
+	return true, false, ""
+}
+
+func isMountedBtrfsPath(mountPath string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(mountPath))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && filepath.Clean(fields[1]) == cleaned && fields[2] == "btrfs" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) restoreAutostartContainersAsync(cands []docker.AutostartContainerCandidate) {
+	if m == nil || m.engine == nil || len(cands) == 0 {
+		return
+	}
+	var userCands []docker.AutostartContainerCandidate
+	for _, c := range cands {
+		if !c.IsAppScope {
+			userCands = append(userCands, c)
+		}
+	}
+	if len(userCands) == 0 {
+		return
+	}
+	m.autostartDone.Store(0)
+	m.autostartTotal.Store(int64(len(userCands)))
+	m.autostartActive.Store(true)
+	go func() {
+		defer m.autostartActive.Store(false)
+		const workers = 3
+		ch := make(chan docker.AutostartContainerCandidate)
+		var wg sync.WaitGroup
+		var startedCount int64
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for cand := range ch {
+					if m.IsShuttingDown() {
+						return
+					}
+					sCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+					err := m.engine.StartContainer(sCtx, cand.ID)
+					cancel()
+					if err != nil && !strings.Contains(strings.ToLower(err.Error()), "already started") && !strings.Contains(err.Error(), "304") {
+						log.Printf("puqnas-apps: background autostart container %s (%s): %v", cand.Name, cand.ID[:min(12, len(cand.ID))], err)
+					}
+					n := atomic.AddInt64(&startedCount, 1)
+					m.autostartDone.Store(n)
+					if n%3 == 0 {
+						m.InvalidateCMCaches()
+						m.PublishEvent("cm.changed", map[string]string{"action": "autostart_progress"})
+					}
+				}
+			}()
+		}
+		for _, cand := range userCands {
+			if m.IsShuttingDown() {
+				break
+			}
+			ch <- cand
+		}
+		close(ch)
+		wg.Wait()
+		m.InvalidateCMCaches()
+		m.PublishEvent("cm.changed", map[string]string{"action": "autostart_completed"})
+	}()
 }
 
 func (m *Manager) prepareRuntimeBindFilesBeforeDocker(mountPath string) {
@@ -708,7 +878,9 @@ func (m *Manager) ReconcileEngineFromLocations(ctx context.Context, volumeID str
 		return err
 	}
 	m.appendAppLog("app-center", "INFO", "Docker engine reconciled on volume %s (%s)", chosen.Name, chosen.MountPath)
+	autostartCands := m.daemon.ConsumePendingAutostart()
 	m.reconcileInstalled(ctx)
+	m.restoreAutostartContainersAsync(autostartCands)
 	m.PublishEvent("apps.changed", map[string]string{"action": "engine_reconciled"})
 	return nil
 }
@@ -767,6 +939,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		}
 	}
 	_ = m.daemon.Stop(ctx)
+	m.UnmountAllQuotaVolumes(ctx)
 }
 
 // EngineOverview returns Docker Engine status, configured volume, and eligible volumes.
@@ -820,7 +993,9 @@ func (m *Manager) ConfigureEngineVolume(ctx context.Context, volumeID string) (d
 		return m.daemon.Status(ctx), err
 	}
 	m.appendAppLog("app-center", "INFO", "Docker engine configured on volume %s (%s)", chosen.Name, chosen.MountPath)
+	autostartCands := m.daemon.ConsumePendingAutostart()
 	m.reconcileInstalled(ctx)
+	m.restoreAutostartContainersAsync(autostartCands)
 	return m.daemon.Status(ctx), nil
 }
 
@@ -1061,6 +1236,9 @@ func (m *Manager) InstallSeedApp(ctx context.Context, seedID, actorUsername stri
 	defer unlock()
 
 	m.startOpProgress(seedID, seedID, "install", 6, "validating", "Validating built-in application package...")
+	opCtx, cancelOp := m.beginCancellableOp(ctx, seedID)
+	defer cancelOp()
+	ctx = opCtx
 
 	seedDir := filepath.Join(m.seedDir, seedID)
 	mfRaw, err := os.ReadFile(filepath.Join(seedDir, "puq-app.json"))
@@ -1236,8 +1414,15 @@ func (m *Manager) InstallArchive(ctx context.Context, archiveBytes []byte, actor
 	defer unlock()
 
 	m.startOpProgress(pkg.Manifest.ID, pkg.Manifest.Name, "install", 6, "validating", "Validating uploaded package and permissions...")
+	opCtx, cancelOp := m.beginCancellableOp(ctx, pkg.Manifest.ID)
+	defer cancelOp()
+	ctx = opCtx
 	m.updateOpProgress(pkg.Manifest.ID, "engine", "Preparing Docker Engine runtime (@puq-docker)...", 2, 6, 15, "", 0, 0, true)
 	if err := m.ensureDockerReady(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			m.cancelOpProgress(pkg.Manifest.ID, "Installation cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
 		m.failOpProgress(pkg.Manifest.ID, err)
 		return PublicAppView{}, err
 	}
@@ -1346,9 +1531,30 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 
 	if !imagesPreloaded {
 		if err := m.ensurePackageImagesAvailable(ctx, mf.ID, pkg.Compose, 20, 68, 3, 6); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				m.cleanupCancelledInstall(mf.ID)
+				m.cancelOpProgress(mf.ID, "Installation cancelled by administrator.")
+				return PublicAppView{}, ErrOperationCancelled
+			}
 			m.failOpProgress(mf.ID, err)
 			return PublicAppView{}, err
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			m.cleanupCancelledInstall(mf.ID)
+			m.cancelOpProgress(mf.ID, "Installation cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
+		m.failOpProgress(mf.ID, err)
+		return PublicAppView{}, err
+	}
+
+	cfgValues, err := NormalizeAndValidateConfigValues(mf.ConfigSchema, req.ConfigValues, nil)
+	if err != nil {
+		m.failOpProgress(mf.ID, err)
+		return PublicAppView{}, err
 	}
 
 	m.updateOpProgress(mf.ID, "storage_slots", "Provisioning encrypted Btrfs storage subvolumes and network ports...", 4, 6, 75, "", 0, 0, true)
@@ -1406,11 +1612,12 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 		IconData:        pkg.IconData,
 		IconMediaType:   pkg.IconMediaType,
 		Icons:           pkg.Icons,
+		Screenshots:     pkg.Screenshots,
 		SlotVolumes:     slotHostPaths,
 		SlotVolumeIDs:   slotVolIDs,
 		AssignedPorts:   assignedPorts,
 		AssignedGPUs:    validatedGPUs,
-		ConfigValues:    req.ConfigValues,
+		ConfigValues:    cfgValues,
 		WindowOpenModes: winModes,
 		Source:          "Manual (.puqapp)",
 		SourceType:      "manual",
@@ -1422,6 +1629,11 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 	if runAfter {
 		m.updateOpProgress(app.ID, "starting_containers", "Creating and starting Docker containers...", 5, 6, 86, "", 0, 0, true)
 		if err := m.deployAndStartApp(ctx, app); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				m.cleanupCancelledInstall(app.ID)
+				m.cancelOpProgress(app.ID, "Installation cancelled by administrator.")
+				return PublicAppView{}, ErrOperationCancelled
+			}
 			app.Status = "error"
 			app.LastError = err.Error()
 			m.mu.Lock()
@@ -2462,6 +2674,9 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 		AssignedPorts:    app.AssignedPorts,
 		AssignedGPUs:     app.AssignedGPUs,
 		Permissions:      app.Manifest.Permissions,
+		ConfigSchema:     app.Manifest.ConfigSchema,
+		ConfigValues:     SanitizeConfigValuesForView(app.Manifest.ConfigSchema, app.ConfigValues),
+		ScreenshotURLs:   m.installedScreenshotURLs(app),
 		ReleaseNotes:     app.Manifest.ReleaseNotes,
 		Beta:             app.Manifest.Beta,
 		Source:           src,
@@ -2472,6 +2687,89 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 		RepairNeeded:     repairNeeded,
 		RepairReason:     repairReason,
 	}
+}
+
+func (m *Manager) cleanupCancelledInstall(appID string) {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	paths := m.RuntimePathsFor(appID)
+	if m.engine != nil {
+		if _, err := os.Stat(paths.ComposeFile); err == nil {
+			_ = m.engine.ComposeDown(cleanCtx, "puqapp-"+appID, paths.ComposeFile, false)
+		}
+		if ctrs, err := m.engine.ListContainers(cleanCtx, true, "puqnas.app_id="+appID); err == nil {
+			for _, c := range ctrs {
+				_ = m.engine.RemoveContainer(cleanCtx, c.ID, true)
+			}
+		}
+	}
+	m.stopAppRuntime(cleanCtx, appID)
+	_ = os.RemoveAll(paths.BaseDir)
+}
+
+// UpdateAppConfig validates and applies updated config_schema values for an installed application.
+func (m *Manager) UpdateAppConfig(ctx context.Context, appID string, values map[string]any) (PublicAppView, error) {
+	unlock := m.lifecycleLock(appID)
+	defer unlock()
+
+	app, ok := m.GetInstalled(appID)
+	if !ok {
+		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
+	}
+	if len(app.Manifest.ConfigSchema) == 0 {
+		return PublicAppView{}, errors.New("application does not declare configurable config_schema settings")
+	}
+	normalized, err := NormalizeAndValidateConfigValues(app.Manifest.ConfigSchema, values, app.ConfigValues)
+	if err != nil {
+		return PublicAppView{}, err
+	}
+	app.ConfigValues = normalized
+	app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+
+	if app.Status == "running" {
+		if app.Manifest.ExecutionMode == "per-user-instance" {
+			m.StopAllUserInstances(ctx, appID, false)
+		}
+		if err := m.deployAndStartApp(ctx, app); err != nil {
+			app.LastError = err.Error()
+			m.updateStoredApp(app)
+			return m.toPublicView(ctx, app), err
+		}
+	}
+	m.updateStoredApp(app)
+	m.appendAppLog(app.ID, "INFO", "Updated application configuration for %s", app.ID)
+	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "config_updated"})
+	return m.toPublicView(ctx, app), nil
+}
+
+func (m *Manager) installedScreenshotURLs(app *InstalledApp) []string {
+	if app == nil {
+		return nil
+	}
+	count := len(app.Screenshots)
+	if count == 0 {
+		count = len(app.Manifest.Screenshots)
+	}
+	if count == 0 {
+		return nil
+	}
+	urls := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		urls = append(urls, fmt.Sprintf("/api/v1/apps/%s/screenshot?idx=%d", app.ID, i))
+	}
+	return urls
+}
+
+// GetInstalledScreenshot returns screenshot image bytes and media type for an installed application.
+func (m *Manager) GetInstalledScreenshot(ctx context.Context, appID string, idx int) ([]byte, string, error) {
+	if idx < 0 {
+		return nil, "", os.ErrNotExist
+	}
+	app, ok := m.GetInstalled(appID)
+	if ok && idx < len(app.Screenshots) && len(app.Screenshots[idx].Data) > 0 {
+		return app.Screenshots[idx].Data, app.Screenshots[idx].MediaType, nil
+	}
+	return m.GetCatalogScreenshot(ctx, appID, idx)
 }
 
 func inferInstalledSourceType(storedType, sourceName string) string {

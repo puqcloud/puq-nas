@@ -274,3 +274,140 @@ func TestResolveHotSpareRecordsByDiskID(t *testing.T) {
 		t.Fatalf("unknown legacy path should stay unchanged, got %s", cfg.HotSpares[2].DiskDev)
 	}
 }
+
+
+func TestPruneResolvedDeactivatedDisksAndRebuildingDrives(t *testing.T) {
+	pool := PoolRecord{
+		ID:       "pf0da1ce5",
+		Name:     "Storage Pool 1",
+		RAIDType: "puq-hr2",
+		Disks:    []string{"/dev/sda", "/dev/sdc", "/dev/sdf", "/dev/sdg", "/dev/sdi", "/dev/sdj", "/dev/sdn"},
+		Layers: []MDLayerRecord{
+			{Index: 0, MDDev: "/dev/md10", MDLevel: "raid6", SliceBytes: 10 << 30},
+		},
+	}
+	disks := []system.DiskInfo{
+		{Name: "sda", DevPath: "/dev/sda", DiskUUID: "uuid-sda"},
+		{Name: "sdc", DevPath: "/dev/sdc", DiskUUID: "uuid-sdc"},
+		{Name: "sdf", DevPath: "/dev/sdf", DiskUUID: "uuid-sdf"},
+		{Name: "sdg", DevPath: "/dev/sdg", DiskUUID: "uuid-sdg"},
+		{Name: "sdi", DevPath: "/dev/sdi", DiskUUID: "uuid-sdi"},
+		{Name: "sdj", DevPath: "/dev/sdj", DiskUUID: "uuid-sdj"},
+		{Name: "sdn", DevPath: "/dev/sdn", DiskUUID: "uuid-sdn"},
+		// Physically present failed/replaced drive still in bay must remain Deactivated.
+		{Name: "sdk", DevPath: "/dev/sdk", DiskUUID: "uuid-sdk-present"},
+	}
+
+	// Case 1: Unassigned missing slot -> keeps up to 1 absent disconnected key.
+	cfgUnassigned := PoolsConfig{
+		Pools: []PoolRecord{pool},
+		DeactivatedDisks: map[string]string{
+			"19de3e81-676a-45c6-8352-ca75e2724005": "Disconnected from Storage Pool 1",
+			"4a84c234-5d83-4983-adc6-56c69190007b": "Disconnected from Storage Pool 1",
+		},
+	}
+	unassignedArrays := []system.MDArrayInfo{
+		{
+			Name:       "md10",
+			State:      "active",
+			RAIDLevel:  "raid6",
+			SyncStatus: "UUUUUU_",
+			Members:    []string{"sda3[0]", "sdc3[1]", "sdf3[2]", "sdg3[3]", "sdi3[4]", "sdj3[5]"},
+		},
+	}
+	if !pruneResolvedDeactivatedDisks(&cfgUnassigned, disks, unassignedArrays) {
+		t.Fatal("expected excess absent keys to be pruned when only 1 slot is unassigned")
+	}
+	if len(cfgUnassigned.DeactivatedDisks) != 1 {
+		t.Fatalf("expected 1 remaining absent key for 1 unassigned slot, got %+v", cfgUnassigned.DeactivatedDisks)
+	}
+
+	// Case 2: Replacement spare is actively rebuilding -> unassignedMissing == 0 -> all absent keys pruned,
+	// rebuildingDrives reports /dev/sdn, and computePoolDisconnectedDisks returns nil.
+	rebuildingArrays := []system.MDArrayInfo{
+		{
+			Name:       "md10",
+			State:      "active",
+			RAIDLevel:  "raid6",
+			SyncStatus: "UUUUUU_",
+			Members:    []string{"sda3[0]", "sdc3[1]", "sdf3[2]", "sdg3[3]", "sdi3[4]", "sdj3[5]", "sdn3[7](S)"},
+		},
+	}
+	cfgRebuilding := PoolsConfig{
+		Pools: []PoolRecord{pool},
+		DeactivatedDisks: map[string]string{
+			"19de3e81-676a-45c6-8352-ca75e2724005": "Disconnected from Storage Pool 1",
+			"uuid-sdk-present":                     "Replaced in Storage Pool 1",
+		},
+	}
+	if !pruneResolvedDeactivatedDisks(&cfgRebuilding, disks, rebuildingArrays) {
+		t.Fatal("expected absent disconnected key to be pruned once replacement spare is rebuilding")
+	}
+	if _, hasGhost := cfgRebuilding.DeactivatedDisks["19de3e81-676a-45c6-8352-ca75e2724005"]; hasGhost {
+		t.Fatal("ghost absent key must be removed during active rebuild")
+	}
+	if _, hasPresent := cfgRebuilding.DeactivatedDisks["uuid-sdk-present"]; !hasPresent {
+		t.Fatal("physically present replaced disk must stay Deactivated in HDD/SSD")
+	}
+
+	byDev := map[string]system.DiskInfo{}
+	byUUID := map[string]system.DiskInfo{}
+	for _, d := range disks {
+		byDev[d.DevPath] = d
+		byUUID[d.DiskUUID] = d
+	}
+	hSt, _, insuff, unassigned, _, rebDrives, _, _, _ := evaluatePoolHealthViewFull(pool, rebuildingArrays, byDev, nil, cfgRebuilding.DeactivatedDisks)
+	if hSt != "degraded" || insuff != 1 || unassigned != 0 {
+		t.Fatalf("unexpected health during rebuild: status=%s insuff=%d unassigned=%d", hSt, insuff, unassigned)
+	}
+	if len(rebDrives) != 1 || rebDrives[0] != "/dev/sdn" {
+		t.Fatalf("expected rebuilding drive /dev/sdn, got %+v", rebDrives)
+	}
+	if disc := computePoolDisconnectedDisks(pool, unassigned, cfgRebuilding.DeactivatedDisks, byUUID); len(disc) != 0 {
+		t.Fatalf("expected zero disconnected disks while rebuilding slot is assigned, got %+v", disc)
+	}
+
+	// Case 3: Healthy pool + SSD Cache resolved -> purges all 3 ghost UUIDs and cache ghost UUID.
+	healthyArrays := []system.MDArrayInfo{
+		{
+			Name:       "md10",
+			State:      "active",
+			RAIDLevel:  "raid6",
+			SyncStatus: "UUUUUUU",
+			Members:    []string{"sda3[0]", "sdc3[1]", "sdf3[2]", "sdg3[3]", "sdi3[4]", "sdj3[5]", "sdn3[6]"},
+		},
+	}
+	cfgHealthy := PoolsConfig{
+		Pools: []PoolRecord{pool},
+		Caches: []SSDCacheRecord{
+			{ID: "cache-1", RAIDType: "raid5", ExpectedDisks: 3, Disks: []string{"/dev/sde", "/dev/sdh", "/dev/sdm"}},
+		},
+		DeactivatedDisks: map[string]string{
+			"19de3e81-676a-45c6-8352-ca75e2724005": "Disconnected from Storage Pool 1",
+			"4a84c234-5d83-4983-adc6-56c69190007b": "Disconnected from Storage Pool 1",
+			"943e7fe4-4e3a-4d40-be74-dc7ddcd205c0": "Disconnected from Storage Pool 1",
+			"cache-ghost-uuid":                     "Disconnected from SSD Cache (cache-1)",
+			"uuid-sdk-present":                     "Failed in Storage Pool 1 (md10)",
+		},
+	}
+	if !pruneResolvedDeactivatedDisks(&cfgHealthy, disks, healthyArrays) {
+		t.Fatal("expected ghost pool and cache keys to be pruned when healthy")
+	}
+	if len(cfgHealthy.DeactivatedDisks) != 1 {
+		t.Fatalf("expected only physically present drive to remain in DeactivatedDisks, got %+v", cfgHealthy.DeactivatedDisks)
+	}
+	_, _, _, _, _, rebHealthy, _, _, _ := evaluatePoolHealthViewFull(pool, healthyArrays, byDev, nil, cfgHealthy.DeactivatedDisks)
+	if len(rebHealthy) != 0 {
+		t.Fatalf("expected no rebuilding drives on healthy pool, got %+v", rebHealthy)
+	}
+}
+
+
+func TestRepairableDiskDataBytesFitsExpanded50GiBSlices(t *testing.T) {
+	avail := repairableDiskDataBytes(system.DiskInfo{SizeBytes: 50 << 30})
+	// Mirrors live 50 GiB PUQ-HR2 layout: md10 (8160 MiB) + md11 (10240 MiB) + md12 (10240 MiB) + md13 (10264 MiB).
+	needed := uint64(8160+10240+10240+10264) * 1024 * 1024
+	if avail < needed {
+		t.Fatalf("repairableDiskDataBytes(50GiB) = %d MiB, want >= %d MiB", avail/(1024*1024), needed/(1024*1024))
+	}
+}

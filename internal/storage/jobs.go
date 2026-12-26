@@ -10,24 +10,29 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"github.com/puqcloud/puq-nas/internal/system"
 )
 
 // PoolJobStatus summarizes an active background MD/LVM/Btrfs job with % and ETA.
 type PoolJobStatus struct {
-	Operation  string  `json:"operation"`
-	Label      string  `json:"label"`
-	Percent    float64 `json:"percent"`
-	ETAText    string  `json:"eta_text,omitempty"`
-	Speed      string  `json:"speed,omitempty"`
-	SpeedKBps  float64 `json:"speed_kbps,omitempty"`
-	Step       int     `json:"step,omitempty"`
-	TotalSteps int     `json:"total_steps,omitempty"`
-	Busy       bool    `json:"busy"`
+	Operation  string   `json:"operation"`
+	Label      string   `json:"label"`
+	Percent    float64  `json:"percent"`
+	ETAText    string   `json:"eta_text,omitempty"`
+	Speed      string   `json:"speed,omitempty"`
+	SpeedKBps  float64  `json:"speed_kbps,omitempty"`
+	Step       int      `json:"step,omitempty"`
+	TotalSteps int      `json:"total_steps,omitempty"`
+	Busy       bool     `json:"busy"`
+	Delayed    bool     `json:"delayed,omitempty"`
+	TargetMDs  []string `json:"-"`
+	MaxPercent float64  `json:"-"`
 }
 
 var (
 	mdHeaderLineRe = regexp.MustCompile(`^(md\d+)\s*:\s*`)
 	mdProgressRe   = regexp.MustCompile(`(recovery|resync|reshape|check|repair)\s*=\s*([0-9]+(?:\.[0-9]+)?)%`)
+	mdDelayedRe    = regexp.MustCompile(`(recovery|resync|reshape|check|repair)\s*=\s*(DELAYED|PENDING)`)
 	mdFinishRe     = regexp.MustCompile(`finish=([^\s]+)`)
 	mdSpeedRe      = regexp.MustCompile(`speed=([^\s]+)`)
 	mdSpeedValueRe = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)([KMG]?)B?/sec$`)
@@ -109,6 +114,28 @@ func ParseMDStatProgress(raw string) map[string]PoolJobStatus {
 				SpeedKBps: spdKBps,
 				Busy:      true,
 			}
+		} else if m := mdDelayedRe.FindStringSubmatch(trim); len(m) == 3 {
+			op := m[1]
+			stateOp := op
+			label := "Optimizing in the background"
+			switch op {
+			case "recovery":
+				label = "Recovering / Rebuilding RAID"
+			case "resync":
+				label = "Resyncing RAID array"
+			case "reshape":
+				label = "Reshaping RAID array"
+			case "check", "repair":
+				label = "Data Scrubbing (RAID parity check)"
+				stateOp = "scrub"
+			}
+			out[currentMD] = PoolJobStatus{
+				Operation: stateOp,
+				Label:     label,
+				Percent:   0,
+				Busy:      true,
+				Delayed:   true,
+			}
 		}
 	}
 	return out
@@ -122,6 +149,192 @@ func readMDStatProgress() map[string]PoolJobStatus {
 	return ParseMDStatProgress(string(raw))
 }
 
+func mdArrayPendingOrDegradedWithSpare(arr system.MDArrayInfo) bool {
+	if !strings.Contains(arr.SyncStatus, "_") {
+		return false
+	}
+	online := strings.Count(arr.SyncStatus, "U")
+	nonFailed := 0
+	for _, m := range arr.Members {
+		if !strings.Contains(m, "(F)") && strings.TrimSpace(m) != "" {
+			nonFailed++
+		}
+	}
+	return nonFailed > online || strings.TrimSpace(arr.SyncAction) != ""
+}
+
+func formatWeightedETA(remainingBytes uint64, speedKBps float64) string {
+	if speedKBps <= 0 || remainingBytes == 0 {
+		return ""
+	}
+	sec := float64(remainingBytes) / (speedKBps * 1024.0)
+	mins := sec / 60.0
+	return fmt.Sprintf("Time left: %.1fmin", mins)
+}
+
+func aggregatePoolMDProgress(
+	layers []MDLayerRecord,
+	targetMDs []string,
+	mdProgress map[string]PoolJobStatus,
+	liveArrays []system.MDArrayInfo,
+	prevMax float64,
+) *PoolJobStatus {
+	arrByName := make(map[string]system.MDArrayInfo, len(liveArrays))
+	for _, a := range liveArrays {
+		arrByName[a.Name] = a
+	}
+
+	targetSet := make(map[string]bool, len(targetMDs))
+	for _, md := range targetMDs {
+		if md != "" {
+			targetSet[filepath.Base(md)] = true
+		}
+	}
+
+	var participating []MDLayerRecord
+	for _, l := range layers {
+		if l.MDDev == "" {
+			continue
+		}
+		base := filepath.Base(l.MDDev)
+		if len(targetSet) > 0 {
+			if targetSet[base] {
+				participating = append(participating, l)
+			}
+			continue
+		}
+		if st, ok := mdProgress[base]; ok && st.Busy {
+			participating = append(participating, l)
+		} else if arr, ok := arrByName[base]; ok && mdArrayPendingOrDegradedWithSpare(arr) {
+			participating = append(participating, l)
+		}
+	}
+
+	// If no targetMDs were tracked (e.g., daemon restarted mid-rebuild) and multiple layers exist,
+	// include any already-completed earlier layers when at least one upper layer is busy/delayed
+	// so the aggregate bar accounts for earlier finished slices as well.
+	if len(targetSet) == 0 && len(participating) > 0 {
+		anyBusy := false
+		for _, l := range participating {
+			if st, ok := mdProgress[filepath.Base(l.MDDev)]; ok && st.Busy {
+				anyBusy = true
+				break
+			}
+		}
+		if anyBusy && len(layers) > len(participating) {
+			partMap := make(map[string]bool, len(participating))
+			for _, l := range participating {
+				partMap[filepath.Base(l.MDDev)] = true
+			}
+			var full []MDLayerRecord
+			for _, l := range layers {
+				if l.MDDev == "" {
+					continue
+				}
+				base := filepath.Base(l.MDDev)
+				if partMap[base] {
+					full = append(full, l)
+				} else if arr, ok := arrByName[base]; ok && !strings.Contains(arr.SyncStatus, "_") {
+					full = append(full, l)
+				}
+			}
+			if len(full) > len(participating) {
+				participating = full
+			}
+		}
+	}
+
+	if len(participating) == 0 {
+		return nil
+	}
+
+	var totalWeight float64
+	var completedWeight float64
+	var remainingBytes uint64
+	var anyStillRunning bool
+	var active *PoolJobStatus
+
+	for _, l := range participating {
+		base := filepath.Base(l.MDDev)
+		w := float64(l.SliceBytes)
+		if w <= 0 {
+			w = 1
+		}
+		totalWeight += w
+
+		if st, ok := mdProgress[base]; ok && st.Busy {
+			anyStillRunning = true
+			if !st.Delayed {
+				pct := st.Percent
+				if pct < 0 {
+					pct = 0
+				} else if pct > 100 {
+					pct = 100
+				}
+				completedWeight += (pct / 100.0) * w
+				if l.SliceBytes > 0 {
+					remainingBytes += uint64(float64(l.SliceBytes) * (1.0 - pct/100.0))
+				}
+				if active == nil || active.Delayed {
+					cp := st
+					active = &cp
+				}
+			} else {
+				if l.SliceBytes > 0 {
+					remainingBytes += l.SliceBytes
+				}
+				if active == nil {
+					cp := st
+					active = &cp
+				}
+			}
+			continue
+		}
+
+		// Not currently in mdProgress: either healed [UUUU] or waiting between layers.
+		if arr, ok := arrByName[base]; ok && mdArrayPendingOrDegradedWithSpare(arr) {
+			anyStillRunning = true
+			if l.SliceBytes > 0 {
+				remainingBytes += l.SliceBytes
+			}
+			continue
+		}
+		completedWeight += w
+	}
+
+	if !anyStillRunning || totalWeight <= 0 {
+		return nil
+	}
+
+	pct := (completedWeight / totalWeight) * 100.0
+	if pct < prevMax {
+		pct = prevMax
+	}
+	if pct > 99.9 {
+		pct = 99.9
+	}
+
+	res := &PoolJobStatus{
+		Operation: "recovery",
+		Label:     "Recovering / Rebuilding RAID",
+		Percent:   pct,
+		Busy:      true,
+	}
+	if active != nil {
+		res.Operation = active.Operation
+		res.Label = active.Label
+		res.Speed = active.Speed
+		res.SpeedKBps = active.SpeedKBps
+		res.Delayed = active.Delayed
+		if active.SpeedKBps > 0 && remainingBytes > 0 {
+			res.ETAText = formatWeightedETA(remainingBytes, active.SpeedKBps)
+		} else {
+			res.ETAText = active.ETAText
+		}
+	}
+	return res
+}
+
 func (m *Manager) poolLiveJobLocked(p PoolRecord, mdProgress map[string]PoolJobStatus) *PoolJobStatus {
 	var tracked *PoolJobStatus
 	if cur, ok := m.jobs[p.ID]; ok && cur != nil && cur.Busy {
@@ -129,21 +342,29 @@ func (m *Manager) poolLiveJobLocked(p PoolRecord, mdProgress map[string]PoolJobS
 		tracked = &cp
 	}
 
-	var mdLive *PoolJobStatus
-	for _, layer := range p.Layers {
-		if layer.MDDev == "" {
-			continue
-		}
-		name := filepath.Base(layer.MDDev)
-		if st, ok := mdProgress[name]; ok && st.Busy {
-			cp := st
-			mdLive = &cp
-			break
+	var targetMDs []string
+	var prevMax float64
+	if tracked != nil {
+		targetMDs = tracked.TargetMDs
+		prevMax = tracked.MaxPercent
+		if tracked.Percent > prevMax {
+			prevMax = tracked.Percent
 		}
 	}
+	liveArrays := system.ReadLiveMDArrays()
+	mdLive := aggregatePoolMDProgress(p.Layers, targetMDs, mdProgress, liveArrays, prevMax)
 
 	if tracked != nil && mdLive != nil {
-		tracked.Percent = mdLive.Percent
+		if mdLive.Percent >= tracked.MaxPercent {
+			tracked.Percent = mdLive.Percent
+			tracked.MaxPercent = mdLive.Percent
+			if livePtr := m.jobs[p.ID]; livePtr != nil && mdLive.Percent > livePtr.MaxPercent {
+				livePtr.MaxPercent = mdLive.Percent
+				livePtr.Percent = mdLive.Percent
+			}
+		} else {
+			tracked.Percent = tracked.MaxPercent
+		}
 		if mdLive.ETAText != "" {
 			tracked.ETAText = mdLive.ETAText
 		}
@@ -151,6 +372,7 @@ func (m *Manager) poolLiveJobLocked(p PoolRecord, mdProgress map[string]PoolJobS
 			tracked.Speed = mdLive.Speed
 			tracked.SpeedKBps = mdLive.SpeedKBps
 		}
+		tracked.Delayed = mdLive.Delayed
 		return tracked
 	}
 	if tracked != nil {
@@ -200,6 +422,7 @@ func (m *Manager) setPoolJob(poolID string, job *PoolJobStatus) {
 }
 
 func (m *Manager) watchMDProgressAsync(poolID, poolName, opKey, opLabel string, step, totalSteps int, mdDevs []string, onDone func() error) {
+	targetCopy := append([]string(nil), mdDevs...)
 	m.setPoolJob(poolID, &PoolJobStatus{
 		Operation:  opKey,
 		Label:      opLabel,
@@ -207,38 +430,61 @@ func (m *Manager) watchMDProgressAsync(poolID, poolName, opKey, opLabel string, 
 		Step:       step,
 		TotalSteps: totalSteps,
 		Busy:       true,
+		TargetMDs:  targetCopy,
 	})
 	m.emitJobProgress(poolID)
 
 	go func() {
 		// Brief initial window to catch mdadm starting background sync/reshape.
 		time.Sleep(1 * time.Second)
+		var maxPct float64
 		for {
-			mdProg := readMDStatProgress()
-			var active *PoolJobStatus
-			for _, dev := range mdDevs {
-				if dev == "" {
-					continue
+			var layers []MDLayerRecord
+			if cfg, err := m.loadConfig(); err == nil {
+				for _, p := range cfg.Pools {
+					if p.ID == poolID {
+						layers = p.Layers
+						break
+					}
 				}
-				if st, ok := mdProg[filepath.Base(dev)]; ok && st.Busy {
-					cp := st
-					active = &cp
+			}
+			if len(layers) == 0 {
+				for _, d := range targetCopy {
+					if d != "" {
+						layers = append(layers, MDLayerRecord{MDDev: d, SliceBytes: 1})
+					}
+				}
+			}
+
+			mdProg := readMDStatProgress()
+			liveArrays := system.ReadLiveMDArrays()
+			agg := aggregatePoolMDProgress(layers, targetCopy, mdProg, liveArrays, maxPct)
+			if agg == nil {
+				// Re-check once after 600ms so a sub-second kernel handoff between layers never terminates early.
+				time.Sleep(600 * time.Millisecond)
+				mdProg = readMDStatProgress()
+				liveArrays = system.ReadLiveMDArrays()
+				agg = aggregatePoolMDProgress(layers, targetCopy, mdProg, liveArrays, maxPct)
+				if agg == nil {
 					break
 				}
 			}
-			if active == nil {
-				break
+			if agg.Percent > maxPct {
+				maxPct = agg.Percent
 			}
 			m.setPoolJob(poolID, &PoolJobStatus{
 				Operation:  opKey,
 				Label:      opLabel,
-				Percent:    active.Percent,
-				ETAText:    active.ETAText,
-				Speed:      active.Speed,
-				SpeedKBps:  active.SpeedKBps,
+				Percent:    maxPct,
+				ETAText:    agg.ETAText,
+				Speed:      agg.Speed,
+				SpeedKBps:  agg.SpeedKBps,
 				Step:       step,
 				TotalSteps: totalSteps,
 				Busy:       true,
+				Delayed:    agg.Delayed,
+				TargetMDs:  targetCopy,
+				MaxPercent: maxPct,
 			})
 			m.emitJobProgress(poolID)
 			time.Sleep(2 * time.Second)
@@ -248,12 +494,20 @@ func (m *Manager) watchMDProgressAsync(poolID, poolName, opKey, opLabel string, 
 		m.setPoolJob(poolID, nil)
 		if onDone != nil {
 			if doneErr := onDone(); doneErr != nil {
+				m.InvalidateOverviewCache()
 				m.emitChange(opKey+"_failed", "error", fmt.Sprintf("%s failed on %s", opLabel, poolName), doneErr.Error())
 				return
 			}
 		}
+		if opKey == "repair" || opKey == "replace" {
+			m.scheduleReconcileSave()
+		}
+		m.InvalidateOverviewCache()
 		if totalSteps <= 1 || step >= totalSteps {
 			m.emitChange(opKey+"_completed", "info", fmt.Sprintf("%s completed on %s", opLabel, poolName), fmt.Sprintf("Storage pool %s is healthy and ready.", poolName))
+		}
+		if opKey == "repair" || opKey == "replace" {
+			go m.tryAutoReplace()
 		}
 	}()
 }

@@ -135,19 +135,32 @@ func (m *Manager) saveSSHKeysLocked() error {
 	return m.WriteVaultFile(sshKeysVaultFile, data)
 }
 
-// MaterializeAuthorizedKeys writes /run/puqnas/ssh/authorized_keys/<account> (0600) from vault.luks.
+// MaterializeAuthorizedKeys writes /run/puqnas/ssh/authorized_keys/<account> from vault.luks.
+// Directories /run/puqnas/ssh and /run/puqnas/ssh/authorized_keys are set to 0755 root:root so sshd
+// can traverse them after dropping privileges to non-root accounts under StrictModes yes.
 func (m *Manager) MaterializeAuthorizedKeys() error {
 	m.sshKeysMu.Lock()
 	keys := append([]SSHKeyRecord(nil), m.loadSSHKeysLocked()...)
 	m.sshKeysMu.Unlock()
 
 	dir := m.authorizedKeysDirPath()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	parentDir := filepath.Dir(dir)
+	if parentDir != "" && parentDir != "." && parentDir != "/" {
+		if os.Geteuid() == 0 {
+			_ = os.Chown(parentDir, 0, 0)
+		}
+		if err := os.Chmod(parentDir, 0o755); err != nil {
+			return err
+		}
 	}
 	if os.Geteuid() == 0 {
 		_ = os.Chown(dir, 0, 0)
-		_ = os.Chmod(dir, 0o700)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		return err
 	}
 
 	byAcct := make(map[string][]string)
@@ -172,11 +185,25 @@ func (m *Manager) MaterializeAuthorizedKeys() error {
 	for acct, lines := range byAcct {
 		content := strings.Join(lines, "\n") + "\n"
 		dst := filepath.Join(dir, acct)
-		writeFileTempReplace(dst, []byte(content), 0o600)
-		if os.Geteuid() == 0 {
-			_ = os.Chown(dst, 0, 0)
+		perm := os.FileMode(0o644)
+		if acct == "root" {
+			perm = 0o600
 		}
-		_ = os.Chmod(dst, 0o600)
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), perm); err != nil {
+			return err
+		}
+		if os.Geteuid() == 0 {
+			_ = os.Chown(tmp, 0, 0)
+		}
+		if err := os.Chmod(tmp, perm); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
 	}
 	return nil
 }

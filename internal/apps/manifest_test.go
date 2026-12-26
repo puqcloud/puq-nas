@@ -169,3 +169,55 @@ func TestValidateAllSDKExamples(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSchemaValidationAndSanitization(t *testing.T) {
+	schema := []ConfigFieldSpec{
+		{Key: "HOST", Label: "Host", Type: "string", Required: true, Default: "localhost"},
+		{Key: "PORT", Label: "Port", Type: "number", Required: true, Default: 8080},
+		{Key: "TLS", Label: "TLS", Type: "boolean", Default: true},
+		{Key: "MODE", Label: "Mode", Type: "select", Options: []string{"fast", "safe"}, Default: "fast"},
+		{Key: "SECRET", Label: "Secret", Type: "password", Required: true},
+	}
+
+	if _, err := NormalizeAndValidateConfigValues(schema, map[string]any{"HOST": "example.com"}, nil); err == nil {
+		t.Fatal("expected error for missing required SECRET")
+	}
+	if _, err := NormalizeAndValidateConfigValues(schema, map[string]any{"SECRET": "pw", "MODE": "invalid"}, nil); err == nil {
+		t.Fatal("expected error for unsupported select option")
+	}
+	if _, err := NormalizeAndValidateConfigValues(schema, map[string]any{"SECRET": "pw", "PORT": "abc"}, nil); err == nil {
+		t.Fatal("expected error for non-numeric PORT")
+	}
+
+	norm, err := NormalizeAndValidateConfigValues(schema, map[string]any{
+		"PORT":    "9090",
+		"TLS":     "false",
+		"SECRET":  "s3cr3t",
+		"UNKNOWN": "ignored",
+	}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if norm["HOST"] != "localhost" || norm["PORT"] != float64(9090) || norm["TLS"] != false || norm["MODE"] != "fast" || norm["SECRET"] != "s3cr3t" {
+		t.Fatalf("unexpected normalized values: %+v", norm)
+	}
+	if _, exists := norm["UNKNOWN"]; exists {
+		t.Fatalf("unknown key should not be retained: %+v", norm)
+	}
+
+	view := SanitizeConfigValuesForView(schema, norm)
+	if view["SECRET"] != "********" {
+		t.Fatalf("expected masked password, got %v", view["SECRET"])
+	}
+
+	preserved, err := NormalizeAndValidateConfigValues(schema, map[string]any{
+		"HOST":   "new.example.com",
+		"SECRET": "********",
+	}, norm)
+	if err != nil {
+		t.Fatalf("preserve password failed: %v", err)
+	}
+	if preserved["SECRET"] != "s3cr3t" || preserved["HOST"] != "new.example.com" {
+		t.Fatalf("expected preserved secret and updated host, got %+v", preserved)
+	}
+}

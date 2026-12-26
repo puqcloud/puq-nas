@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Check, Circle, KeyRound, Loader2, Lock, ShieldAlert, Unlock, Upload } from 'lucide-vue-next'
+import { Check, Circle, KeyRound, Lock, ShieldAlert, Unlock, Upload } from 'lucide-vue-next'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 import type { RuntimeState } from '../desktop/types'
 
 const props = defineProps<{ state: RuntimeState }>()
@@ -109,11 +111,10 @@ onBeforeUnmount(clearTimers)
       class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-md p-6 select-none"
     >
       <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-7 space-y-5 shadow-2xl">
+        <PuqLogo variant="lockup" surface="dark" class="h-9" />
         <div class="flex items-center justify-between gap-3">
           <div class="flex items-center gap-3">
-            <div class="rounded-xl bg-amber-500/15 p-2.5 text-amber-400">
-              <Loader2 class="h-6 w-6 animate-spin" />
-            </div>
+            <PuqLoader variant="float" class="h-12 w-12" />
             <div>
               <h2 class="text-base font-semibold text-slate-100">Unlocking System Vault</h2>
               <p class="text-[11px] font-mono text-slate-400">Elapsed: {{ formattedElapsed }}</p>
@@ -130,7 +131,7 @@ onBeforeUnmount(clearTimers)
             :class="idx <= stageIndex ? 'text-slate-100' : 'text-slate-500'"
           >
             <Check v-if="idx < stageIndex" class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            <Loader2 v-else-if="idx === stageIndex" class="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+            <PuqLoader v-else-if="idx === stageIndex" variant="spinner" class="h-4 w-4" />
             <Circle v-else class="h-3.5 w-3.5 shrink-0 text-slate-600" />
             <span>{{ label }}</span>
           </div>
@@ -142,12 +143,18 @@ onBeforeUnmount(clearTimers)
       </div>
     </div>
     <div class="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/80 p-8 space-y-6 shadow-2xl">
+      <div class="flex items-center justify-between gap-3 border-b border-slate-800/80 pb-4">
+        <PuqLogo variant="lockup" surface="dark" class="h-10" />
+        <span class="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+          Stage 1 Locked
+        </span>
+      </div>
       <div class="flex items-center gap-3.5">
         <div class="rounded-xl bg-amber-500/15 p-3 text-amber-400">
           <Lock class="h-7 w-7" />
         </div>
         <div>
-          <h1 class="text-xl font-semibold tracking-tight">Stage 1: System Vault Locked</h1>
+          <h1 class="text-xl font-semibold tracking-tight">System Vault Locked</h1>
           <p class="text-xs text-slate-400 font-mono">
             {{ props.state.hostname }} &middot; {{ props.state.node_id || 'no-node-id' }}
           </p>
@@ -220,7 +227,8 @@ onBeforeUnmount(clearTimers)
           :disabled="loading || (!passphrase.trim() && !keyFile)"
           class="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
         >
-          <Unlock class="h-4 w-4" />
+          <PuqLoader v-if="loading" variant="spinner" class="h-4 w-4" />
+          <Unlock v-else class="h-4 w-4" />
           {{ loading ? 'Decrypting Vault & Activating Swap...' : 'Unlock System & Start Stage 2' }}
         </button>
       </form>

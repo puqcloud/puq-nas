@@ -4,6 +4,7 @@
 """Rootless builder for the PUQ-NAS Read-Only Boot USB image (x86_64 UEFI)."""
 
 import argparse
+import glob
 import gzip
 import hashlib
 import io
@@ -26,7 +27,12 @@ _REPO_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath
 _ROOTFS_DIR = os.path.join(_REPO_ROOT_DIR, "build", "rootfs")
 if _ROOTFS_DIR not in sys.path:
     sys.path.insert(0, _ROOTFS_DIR)
-from puqnas_logo import PUQNAS_LOGO_LINES, PUQNAS_SUBTITLE
+from puqnas_logo import (
+    PUQNAS_COLOR_ASCII_LINES,
+    PUQNAS_LOGO_LINES,
+    PUQNAS_SUBTITLE,
+    PUQNAS_VT_PALETTE_INIT,
+)
 
 DEBIAN_MIRROR = "https://deb.debian.org/debian"
 DEBIAN_SUITE = "trixie"
@@ -45,21 +51,36 @@ WANTED_MODULES = [
     "sd_mod",
     "virtio_scsi",
     "virtio_blk",
+    "crc16",
+    "crc32c_generic",
+    "crc32c_intel",
+    "libcrc32c",
     "dm_bufio",
+    "dm_bio_prison",
     "dm_persistent_data",
     "dm_cache",
     "dm_cache_smq",
-    "dm_raid",
     "md_mod",
     "raid0",
     "raid1",
     "raid10",
-    "raid456",
     "raid6_pq",
+    "async_tx",
+    "async_memcpy",
+    "async_xor",
+    "async_pq",
+    "async_raid6_recov",
+    "raid456",
+    "dm_raid",
     "libahci",
     "ahci",
     "nvme_core",
     "nvme",
+    "megaraid_sas",
+    "mpt3sas",
+    "smartpqi",
+    "hpsa",
+    "aacraid",
     "usb_common",
     "usbcore",
     "xhci_hcd",
@@ -92,10 +113,6 @@ WANTED_MODULES = [
     "nls_utf8",
     "fat",
     "vfat",
-    "crc16",
-    "crc32c_generic",
-    "crc32c_intel",
-    "libcrc32c",
     "mbcache",
     "jbd2",
     "ext4",
@@ -414,6 +431,7 @@ def verify_initrd_elf_deps(initrd_root):
         os.path.join(initrd_root, "usr", "lib", "x86_64-linux-gnu", "ceph"),
         os.path.join(initrd_root, "usr", "lib", "x86_64-linux-gnu", "samba"),
         os.path.join(initrd_root, "usr", "lib", "x86_64-linux-gnu", "ldb"),
+        os.path.join(initrd_root, "usr", "lib", "x86_64-linux-gnu", "swtpm"),
         os.path.join(initrd_root, "lib64"),
         os.path.join(initrd_root, "usr", "lib64"),
     ]
@@ -501,6 +519,8 @@ def main():
     kernel_pkg_name = resolve_kernel_pkg(pkgs)
     tool_pkgs = ["kexec-tools", "mdadm", "gdisk", "e2fsprogs", "cryptsetup-bin", "util-linux", "mount", "dmsetup"]
     lib_pkgs = resolve_lib_packages(pkgs, tool_pkgs)
+    if "ca-certificates" in pkgs and "ca-certificates" not in lib_pkgs:
+        lib_pkgs.append("ca-certificates")
     needed_pkgs = [kernel_pkg_name, "busybox-static"] + [
         p for p in lib_pkgs if p not in {kernel_pkg_name, "busybox-static"}
     ]
@@ -605,6 +625,19 @@ def main():
         if os.path.isfile(mke2fs_conf):
             shutil.copy2(mke2fs_conf, os.path.join(initrd_root, "etc", "mke2fs.conf"))
 
+        os.makedirs(os.path.join(initrd_root, "etc", "ssl", "certs"), exist_ok=True)
+        ca_bundle_out = os.path.join(initrd_root, "etc", "ssl", "certs", "ca-certificates.crt")
+        ca_src_root = os.path.join(extracted["ca-certificates"], "usr", "share", "ca-certificates")
+        crt_files = sorted(glob.glob(os.path.join(ca_src_root, "**", "*.crt"), recursive=True))
+        if not crt_files:
+            raise RuntimeError(f"No CA certificate files found under {ca_src_root}")
+        with open(ca_bundle_out, "wb") as out_f:
+            for cf in crt_files:
+                with open(cf, "rb") as in_f:
+                    out_f.write(in_f.read())
+                    out_f.write(b"\n")
+        os.chmod(ca_bundle_out, 0o644)
+
         # Copy shared libraries from resolved Debian packages (preserving package symlinks).
         tool_pkg_set = set(tool_pkgs)
         for pkg in lib_pkgs:
@@ -689,6 +722,9 @@ exit 0
         # Console status banner script for VGA (tty0) and serial (ttyS0).
         with open(os.path.join(initrd_root, "etc", "puqnas-logo.txt"), "w", encoding="utf-8") as lf:
             lf.write("\n".join(PUQNAS_LOGO_LINES) + f"\n                      {PUQNAS_SUBTITLE}\n")
+        with open(os.path.join(initrd_root, "etc", "puqnas-logo-color.ans"), "w", encoding="utf-8") as lf:
+            for left_part, right_part in PUQNAS_COLOR_ASCII_LINES:
+                lf.write(f"\x1b[1;95m{left_part}\x1b[1;97m{right_part}\x1b[0m\n")
         banner_script = os.path.join(initrd_root, "etc", "show-banner.sh")
         with open(banner_script, "w", encoding="utf-8") as f:
             f.write(f"""#!/bin/sh
@@ -720,34 +756,72 @@ fi
 IP_LINES=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {{ split($4, a, "/"); printf "    %-8s ->  http://%s:3035\\n", $2, a[1] }}')
 
 render_banner() {{
-  if [ -f /etc/puqnas-logo.txt ]; then
+  PLAIN_MODE="$1"
+  if [ "$PLAIN_MODE" = "1" ]; then
+    [ -f /etc/puqnas-logo.txt ] && cat /etc/puqnas-logo.txt
+    echo "========================================================================"
+    echo "  $BANNER_TITLE"
+    echo "  boot_version : $BOOT_VER ({ARCH})"
+    echo "  Boot USB     : $BOOT_SRC"
+    echo "------------------------------------------------------------------------"
+    echo "  Open the Web UI in your browser:"
+    if [ -n "$IP_LINES" ]; then
+      printf "%s\\n" "$IP_LINES"
+    else
+      echo "    (waiting for DHCP lease on network interfaces...)"
+    fi
+    echo "------------------------------------------------------------------------"
+    echo "  Serial shell available on ttyS0 | Local healthcheck: :3035/healthz"
+    echo "========================================================================"
+    return
+  fi
+
+  ESC=$(printf '\\033')
+  PURPLE="${{ESC}}[1;95m"
+  WHITE="${{ESC}}[1;97m"
+  SKY="${{ESC}}[0;96m"
+  DIM="${{ESC}}[0;37m"
+  NC="${{ESC}}[0m"
+  printf '%s' "{PUQNAS_VT_PALETTE_INIT}"
+  printf '\\033[2J\\033[H\\033[?25l'
+  if [ -c /dev/fb0 ] && [ -x /usr/bin/puqnas-installer ]; then
+    printf '\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n'
+  elif [ -f /etc/puqnas-logo-color.ans ]; then
+    cat /etc/puqnas-logo-color.ans
+  elif [ -f /etc/puqnas-logo.txt ]; then
     cat /etc/puqnas-logo.txt
   fi
-  echo "========================================================================"
-  echo "  $BANNER_TITLE"
-  echo "  boot_version : $BOOT_VER ({ARCH})"
-  echo "  Boot USB     : $BOOT_SRC"
-  echo "------------------------------------------------------------------------"
-  echo "  Open the Web UI in your browser:"
+  printf "  %s{PUQNAS_SUBTITLE}%s  ·  %sRead-Only Boot USB%s\\n" "$PURPLE" "$NC" "$DIM" "$NC"
+  printf "  %s======================================================================%s\\n" "$DIM" "$NC"
+  printf "  %s%s%s\\n" "$WHITE" "$BANNER_TITLE" "$NC"
+  printf "  %sboot_version%s : %s%s ({ARCH})%s\\n" "$DIM" "$NC" "$WHITE" "$BOOT_VER" "$NC"
+  printf "  %sBoot USB%s     : %s\\n" "$DIM" "$NC" "$BOOT_SRC"
+  printf "  %s----------------------------------------------------------------------%s\\n" "$DIM" "$NC"
+  printf "  %sOpen the Web UI in your browser:%s\\n" "$WHITE" "$NC"
   if [ -n "$IP_LINES" ]; then
-    printf "%s\\n" "$IP_LINES"
+    printf "%s\\n" "$IP_LINES" | while IFS= read -r line; do printf "  %s%s%s\\n" "$SKY" "$line" "$NC"; done
   else
-    echo "    (waiting for DHCP lease on network interfaces...)"
+    printf "    %s(waiting for DHCP lease on network interfaces...)%s\\n" "$DIM" "$NC"
   fi
-  echo "------------------------------------------------------------------------"
-  echo "  Serial shell available on ttyS0 | Local healthcheck: :3035/healthz"
-  echo "========================================================================"
+  printf "  %s----------------------------------------------------------------------%s\\n" "$DIM" "$NC"
+  printf "  %sSerial shell available on ttyS0 | Local healthcheck: :3035/healthz%s\\n" "$DIM" "$NC"
+  printf "  %s======================================================================%s\\n" "$DIM" "$NC"
 }}
 
-if [ -c /dev/tty0 ]; then
-  {{
-    printf '\\033[2J\\033[H'
-    render_banner
-  }} >/dev/tty0 2>/dev/null || true
+if [ -c /dev/tty1 ]; then
+  render_banner 0 </dev/tty1 >/dev/tty1 2>/dev/null || render_banner 0 >/dev/tty1 2>/dev/null || true
+  if [ -c /dev/fb0 ] && [ -x /usr/bin/puqnas-installer ]; then
+    /usr/bin/puqnas-installer -mode fb-splash >/dev/null 2>&1 || true
+  fi
+elif [ -c /dev/tty0 ]; then
+  render_banner 0 </dev/tty0 >/dev/tty0 2>/dev/null || render_banner 0 >/dev/tty0 2>/dev/null || true
+  if [ -c /dev/fb0 ] && [ -x /usr/bin/puqnas-installer ]; then
+    /usr/bin/puqnas-installer -mode fb-splash >/dev/null 2>&1 || true
+  fi
 fi
 
 if [ "$MODE_ARG" != "vga-only" ] && [ -c /dev/ttyS0 ]; then
-  render_banner >/dev/ttyS0 2>/dev/null || true
+  render_banner 1 >/dev/ttyS0 2>/dev/null || true
 fi
 """)
         os.chmod(banner_script, 0o755)
@@ -896,7 +970,9 @@ run_shell
         with open(boot_json, "w", encoding="utf-8") as f:
             json.dump(boot_meta, f, indent=2)
 
-        # Build GRUB UEFI standalone binary with embedded grub.cfg.
+        # Build GRUB UEFI standalone binary with embedded grub.cfg + splash.png.
+        grub_splash_src = os.path.join(repo_root, "build", "boot-usb", "grub-splash-1024x768.png")
+        grub_font_src = "/usr/share/grub/unicode.pf2"
         grub_cfg = os.path.join(tmpdir, "grub.cfg")
         with open(grub_cfg, "w", encoding="utf-8") as f:
             f.write("""insmod part_gpt
@@ -905,17 +981,48 @@ insmod fat
 insmod search_fs_file
 insmod search_label
 insmod linux
-if serial --unit=0 --speed=115200; then
-    terminal_input console serial
-    terminal_output console serial
+if [ "$grub_platform" = "efi" ]; then
+    insmod efi_gop
+else
+    insmod vbe
+    insmod vga
+    insmod video_bochs
+    insmod video_cirrus
 fi
-set timeout=3
-set default=0
+insmod gfxterm
+insmod gfxterm_background
+insmod png
 
 search --no-floppy --label --set=root PUQBOOT
 if [ -z "$root" -o "$root" = "memdisk" ]; then
     search --no-floppy --file --set=root /boot/boot.json
 fi
+
+if loadfont ($root)/boot/grub/unicode.pf2; then
+    set gfxmode=auto
+    if [ "$grub_platform" = "pc" ]; then
+        set gfxpayload=text
+    else
+        set gfxpayload=keep
+    fi
+    if serial --unit=0 --speed=115200; then
+        terminal_input console serial
+        terminal_output gfxterm serial
+    else
+        terminal_input console
+        terminal_output gfxterm
+    fi
+    background_color 0,0,0
+    background_image -m stretch ($root)/boot/grub/splash.png
+    set color_normal=light-gray/black
+    set menu_color_normal=light-gray/black
+    set menu_color_highlight=white/magenta
+elif serial --unit=0 --speed=115200; then
+    terminal_input console serial
+    terminal_output console serial
+fi
+set timeout=3
+set default=0
 
 menuentry "PUQ-NAS Boot" {
     linux /boot/vmlinuz console=ttyS0,115200n8 console=tty0 transparent_hugepage=madvise nvme_core.default_ps_max_latency_us=0 usbcore.autosuspend=-1 intel_iommu=on amd_iommu=on iommu=pt kvm.ignore_msrs=1 kvm.report_ignored_msrs=0 panic=10
@@ -934,13 +1041,18 @@ menuentry "PUQ-NAS Recovery Mode" {
 """)
 
         bootx64_efi = os.path.join(tmpdir, "BOOTX64.EFI")
-        run([
+        grub_standalone_cmd = [
             "grub-mkstandalone",
             "-O", "x86_64-efi",
-            "--modules=part_gpt part_msdos fat search search_fs_file search_label linux normal boot serial terminal all_video",
+            "--modules=part_gpt part_msdos fat search search_fs_file search_label linux normal boot serial terminal efi_gop gfxterm gfxterm_background png font",
             "-o", bootx64_efi,
             f"boot/grub/grub.cfg={grub_cfg}",
-        ])
+        ]
+        if os.path.isfile(grub_splash_src):
+            grub_standalone_cmd.append(f"boot/grub/splash.png={grub_splash_src}")
+        if os.path.isfile(grub_font_src):
+            grub_standalone_cmd.append(f"boot/grub/unicode.pf2={grub_font_src}")
+        run(grub_standalone_cmd)
 
         # Assemble GPT disk image + FAT32 ESP (PUQBOOT), dynamically sized if --os-bundle is given.
         bundle_path = os.path.abspath(args.os_bundle) if args.os_bundle else ""
@@ -972,9 +1084,23 @@ menuentry "PUQ-NAS Recovery Mode" {
             f.truncate(p2_size_bytes)
 
         run(["mformat", "-i", esp_img, "-F", "-v", "PUQBOOT", "::"])
-        run(["mmd", "-i", esp_img, "::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/grub", "::/images"])
+        run(["mmd", "-i", esp_img, "::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/grub", "::/boot/grub/i386-pc", "::/images"])
         run(["mcopy", "-i", esp_img, bootx64_efi, "::/EFI/BOOT/BOOTX64.EFI"])
         run(["mcopy", "-i", esp_img, grub_cfg, "::/boot/grub/grub.cfg"])
+        if os.path.isfile(grub_splash_src):
+            run(["mcopy", "-i", esp_img, grub_splash_src, "::/boot/grub/splash.png"])
+        if os.path.isfile(grub_font_src):
+            run(["mcopy", "-i", esp_img, grub_font_src, "::/boot/grub/unicode.pf2"])
+        i386_mod_dir = "/usr/lib/grub/i386-pc"
+        if os.path.isdir(i386_mod_dir):
+            for mod_name in (
+                "all_video.mod", "vbe.mod", "vga.mod", "video.mod", "video_fb.mod",
+                "video_bochs.mod", "video_cirrus.mod", "gfxterm.mod", "gfxterm_background.mod",
+                "png.mod", "bitmap.mod", "bitmap_scale.mod", "font.mod", "terminal.mod",
+            ):
+                mod_src = os.path.join(i386_mod_dir, mod_name)
+                if os.path.isfile(mod_src):
+                    run(["mcopy", "-i", esp_img, mod_src, f"::/boot/grub/i386-pc/{mod_name}"])
         run(["mcopy", "-i", esp_img, vmlinuz_src, "::/boot/vmlinuz"])
         run(["mcopy", "-i", esp_img, initrd_img, "::/boot/initrd.img"])
         run(["mcopy", "-i", esp_img, boot_json, "::/boot/boot.json"])

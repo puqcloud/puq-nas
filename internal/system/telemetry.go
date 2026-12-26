@@ -162,9 +162,10 @@ type MDArrayInfo struct {
 	State      string   `json:"state"`
 	RAIDLevel  string   `json:"raid_level"`
 	Blocks     uint64   `json:"blocks"`
-	SyncStatus string   `json:"sync_status"`
-	SyncAction string   `json:"sync_action,omitempty"`
-	Members    []string `json:"members"`
+	SyncStatus  string   `json:"sync_status"`
+	SyncAction  string   `json:"sync_action,omitempty"`
+	SyncDelayed bool     `json:"sync_delayed,omitempty"`
+	Members     []string `json:"members"`
 }
 
 // ServicePortInfo documents one PUQ-NAS network service and listening port.
@@ -1171,6 +1172,9 @@ func parseMDStatText(text string) []MDArrayInfo {
 			for _, action := range []string{"recovery", "resync", "reshape", "check", "repair"} {
 				if strings.Contains(line, action+" =") || strings.Contains(line, action+"=") {
 					current.SyncAction = action
+					if strings.Contains(line, "DELAYED") || strings.Contains(line, "PENDING") {
+						current.SyncDelayed = true
+					}
 					break
 				}
 			}

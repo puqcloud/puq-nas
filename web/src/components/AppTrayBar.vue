@@ -7,12 +7,14 @@ import {
   ChevronLeft,
   Clock,
   ExternalLink,
-  Loader2,
   Pause,
   RefreshCw,
   X,
 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
+import PuqConfirmModal from './PuqConfirmModal.vue'
 import { onServerEvent } from '../desktop/useEventStream'
+import { pushToast } from '../desktop/useToastStore'
 
 export interface TrayBadge {
   preset?: 'ok' | 'syncing' | 'paused' | 'warning' | 'error' | 'none'
@@ -66,7 +68,7 @@ const items = ref<DesktopTrayItem[]>([])
 const activeAppId = ref<string | null>(null)
 const openSubmenuId = ref<string | null>(null)
 const busyActionKey = ref<string | null>(null)
-const toasts = ref<Array<{ id: string; appId: string; title: string; message: string }>>([])
+const pendingConfirmAction = ref<{ item: DesktopTrayItem; entry: TrayMenuItem } | null>(null)
 const seenToastIds = new Set<string>()
 let pollTimer: number | null = null
 let unsubTray: (() => void) | null = null
@@ -90,16 +92,13 @@ async function fetchTray() {
     for (const item of next) {
       if (item.toast && item.toast.id && !seenToastIds.has(item.toast.id)) {
         seenToastIds.add(item.toast.id)
-        const tid = item.toast.id
-        toasts.value.push({
-          id: tid,
-          appId: item.app_id,
+        pushToast({
+          id: `tray-${item.toast.id}`,
           title: item.title,
           message: item.toast.message,
+          kind: 'info',
+          durationMs: 5000,
         })
-        window.setTimeout(() => {
-          toasts.value = toasts.value.filter((t) => t.id !== tid)
-        }, 5000)
       }
     }
   } catch {
@@ -122,11 +121,12 @@ function closePopover() {
   openSubmenuId.value = null
 }
 
-async function invokeAction(item: DesktopTrayItem, entry: TrayMenuItem) {
+async function invokeAction(item: DesktopTrayItem, entry: TrayMenuItem, skipConfirm = false) {
   if (entry.disabled) return
   const actionId = entry.action_id || entry.id
   if (!actionId) return
-  if (entry.confirm && !window.confirm(entry.confirm)) {
+  if (entry.confirm && !skipConfirm) {
+    pendingConfirmAction.value = { item, entry }
     return
   }
 
@@ -146,6 +146,13 @@ async function invokeAction(item: DesktopTrayItem, entry: TrayMenuItem) {
   } finally {
     busyActionKey.value = null
   }
+}
+
+async function confirmPendingTrayAction() {
+  if (!pendingConfirmAction.value) return
+  const { item, entry } = pendingConfirmAction.value
+  pendingConfirmAction.value = null
+  await invokeAction(item, entry, true)
 }
 
 function handleMenuClick(item: DesktopTrayItem, entry: TrayMenuItem) {
@@ -243,7 +250,7 @@ onBeforeUnmount(() => {
           class="absolute right-0.5 bottom-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-slate-900/90 shadow"
         >
           <CheckCircle2 v-if="item.badge.preset === 'ok'" class="h-2.5 w-2.5 text-emerald-400" />
-          <Loader2 v-else-if="item.badge.preset === 'syncing'" class="h-2.5 w-2.5 animate-spin text-sky-400" />
+          <PuqLoader v-else-if="item.badge.preset === 'syncing'" variant="spinner" class="h-2.5 w-2.5" />
           <Pause v-else-if="item.badge.preset === 'paused'" class="h-2.5 w-2.5 text-amber-400" />
           <AlertTriangle v-else-if="item.badge.preset === 'warning'" class="h-2.5 w-2.5 text-amber-400" />
           <span v-else-if="item.badge.preset === 'error'" class="h-2 w-2 rounded-full bg-rose-500" />
@@ -405,27 +412,15 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Deduplicated Desktop Toasts -->
-    <div v-if="toasts.length > 0" class="fixed right-4 top-12 z-[95] flex flex-col gap-2 w-72">
-      <div
-        v-for="t in toasts"
-        :key="t.id"
-        class="flex items-start gap-2.5 rounded-xl border px-3 py-2.5 shadow-xl text-xs"
-        style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
-      >
-        <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-500 mt-0.5" />
-        <div class="min-w-0 flex-1">
-          <div class="font-semibold truncate">{{ t.title }}</div>
-          <div class="text-[11px]" style="color: var(--puq-text-muted);">{{ t.message }}</div>
-        </div>
-        <button
-          type="button"
-          class="rounded p-0.5 hover:bg-black/10 cursor-pointer"
-          @click="toasts = toasts.filter((x) => x.id !== t.id)"
-        >
-          <X class="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </div>
+    <PuqConfirmModal
+      :open="Boolean(pendingConfirmAction)"
+      :title="pendingConfirmAction?.item.title || 'Confirm Action'"
+      :message="pendingConfirmAction?.entry.confirm || 'Proceed with this action?'"
+      confirm-label="Confirm"
+      :variant="pendingConfirmAction?.entry.danger ? 'danger' : 'warning'"
+      :loading="Boolean(busyActionKey)"
+      @cancel="pendingConfirmAction = null"
+      @confirm="confirmPendingTrayAction"
+    />
   </div>
 </template>

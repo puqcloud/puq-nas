@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +30,9 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 	}
 
 	m.startOpProgress(appID, existing.Name, "update", 6, "validating", "Fetching latest package manifest...")
+	opCtx, cancelOp := m.beginCancellableOp(ctx, appID)
+	defer cancelOp()
+	ctx = opCtx
 
 	resolved, found := m.findCatalogEntry(ctx, appID)
 	if found && resolved.Entry.Manifest.Version == existing.Version {
@@ -70,11 +74,28 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 
 	m.updateOpProgress(appID, "engine", "Preparing Docker Engine runtime (@puq-docker)...", 2, 6, 15, "", 0, 0, true)
 	if err := m.ensureDockerReady(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			m.cancelOpProgress(appID, "Update cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
 		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
 
 	if err := m.ensurePackageImagesAvailableWithForce(ctx, appID, comp, 20, 68, 3, 6, true); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			m.cancelOpProgress(appID, "Update cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
+		m.failOpProgress(appID, err)
+		return PublicAppView{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			m.cancelOpProgress(appID, "Update cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
 		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
@@ -305,8 +326,15 @@ func (m *Manager) UpdateAllApps(ctx context.Context, appIDs []string, actorUsern
 	updated := make([]PublicAppView, 0, len(targets))
 	var errs []string
 	for _, id := range targets {
+		if err := ctx.Err(); err != nil {
+			break
+		}
 		view, err := m.UpdateApp(ctx, id, actorUsername, clientIP, acceptEULA, false)
 		if err != nil {
+			if errors.Is(err, ErrOperationCancelled) {
+				errs = append(errs, fmt.Sprintf("%s: %v", id, err))
+				break
+			}
 			errs = append(errs, fmt.Sprintf("%s: %v", id, err))
 			continue
 		}
@@ -334,14 +362,16 @@ func (m *Manager) RunScheduledAutoUpdate(ctx context.Context) (string, error) {
 	}
 
 	if !settings.AutoUpdateEnabled {
-		if settings.NotifyDesktop {
-			m.postSystemNotification(
+		if settings.NotifyDesktop || settings.NotifyEmail {
+			m.postSystemNotificationWithChannels(
 				"App Center",
 				"apps-updates-available",
 				"info",
 				fmt.Sprintf("%d app update(s) available", len(outdated)),
 				fmt.Sprintf("%d installed PUQ App(s) have newer versions available in App Center.", len(outdated)),
 				"app-center",
+				settings.NotifyDesktop,
+				settings.NotifyEmail,
 			)
 		}
 		return fmt.Sprintf("Found %d app update(s) available (auto-update disabled).", len(outdated)), nil
@@ -364,14 +394,16 @@ func (m *Manager) RunScheduledAutoUpdate(ctx context.Context) (string, error) {
 		}
 	}
 
-	if len(applied) > 0 && settings.NotifyDesktop {
-		m.postSystemNotification(
+	if len(applied) > 0 && (settings.NotifyDesktop || settings.NotifyEmail) {
+		m.postSystemNotificationWithChannels(
 			"App Center",
 			"apps-auto-updated",
 			"info",
 			fmt.Sprintf("Auto-updated %d PUQ App(s)", len(applied)),
 			strings.Join(applied, ", "),
 			"app-center",
+			settings.NotifyDesktop,
+			settings.NotifyEmail,
 		)
 	}
 	if len(failed) > 0 {
@@ -414,17 +446,22 @@ func shouldAutoUpdatePackage(cfg AppsConfig, inst *InstalledApp, cat CatalogAppI
 	}
 }
 
-func (m *Manager) postSystemNotification(category, kind, severity, title, detail, sourceApp string) {
-	if m.storageHTTP == nil {
+func (m *Manager) postSystemNotificationWithChannels(category, event, severity, title, detail, appID string, notifyDesktop, notifyEmail bool) {
+	if m.storageHTTP == nil || (!notifyDesktop && !notifyEmail) {
 		return
 	}
-	raw, err := json.Marshal(map[string]string{
+	raw, err := json.Marshal(map[string]any{
 		"category":   category,
-		"kind":       kind,
+		"event":      event,
 		"severity":   severity,
 		"title":      title,
 		"detail":     detail,
-		"source_app": sourceApp,
+		"app_id":     appID,
+		"target_tab": "",
+		"meta": map[string]string{
+			"notify_desktop": strconv.FormatBool(notifyDesktop),
+			"notify_email":   strconv.FormatBool(notifyEmail),
+		},
 	})
 	if err != nil {
 		return

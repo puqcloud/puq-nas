@@ -218,6 +218,14 @@ func (m *Manager) InvalidateForeignProbeCache() {
 	m.lvmCacheMu.Unlock()
 }
 
+// InvalidateSSDCacheTelemetry clears cached LVM VG capacity and SSD cache telemetry.
+func (m *Manager) InvalidateSSDCacheTelemetry() {
+	m.lvmCacheMu.Lock()
+	m.ssdCacheTelemetry = nil
+	m.vgBytesCache = nil
+	m.lvmCacheMu.Unlock()
+}
+
 func (m *Manager) discoverForeignVolumesCached(disks []system.DiskInfo, poolDisks map[string]PoolRecord, nativeDevs map[string]bool, foreignSnap map[string]ForeignVolume) []ForeignVolume {
 	type cand struct {
 		part string

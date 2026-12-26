@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -14,6 +15,8 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -158,6 +161,7 @@ type Manager struct {
 	startupStatusProbe      func() (bool, string)
 	netCfg                  *NetworkConfig
 	pendingNet              *pendingNetworkApply
+	lastConfirmedNetID      string
 	networkRollbackDelay    time.Duration
 	applyNetworkHook        func(cfg NetworkConfig) error
 	deleteIfaceHook         func(name string) error
@@ -424,9 +428,10 @@ func (m *Manager) Unlock(passphrase string) error {
 		m.applyPersistedSecurityOnUnlock()
 		m.SetStartupPhase(true, "Applying hardware & kernel tuning profile...")
 		m.applyPersistedKernelTuningOnUnlock()
+		m.applyPersistedHardwarePowerOnUnlock()
 
 		if probe != nil {
-			deadline := time.Now().Add(120 * time.Second)
+			deadline := time.Now().Add(300 * time.Second)
 			// Brief initial grace window so Stage 2 services spawned by supervisor register their UDS endpoints.
 			time.Sleep(500 * time.Millisecond)
 			for time.Now().Before(deadline) {
@@ -1004,46 +1009,76 @@ func (m *Manager) RevokeSessionScoped(sessionID, currentToken, callerUsername st
 	return fmt.Errorf("session %q not found", sessionID)
 }
 
+func stopProcessByPIDFile(pidPath string, wait time.Duration) {
+	raw, err := os.ReadFile(pidPath)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		return
+	}
+	if syscall.Kill(pid, 0) != nil {
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGTERM)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+}
+
+func stopDockerBeforeUnmount() {
+	stopProcessByPIDFile("/run/puqnas/docker/dockerd.pid", 12*time.Second)
+	if out, err := exec.Command("pidof", "containerd").Output(); err == nil {
+		for _, f := range strings.Fields(string(out)) {
+			if pid, pErr := strconv.Atoi(f); pErr == nil && pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGTERM)
+			}
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := exec.Command("pidof", "containerd").Run(); err != nil {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+}
+
+func stopVMsBeforeUnmount() {
+	vmSock := "/run/puqnas/sockets/vm.sock"
+	if _, err := os.Stat(vmSock); err != nil {
+		return
+	}
+	client := &http.Client{
+		Timeout: 50 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", vmSock)
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://unix/internal/v1/power/shutdown", nil)
+	if err == nil {
+		if res, derr := client.Do(req); derr == nil {
+			_ = res.Body.Close()
+		}
+	}
+	for i := 0; i < 40; i++ {
+		if exec.Command("pidof", "qemu-system-x86_64").Run() != nil {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func prepareCleanShutdown(md0Dir string) {
-	syscall.Sync()
-	if raw, err := os.ReadFile("/proc/mounts"); err == nil {
-		var targets []string
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
-			mnt := fields[1]
-			if strings.HasPrefix(mnt, "/mnt/volumes/") ||
-				strings.HasPrefix(mnt, "/mnt/external/") ||
-				strings.HasPrefix(mnt, "/mnt/foreign/") {
-				targets = append(targets, mnt)
-			}
-		}
-		sort.Sort(sort.Reverse(sort.StringSlice(targets)))
-		for _, mnt := range targets {
-			if err := runSimple("", nil, "umount", mnt); err != nil {
-				_ = runSimple("", nil, "mount", "-o", "remount,ro", mnt)
-			}
-		}
-	}
-	if md0Dir == "" {
-		md0Dir = "/mnt/md0"
-	}
-	md0WriteMu.Lock()
-	for i := 0; i < 5; i++ {
-		syscall.Sync()
-		if isMountReadOnly("/proc/mounts", md0Dir) {
-			break
-		}
-		if err := runSimple("", nil, "mount", "-o", "remount,ro", md0Dir); err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	md0WriteMu.Unlock()
-	syscall.Sync()
-	_ = runSimple("", nil, "mdadm", "--wait-clean", "--scan")
+	ExecuteCleanHostShutdown(md0Dir, "")
 }
 
 // TriggerReboot schedules a clean system reboot shortly after sending the HTTP response.
@@ -1051,10 +1086,7 @@ func (m *Manager) TriggerReboot() {
 	md0Dir := m.MD0Dir
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
-		prepareCleanShutdown(md0Dir)
-		if err := exec.Command("reboot", "-f").Run(); err != nil {
-			_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)
-		}
+		ExecuteCleanHostShutdown(md0Dir, "reboot")
 	}()
 }
 
@@ -1063,10 +1095,7 @@ func (m *Manager) TriggerPoweroff() {
 	md0Dir := m.MD0Dir
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
-		prepareCleanShutdown(md0Dir)
-		if err := exec.Command("poweroff", "-f").Run(); err != nil {
-			_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
-		}
+		ExecuteCleanHostShutdown(md0Dir, "poweroff")
 	}()
 }
 
@@ -1710,11 +1739,15 @@ func withMD0RW(md0Dir string, fn func() error) error {
 		}
 		defer func() {
 			var roErr error
-			for i := 0; i < 6; i++ {
+			for i := 0; i < 15; i++ {
 				_ = syncFilesystemPath(md0Dir)
 				roErr = runSimple("", nil, "mount", "-o", "remount,ro", md0Dir)
 				if roErr == nil {
 					break
+				}
+				if i == 4 {
+					noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+					cleanupStaleVaultAttachments(filepath.Join(md0Dir, "vault.luks"), "/mnt/vault", noUdevEnv)
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
@@ -1794,39 +1827,148 @@ func readAllVaultFilesFromDir(configEncDir string) (map[string][]byte, error) {
 	return out, nil
 }
 
+func cleanupStaleVaultAttachments(vaultImg, vaultDir string, noUdevEnv []string) {
+	if vaultDir != "" {
+		for i := 0; i < 10; i++ {
+			if !isMountPresent("/proc/mounts", vaultDir) {
+				break
+			}
+			_ = syncFilesystemPath(vaultDir)
+			if runSimple("", nil, "umount", vaultDir) == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if isMountPresent("/proc/mounts", vaultDir) {
+			_ = runSimple("", nil, "umount", "-l", vaultDir)
+		}
+	}
+
+	if _, err := os.Stat("/dev/mapper/puq_vault"); err == nil {
+		for i := 0; i < 15; i++ {
+			if err := runSimple("", noUdevEnv, "cryptsetup", "close", "puq_vault"); err == nil {
+				break
+			}
+			if _, statErr := os.Stat("/dev/mapper/puq_vault"); os.IsNotExist(statErr) {
+				break
+			}
+			if i >= 10 {
+				_ = runSimple("", noUdevEnv, "dmsetup", "remove", "--retry", "puq_vault")
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}
+
+	cleanVaultImg := filepath.Clean(vaultImg)
+	if cleanVaultImg == "" || cleanVaultImg == "." {
+		return
+	}
+	if entries, err := os.ReadDir("/sys/block"); err == nil {
+		for _, ent := range entries {
+			name := ent.Name()
+			if !strings.HasPrefix(name, "loop") {
+				continue
+			}
+			raw, rerr := os.ReadFile(filepath.Join("/sys/block", name, "loop/backing_file"))
+			if rerr != nil {
+				continue
+			}
+			bf := filepath.Clean(strings.TrimSpace(string(raw)))
+			if bf == cleanVaultImg {
+				_ = runSimple("", nil, "losetup", "-d", "/dev/"+name)
+			}
+		}
+	}
+}
+
+func teardownVaultMount(loopDev, vaultDir string, rw bool, noUdevEnv []string) {
+	if vaultDir != "" {
+		for i := 0; i < 15; i++ {
+			if rw {
+				_ = syncFilesystemPath(vaultDir)
+			}
+			if err := runSimple("", nil, "umount", vaultDir); err == nil || !isMountPresent("/proc/mounts", vaultDir) {
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+		if isMountPresent("/proc/mounts", vaultDir) {
+			_ = runSimple("", nil, "umount", "-l", vaultDir)
+		}
+	}
+
+	for i := 0; i < 20; i++ {
+		if _, err := os.Stat("/dev/mapper/puq_vault"); os.IsNotExist(err) {
+			break
+		}
+		if err := runSimple("", noUdevEnv, "cryptsetup", "close", "puq_vault"); err == nil {
+			break
+		}
+		if i >= 14 {
+			_ = runSimple("", noUdevEnv, "dmsetup", "remove", "--retry", "puq_vault")
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+
+	if loopDev != "" {
+		loopBase := filepath.Base(loopDev)
+		bfPath := filepath.Join("/sys/block", loopBase, "loop/backing_file")
+		for i := 0; i < 10; i++ {
+			_ = runSimple("", nil, "losetup", "-d", loopDev)
+			if _, err := os.Stat(bfPath); os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+func isMountPresent(mountsPath, targetMount string) bool {
+	data, err := os.ReadFile(mountsPath)
+	if err != nil {
+		return false
+	}
+	cleanTarget := filepath.Clean(targetMount)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && filepath.Clean(fields[1]) == cleanTarget {
+			return true
+		}
+	}
+	return false
+}
+
 func readAllVaultFilesRO(md0Dir, vaultDir, passphrase string) (map[string][]byte, error) {
 	vaultOpMu.Lock()
 	defer vaultOpMu.Unlock()
 
 	vaultImg := filepath.Join(md0Dir, "vault.luks")
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	cleanupStaleVaultAttachments(vaultImg, vaultDir, noUdevEnv)
+
 	loopDev, err := runCmdOutput("losetup", "-f", "--show", "-r", vaultImg)
 	if err != nil {
 		return nil, fmt.Errorf("attach vault loop: %w", err)
 	}
 	loopDev = strings.TrimSpace(loopDev)
-	defer func() {
-		_ = runSimple("", nil, "losetup", "-d", loopDev)
-	}()
 
-	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	if err := runSimple(passphrase, noUdevEnv, "cryptsetup",
 		"open", "--readonly", "--type", "luks2", "--key-file=-", loopDev, "puq_vault",
 	); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
+		log.Printf("vault readAll open error: %v", err)
 		return nil, errors.New("invalid LUKS2 master key or damaged vault")
 	}
-	defer func() {
-		_ = runSimple("", noUdevEnv, "cryptsetup", "close", "puq_vault")
-	}()
 
 	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
 		return nil, err
 	}
 	if err := runSimple("", nil, "mount", "-o", "ro", "-t", "ext4", "/dev/mapper/puq_vault", vaultDir); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
 		return nil, fmt.Errorf("mount vault ro: %w", err)
 	}
-	defer func() {
-		_ = runSimple("", nil, "umount", vaultDir)
-	}()
+	defer teardownVaultMount(loopDev, vaultDir, false, noUdevEnv)
 
 	return readAllVaultFilesFromDir(filepath.Join(vaultDir, "config-enc"))
 }
@@ -1836,34 +1978,32 @@ func readVaultBytesRO(md0Dir, vaultDir, passphrase, relPath string) ([]byte, err
 	defer vaultOpMu.Unlock()
 
 	vaultImg := filepath.Join(md0Dir, "vault.luks")
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	cleanupStaleVaultAttachments(vaultImg, vaultDir, noUdevEnv)
+
 	loopDev, err := runCmdOutput("losetup", "-f", "--show", "-r", vaultImg)
 	if err != nil {
 		return nil, fmt.Errorf("attach vault loop: %w", err)
 	}
 	loopDev = strings.TrimSpace(loopDev)
-	defer func() {
-		_ = runSimple("", nil, "losetup", "-d", loopDev)
-	}()
 
-	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	if err := runSimple(passphrase, noUdevEnv, "cryptsetup",
 		"open", "--readonly", "--type", "luks2", "--key-file=-", loopDev, "puq_vault",
 	); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
+		log.Printf("vault readBytes open error: %v", err)
 		return nil, errors.New("invalid LUKS2 master key or damaged vault")
 	}
-	defer func() {
-		_ = runSimple("", noUdevEnv, "cryptsetup", "close", "puq_vault")
-	}()
 
 	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
 		return nil, err
 	}
 	if err := runSimple("", nil, "mount", "-o", "ro", "-t", "ext4", "/dev/mapper/puq_vault", vaultDir); err != nil {
+		teardownVaultMount(loopDev, "", false, noUdevEnv)
 		return nil, fmt.Errorf("mount vault ro: %w", err)
 	}
-	defer func() {
-		_ = runSimple("", nil, "umount", vaultDir)
-	}()
+	defer teardownVaultMount(loopDev, vaultDir, false, noUdevEnv)
 
 	data, err := os.ReadFile(filepath.Join(vaultDir, "config-enc", relPath))
 	if err != nil {
@@ -1885,35 +2025,32 @@ func writeVaultFilesBatch(md0Dir, vaultDir, passphrase string, files map[string]
 
 	return withMD0RW(md0Dir, func() error {
 		vaultImg := filepath.Join(md0Dir, "vault.luks")
+		noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+		cleanupStaleVaultAttachments(vaultImg, vaultDir, noUdevEnv)
+
 		loopDev, err := runCmdOutput("losetup", "-f", "--show", vaultImg)
 		if err != nil {
 			return fmt.Errorf("attach vault loop rw: %w", err)
 		}
 		loopDev = strings.TrimSpace(loopDev)
-		defer func() {
-			_ = runSimple("", nil, "losetup", "-d", loopDev)
-		}()
 
-		noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 		if err := runSimple(passphrase, noUdevEnv, "cryptsetup",
 			"open", "--type", "luks2", "--key-file=-", loopDev, "puq_vault",
 		); err != nil {
+			teardownVaultMount(loopDev, "", false, noUdevEnv)
+			log.Printf("vault write open error: %v", err)
 			return errors.New("failed to unlock vault for writing")
 		}
-		defer func() {
-			_ = runSimple("", noUdevEnv, "cryptsetup", "close", "puq_vault")
-		}()
 
 		if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+			teardownVaultMount(loopDev, "", false, noUdevEnv)
 			return err
 		}
 		if err := runSimple("", nil, "mount", "-t", "ext4", "/dev/mapper/puq_vault", vaultDir); err != nil {
+			teardownVaultMount(loopDev, "", false, noUdevEnv)
 			return fmt.Errorf("mount vault rw: %w", err)
 		}
-		defer func() {
-			_ = syncFilesystemPath(vaultDir)
-			_ = runSimple("", nil, "umount", vaultDir)
-		}()
+		defer teardownVaultMount(loopDev, vaultDir, true, noUdevEnv)
 
 		for relPath, data := range files {
 			targetPath := filepath.Join(vaultDir, "config-enc", relPath)
@@ -1948,13 +2085,27 @@ func writeVaultFilesBatch(md0Dir, vaultDir, passphrase string, files map[string]
 	})
 }
 
+func isMD1ActiveInMDStat() bool {
+	raw, err := os.ReadFile("/proc/mdstat")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && strings.TrimSuffix(fields[0], ":") == "md1" {
+			return !strings.EqualFold(fields[2], "inactive")
+		}
+	}
+	return false
+}
+
 func activateEncryptedSwap() bool {
 	if isSwapActive("/proc/swaps") {
 		go healSystemSwapMirror(nil)
 		return true
 	}
 	var staleParts []string
-	if _, err := os.Stat("/dev/md1"); err != nil {
+	if _, err := os.Stat("/dev/md1"); err != nil || !isMD1ActiveInMDStat() {
 		preflight := system.CollectPreflight()
 		swapUUID := boot.DiscoverSwapUUID(preflight.Disks, boot.ExaminePartition)
 		if swapUUID == "" {
@@ -1986,24 +2137,14 @@ func activateEncryptedSwap() bool {
 	cmd := exec.Command("cryptsetup",
 		"open", "--type", "plain", "--cipher", "aes-xts-plain64",
 		"--key-size", "512", "--hash", "plain", "--keyfile-size", "64",
-		"--perf-no_read_workqueue", "--perf-no_write_workqueue",
 		"--key-file=-", "/dev/md1", "puq_swap",
 	)
 	cmd.Env = noUdevEnv
 	cmd.Stdin = bytes.NewReader(swapKey)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		cmdFallback := exec.Command("cryptsetup",
-			"open", "--type", "plain", "--cipher", "aes-xts-plain64",
-			"--key-size", "512", "--hash", "plain", "--keyfile-size", "64",
-			"--key-file=-", "/dev/md1", "puq_swap",
-		)
-		cmdFallback.Env = noUdevEnv
-		cmdFallback.Stdin = bytes.NewReader(swapKey)
-		if out2, err2 := cmdFallback.CombinedOutput(); err2 != nil {
-			log.Printf("swap activation failed: cryptsetup open puq_swap: %v (%s) / fallback: %v (%s)",
-				err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
-			return false
-		}
+		log.Printf("swap activation failed: cryptsetup open puq_swap: %v (%s)",
+			err, strings.TrimSpace(string(out)))
+		return false
 	}
 
 	if err := runSimple("", nil, "mkswap", "/dev/mapper/puq_swap"); err != nil {

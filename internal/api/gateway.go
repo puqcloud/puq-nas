@@ -40,6 +40,7 @@ type GatewayConfig struct {
 	JobsSock       string
 	MonitorSock    string
 	AppsSock       string
+	VMSock         string
 	SupervisorSock string
 	GatewaySock    string
 	CLISock        string
@@ -55,6 +56,7 @@ type Gateway struct {
 	systemClient   *runtime.SystemClient
 	systemHTTP     *http.Client
 	coreHTTP       *http.Client
+	vmHTTP         *http.Client
 	publicServer   *http.Server
 	internalServer *http.Server
 	cliServer      *http.Server
@@ -97,6 +99,9 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 	if cfg.AppsSock == "" {
 		cfg.AppsSock = "/run/puqnas/sockets/apps.sock"
 	}
+	if cfg.VMSock == "" {
+		cfg.VMSock = "/run/puqnas/sockets/vm.sock"
+	}
 	if cfg.GatewaySock == "" {
 		cfg.GatewaySock = "/run/puqnas/sockets/gateway.sock"
 	}
@@ -112,6 +117,7 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 		systemClient: runtime.NewSystemClient(cfg.SystemSock),
 		systemHTTP:   svc.NewUnixHTTPClient(cfg.SystemSock, 3*time.Second),
 		coreHTTP:     svc.NewUnixHTTPClient(cfg.StorageSock, 5*time.Second),
+		vmHTTP:       svc.NewUnixHTTPClient(cfg.VMSock, 3*time.Second),
 		connGuard:    newSessionConnGuard(),
 	}
 	if cfg.SupervisorSock != "" {
@@ -154,6 +160,7 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	jobsProxy := newUnixReverseProxy(g.cfg.JobsSock, "Jobs service is currently unavailable")
 	monitorProxy := newUnixReverseProxy(g.cfg.MonitorSock, "Monitor service is currently unavailable")
 	appsProxy := newUnixReverseProxy(g.cfg.AppsSock, "Apps service is currently unavailable")
+	vmProxy := newUnixReverseProxy(g.cfg.VMSock, "Virtual Machine service is currently unavailable")
 
 	// Never expose internal UDS contracts on the public interface.
 	mux.HandleFunc("/internal/", func(w http.ResponseWriter, _ *http.Request) {
@@ -183,6 +190,8 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.Handle("/api/v1/monitor/", g.withProxyIdentity(monitorProxy))
 	mux.Handle("/api/v1/apps", g.withProxyIdentity(appsProxy))
 	mux.Handle("/api/v1/apps/", g.withProxyIdentity(appsProxy))
+	mux.Handle("/api/v1/vms", g.withRequiredAppAccess(runtime.AppVirtualMachineManager, g.withProxyIdentity(vmProxy)))
+	mux.Handle("/api/v1/vms/", g.withRequiredAppAccess(runtime.AppVirtualMachineManager, g.withWebSocketSessionGuard(runtime.AppVirtualMachineManager, g.withProxyIdentity(vmProxy))))
 	mux.Handle("/api/v1/docker", g.withProxyIdentity(appsProxy))
 	mux.Handle("/api/v1/docker/", g.withWebSocketSessionGuard(runtime.AppContainerManager, g.withProxyIdentity(appsProxy)))
 	mux.Handle("/api/v1/desktop/tray", g.withProxyIdentity(appsProxy))
@@ -486,6 +495,24 @@ func (g *Gateway) requireAnyAppAccess(w http.ResponseWriter, r *http.Request, ap
 	return true
 }
 
+func (g *Gateway) withRequiredAppAccess(appID string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vs, ok := g.requireSessionInfo(w, r, false)
+		if !ok {
+			return
+		}
+		if vs.MustChangePassword {
+			writeError(w, http.StatusForbidden, "change default admin password before accessing applications")
+			return
+		}
+		if !vs.IsAdmin && !vs.HasAnyApp(appID) {
+			writeError(w, http.StatusForbidden, "insufficient application permissions")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (g *Gateway) handlePublicEvents(w http.ResponseWriter, r *http.Request) {
 	vs, ok := g.requireSessionInfo(w, r, false)
 	if !ok {
@@ -522,6 +549,23 @@ func (g *Gateway) fetchCorePowerPreflight() storage.PowerPreflight {
 	var pf storage.PowerPreflight
 	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&pf) != nil {
 		return fallback
+	}
+	if g.vmHTTP != nil {
+		if vmReq, verr := http.NewRequest(http.MethodGet, "http://unix/internal/v1/power/preflight", nil); verr == nil {
+			if vmRes, verr := g.vmHTTP.Do(vmReq); verr == nil {
+				defer func() { _ = vmRes.Body.Close() }()
+				if vmRes.StatusCode == http.StatusOK {
+					var vpf storage.PowerPreflight
+					if json.NewDecoder(io.LimitReader(vmRes.Body, 1<<20)).Decode(&vpf) == nil {
+						if !vpf.CanPowerAction {
+							pf.CanPowerAction = false
+						}
+						pf.CriticalTasks = append(pf.CriticalTasks, vpf.CriticalTasks...)
+						pf.WarningTasks = append(pf.WarningTasks, vpf.WarningTasks...)
+					}
+				}
+			}
+		}
 	}
 	return pf
 }

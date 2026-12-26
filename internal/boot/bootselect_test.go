@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/puqcloud/puq-nas/internal/system"
 )
@@ -149,5 +150,106 @@ func TestSelectBestMDMembersSingleSurvivingNewest(t *testing.T) {
 	}
 	if !reflect.DeepEqual(stale, []string{"/dev/sda1", "/dev/nvme0n1p1"}) {
 		t.Fatalf("stale = %v, want [/dev/sda1 /dev/nvme0n1p1]", stale)
+	}
+}
+
+func TestWaitForSystemMDCohortImmediateWhenComplete(t *testing.T) {
+	sysUUID := "22222222:33333333:44444444:55555555"
+	initial := []system.DiskInfo{{DevPath: "/dev/sda"}, {DevPath: "/dev/sdb"}}
+	superblocks := map[string]string{
+		"/dev/sda1": sampleMDExamine(sysUUID, "puqnas:sys", 2, 10, 0),
+		"/dev/sdb1": sampleMDExamine(sysUUID, "puqnas:sys", 2, 10, 1),
+	}
+	calls := 0
+	start := time.Now()
+	got := WaitForSystemMDCohort(
+		initial, 1, sysUUID, 500*time.Millisecond, 20*time.Millisecond,
+		func() []system.DiskInfo {
+			calls++
+			return initial
+		},
+		func(part string) (string, error) {
+			out, ok := superblocks[part]
+			if !ok {
+				return "", errors.New("missing")
+			}
+			return out, nil
+		},
+	)
+	if calls != 0 {
+		t.Fatalf("expected 0 poll calls when cohort is already complete, got %d", calls)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 disks, got %d", len(got))
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected immediate return, took %v", elapsed)
+	}
+}
+
+func TestWaitForSystemMDCohortWaitsForSlowHBAMembers(t *testing.T) {
+	sysUUID := "33333333:44444444:55555555:66666666"
+	sataOnly := []system.DiskInfo{{DevPath: "/dev/sda"}, {DevPath: "/dev/sdb"}}
+	allFour := []system.DiskInfo{{DevPath: "/dev/sda"}, {DevPath: "/dev/sdb"}, {DevPath: "/dev/sdc"}, {DevPath: "/dev/sdd"}}
+	superblocks := map[string]string{
+		"/dev/sda1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 25, 0),
+		"/dev/sdb1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 25, 1),
+		"/dev/sdc1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 25, 2),
+		"/dev/sdd1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 25, 3),
+	}
+	calls := 0
+	got := WaitForSystemMDCohort(
+		sataOnly, 1, sysUUID, 500*time.Millisecond, 5*time.Millisecond,
+		func() []system.DiskInfo {
+			calls++
+			if calls >= 3 {
+				return allFour
+			}
+			return sataOnly
+		},
+		func(part string) (string, error) {
+			out, ok := superblocks[part]
+			if !ok {
+				return "", errors.New("missing")
+			}
+			return out, nil
+		},
+	)
+	if calls != 3 {
+		t.Fatalf("expected loop to stop immediately on poll #3, got %d calls", calls)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 4 disks once HBA enumerated, got %d", len(got))
+	}
+}
+
+func TestWaitForSystemMDCohortDegradedFallbackOnTimeout(t *testing.T) {
+	sysUUID := "44444444:55555555:66666666:77777777"
+	threeOfFour := []system.DiskInfo{{DevPath: "/dev/sda"}, {DevPath: "/dev/sdb"}, {DevPath: "/dev/sdc"}}
+	superblocks := map[string]string{
+		"/dev/sda1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 30, 0),
+		"/dev/sdb1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 30, 1),
+		"/dev/sdc1": sampleMDExamine(sysUUID, "puqnas:sys", 4, 30, 2),
+	}
+	calls := 0
+	got := WaitForSystemMDCohort(
+		threeOfFour, 1, sysUUID, 40*time.Millisecond, 10*time.Millisecond,
+		func() []system.DiskInfo {
+			calls++
+			return threeOfFour
+		},
+		func(part string) (string, error) {
+			out, ok := superblocks[part]
+			if !ok {
+				return "", errors.New("missing")
+			}
+			return out, nil
+		},
+	)
+	if calls == 0 {
+		t.Fatalf("expected polling before degraded fallback timeout")
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 surviving disks on degraded fallback, got %d", len(got))
 	}
 }

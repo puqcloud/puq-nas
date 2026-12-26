@@ -96,3 +96,45 @@ func TestRenderSSHConfigWithRootAndKeyOnly(t *testing.T) {
 		t.Fatalf("expected PermitRootLogin prohibit-password and root in AllowUsers:\n%s", withKeys)
 	}
 }
+
+func TestMaterializeAuthorizedKeysNonRootStrictModes(t *testing.T) {
+	rootKey := makeTestEd25519PublicKey(t, "root@laptop")
+	adminKey := makeTestEd25519PublicKey(t, "admin@laptop")
+
+	mgr, _ := newUnlockedIdentityTestManager(t)
+	sshParent := filepath.Join(t.TempDir(), "ssh")
+	mgr.sshAuthKeysDir = filepath.Join(sshParent, "authorized_keys")
+
+	// Pre-create restrictive 0700 directories to verify MaterializeAuthorizedKeys upgrades them.
+	if err := os.MkdirAll(mgr.sshAuthKeysDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(sshParent, 0o700)
+	_ = os.Chmod(mgr.sshAuthKeysDir, 0o700)
+
+	if _, err := mgr.AddSSHKey("root", "Root Key", rootKey, "admin"); err != nil {
+		t.Fatalf("AddSSHKey root failed: %v", err)
+	}
+	if _, err := mgr.AddSSHKey("admin", "Admin Key", adminKey, "admin"); err != nil {
+		t.Fatalf("AddSSHKey admin failed: %v", err)
+	}
+
+	assertPerm := func(path string, want os.FileMode) {
+		t.Helper()
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if got := st.Mode().Perm(); got != want {
+			t.Fatalf("%s mode = %04o, want %04o", path, got, want)
+		}
+		if got := st.Mode().Perm(); got&0o022 != 0 {
+			t.Fatalf("%s mode %04o violates OpenSSH StrictModes (group/other writable)", path, got)
+		}
+	}
+
+	assertPerm(sshParent, 0o755)
+	assertPerm(mgr.sshAuthKeysDir, 0o755)
+	assertPerm(filepath.Join(mgr.sshAuthKeysDir, "root"), 0o600)
+	assertPerm(filepath.Join(mgr.sshAuthKeysDir, "admin"), 0o644)
+}

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { AlertTriangle, CheckCircle2, Info, RefreshCw, X } from 'lucide-vue-next'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
@@ -23,6 +24,12 @@ const saving = ref(false)
 const err = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'File Services')
+    notice.value = null
+  }
+})
 
 const statusSnapshot = ref<FileServicesStatus | null>(null)
 const draft = ref<FileServicesConfig | null>(null)
@@ -242,14 +249,6 @@ onMounted(() => {
     >
       <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
       <span>{{ w }}</span>
-    </div>
-
-    <div
-      v-if="notice"
-      class="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-emerald-300"
-    >
-      <CheckCircle2 class="h-4 w-4 shrink-0" />
-      <span>{{ notice }}</span>
     </div>
 
     <!-- Main Form Body -->

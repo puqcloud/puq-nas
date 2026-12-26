@@ -9,6 +9,7 @@ export type DockerTaskFilterTab = 'all' | 'active' | 'disks' | 'projects' | 'ima
 export interface DockerTaskChangeEvent {
   seq: number
   completedKinds: string[]
+  completedTasks: CMTaskItem[]
 }
 
 const tasks = ref<CMTaskItem[]>([])
@@ -19,6 +20,7 @@ const focusSeq = ref(0)
 const lastChange = reactive<DockerTaskChangeEvent>({
   seq: 0,
   completedKinds: [],
+  completedTasks: [],
 })
 
 let activeUsername = ''
@@ -42,9 +44,10 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T
 }
 
-function emitCompleted(kinds: string[]) {
-  if (kinds.length === 0) return
-  lastChange.completedKinds = Array.from(new Set(kinds))
+function emitCompleted(completed: CMTaskItem[]) {
+  if (completed.length === 0) return
+  lastChange.completedKinds = Array.from(new Set(completed.map((t) => t.kind)))
+  lastChange.completedTasks = completed
   lastChange.seq++
 }
 
@@ -64,11 +67,11 @@ async function loadTasks() {
       }
     }
 
-    const completedKinds: string[] = []
+    const completed: CMTaskItem[] = []
     for (const [id, prev] of prevRunning.entries()) {
       const curr = byId.get(id)
       if (!curr || (curr.status !== 'running' && curr.status !== 'queued')) {
-        completedKinds.push((curr ?? prev).kind)
+        completed.push(curr ?? prev)
       }
     }
 
@@ -77,8 +80,8 @@ async function loadTasks() {
       prevRunning.set(id, t)
     }
 
-    if (completedKinds.length > 0) {
-      emitCompleted(completedKinds)
+    if (completed.length > 0) {
+      emitCompleted(completed)
     }
     schedulePoll(currentActive.size > 0)
   } catch {
@@ -178,7 +181,9 @@ function enqueueImageTarImport(file: File) {
       item.loadedBytes = item.sizeBytes
       item.percent = 100
       item.etaSeconds = 0
-      emitCompleted(['image_import'])
+      lastChange.completedKinds = ['image_import']
+      lastChange.completedTasks = []
+      lastChange.seq++
     } else {
       item.status = 'failed'
       try {

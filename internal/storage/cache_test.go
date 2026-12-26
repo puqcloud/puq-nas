@@ -216,3 +216,27 @@ func TestRequiredCacheSpareBytesAndSupport(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheDirtyHealthyLockedAndResyncing(t *testing.T) {
+	m := NewManager(nil)
+
+	// Dirty > 0 must remain Healthy (never "Saving cached data")
+	stDirty := m.finalizeCacheStatus(&SSDCacheStatus{
+		SSDCacheRecord: SSDCacheRecord{ID: "c1", ExpectedDisks: 3},
+		Status:         "Healthy",
+		Dirty:          512 * 1024 * 1024,
+	})
+	if stDirty.Status != "Healthy" || stDirty.State != StateHealthy {
+		t.Fatalf("expected Dirty>0 to stay Healthy, got status=%q state=%q", stDirty.Status, stDirty.State)
+	}
+
+	// Resyncing cachevol with MissingSlots == 0 must map to StateSyncing
+	stSync := m.finalizeCacheStatus(&SSDCacheStatus{
+		SSDCacheRecord: SSDCacheRecord{ID: "c1", ExpectedDisks: 3},
+		Status:         "Resyncing",
+		MissingSlots:   0,
+	})
+	if stSync.Status != "Resyncing" || stSync.State != StateSyncing {
+		t.Fatalf("expected Resyncing with 0 missing slots to map to StateSyncing, got status=%q state=%q", stSync.Status, stSync.State)
+	}
+}

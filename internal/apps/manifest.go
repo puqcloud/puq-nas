@@ -12,6 +12,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
@@ -164,6 +165,7 @@ type AppManifest struct {
 	ConfigSchema     []ConfigFieldSpec `json:"config_schema,omitempty"`
 	Locales          []string          `json:"locales,omitempty"`
 	ReleaseNotes     []string          `json:"release_notes,omitempty"`
+	Screenshots      []string          `json:"screenshots,omitempty"`
 	Beta             bool              `json:"beta,omitempty"`
 	ImportantUpdate  bool              `json:"important_update,omitempty"`
 }
@@ -205,6 +207,7 @@ type ParsedPackage struct {
 	IconData      []byte
 	IconMediaType string
 	Icons         map[string]AppIconAsset
+	Screenshots   []AppIconAsset
 	EULAText      string
 }
 
@@ -361,6 +364,21 @@ func ParsePackageArchive(archiveBytes []byte) (*ParsedPackage, error) {
 		}
 	}
 
+	var screenshots []AppIconAsset
+	for _, rel := range m.Screenshots {
+		trimmed := strings.TrimSpace(rel)
+		if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+			continue
+		}
+		sData, sType, sErr := extractAndValidateScreenshotPath(files, trimmed)
+		if sErr != nil {
+			return nil, fmt.Errorf("screenshot %q: %w", trimmed, sErr)
+		}
+		if len(sData) > 0 {
+			screenshots = append(screenshots, AppIconAsset{Data: sData, MediaType: sType})
+		}
+	}
+
 	pkg := &ParsedPackage{
 		Manifest:      m,
 		Compose:       c,
@@ -368,6 +386,7 @@ func ParsePackageArchive(archiveBytes []byte) (*ParsedPackage, error) {
 		IconData:      iconData,
 		IconMediaType: iconType,
 		Icons:         icons,
+		Screenshots:   screenshots,
 	}
 	if m.License != nil && m.License.EULAFile != "" {
 		eulaName := path.Clean(strings.TrimPrefix(m.License.EULAFile, "./"))
@@ -457,6 +476,14 @@ func ValidateManifestAndCompose(m *AppManifest, c *ComposeDefinition) error {
 	for _, cf := range m.ConfigSchema {
 		if !validConfigKeyRe.MatchString(cf.Key) {
 			return fmt.Errorf("invalid config_schema key %q", cf.Key)
+		}
+	}
+	if len(m.Screenshots) > 12 {
+		return errors.New("screenshots cannot exceed 12 entries")
+	}
+	for _, sc := range m.Screenshots {
+		if err := validateScreenshotRef(sc); err != nil {
+			return err
 		}
 	}
 	if m.Tray != nil && m.Tray.Enabled {
@@ -646,4 +673,206 @@ func ValidateSafeSVG(raw []byte) error {
 		return errors.New("SVG contains disallowed active content")
 	}
 	return nil
+}
+
+func validateScreenshotRef(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid screenshot path %q", raw)
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") {
+		return fmt.Errorf("screenshot URL %q must use https://", raw)
+	}
+	if !strings.HasPrefix(lower, "https://") && strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("screenshot %q must be a relative path or https:// URL", raw)
+	}
+	extOk := strings.HasSuffix(lower, ".png") ||
+		strings.HasSuffix(lower, ".svg") ||
+		strings.HasSuffix(lower, ".webp") ||
+		strings.HasSuffix(lower, ".jpg") ||
+		strings.HasSuffix(lower, ".jpeg")
+	if !extOk {
+		return fmt.Errorf("unsupported screenshot format %q (expected .png, .svg, .webp, or .jpg)", raw)
+	}
+	return nil
+}
+
+func extractAndValidateScreenshotPath(files map[string][]byte, relPath string) ([]byte, string, error) {
+	const maxScreenshotBytes = 4 << 20
+	cleaned := path.Clean(strings.TrimPrefix(relPath, "./"))
+	if cleaned == "." || cleaned == "" {
+		return nil, "", nil
+	}
+	raw, ok := files[cleaned]
+	if !ok || len(raw) == 0 {
+		return nil, "", nil
+	}
+	if len(raw) > maxScreenshotBytes {
+		return nil, "", fmt.Errorf("screenshot %s exceeds 4 MiB limit", cleaned)
+	}
+	lower := strings.ToLower(cleaned)
+	switch {
+	case strings.HasSuffix(lower, ".svg"):
+		if err := ValidateSafeSVG(raw); err != nil {
+			return nil, "", fmt.Errorf("unsafe SVG screenshot %s: %w", cleaned, err)
+		}
+		return raw, "image/svg+xml", nil
+	case strings.HasSuffix(lower, ".png"):
+		return raw, "image/png", nil
+	case strings.HasSuffix(lower, ".webp"):
+		return raw, "image/webp", nil
+	case strings.HasSuffix(lower, ".jpg"), strings.HasSuffix(lower, ".jpeg"):
+		return raw, "image/jpeg", nil
+	default:
+		return nil, "", fmt.Errorf("unsupported screenshot format %s", cleaned)
+	}
+}
+
+// NormalizeAndValidateConfigValues validates and normalizes user-supplied config_values against ConfigSchema.
+func NormalizeAndValidateConfigValues(schema []ConfigFieldSpec, input map[string]any, existing map[string]any) (map[string]any, error) {
+	if len(schema) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]any, len(schema))
+	for _, cf := range schema {
+		label := strings.TrimSpace(cf.Label)
+		if label == "" {
+			label = cf.Key
+		}
+		val, hasInput := input[cf.Key]
+		if cf.Type == "password" && hasInput {
+			if s, ok := val.(string); ok && s == "********" {
+				if prev, okPrev := existing[cf.Key]; okPrev {
+					val = prev
+				} else {
+					val = nil
+					hasInput = false
+				}
+			}
+		}
+		if !hasInput || val == nil {
+			if prev, okPrev := existing[cf.Key]; okPrev && prev != nil {
+				val = prev
+			} else if cf.Default != nil {
+				val = cf.Default
+			}
+		}
+
+		switch cf.Type {
+		case "boolean":
+			if val == nil {
+				out[cf.Key] = false
+				continue
+			}
+			switch v := val.(type) {
+			case bool:
+				out[cf.Key] = v
+			case string:
+				b, err := strconv.ParseBool(strings.TrimSpace(v))
+				if err != nil {
+					return nil, fmt.Errorf("configuration field %q (%s) must be a boolean", label, cf.Key)
+				}
+				out[cf.Key] = b
+			default:
+				return nil, fmt.Errorf("configuration field %q (%s) must be a boolean", label, cf.Key)
+			}
+		case "number":
+			if val == nil || strings.TrimSpace(fmt.Sprint(val)) == "" {
+				if cf.Required {
+					return nil, fmt.Errorf("configuration field %q (%s) is required", label, cf.Key)
+				}
+				continue
+			}
+			switch v := val.(type) {
+			case int:
+				out[cf.Key] = float64(v)
+			case int64:
+				out[cf.Key] = float64(v)
+			case float64:
+				out[cf.Key] = v
+			case json.Number:
+				f, err := v.Float64()
+				if err != nil {
+					return nil, fmt.Errorf("configuration field %q (%s) must be a number", label, cf.Key)
+				}
+				out[cf.Key] = f
+			case string:
+				f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err != nil {
+					return nil, fmt.Errorf("configuration field %q (%s) must be a number", label, cf.Key)
+				}
+				out[cf.Key] = f
+			default:
+				return nil, fmt.Errorf("configuration field %q (%s) must be a number", label, cf.Key)
+			}
+		case "select":
+			str := ""
+			if val != nil {
+				str = strings.TrimSpace(fmt.Sprint(val))
+			}
+			if str == "" {
+				if cf.Required {
+					return nil, fmt.Errorf("configuration field %q (%s) is required", label, cf.Key)
+				}
+				out[cf.Key] = ""
+				continue
+			}
+			if len(cf.Options) > 0 {
+				allowed := false
+				for _, opt := range cf.Options {
+					if opt == str {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return nil, fmt.Errorf("configuration field %q (%s) has unsupported option %q", label, cf.Key, str)
+				}
+			}
+			out[cf.Key] = str
+		default: // "string", "password"
+			str := ""
+			if val != nil {
+				str = fmt.Sprint(val)
+			}
+			if cf.Required && strings.TrimSpace(str) == "" {
+				return nil, fmt.Errorf("configuration field %q (%s) is required", label, cf.Key)
+			}
+			out[cf.Key] = str
+		}
+	}
+	return out, nil
+}
+
+// SanitizeConfigValuesForView returns a copy of config values with non-empty password fields masked.
+func SanitizeConfigValuesForView(schema []ConfigFieldSpec, values map[string]any) map[string]any {
+	if len(schema) == 0 && len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(schema))
+	pwKeys := make(map[string]bool)
+	for _, cf := range schema {
+		if cf.Type == "password" {
+			pwKeys[cf.Key] = true
+		}
+		if values != nil {
+			if v, ok := values[cf.Key]; ok && v != nil {
+				if pwKeys[cf.Key] && strings.TrimSpace(fmt.Sprint(v)) != "" {
+					out[cf.Key] = "********"
+				} else {
+					out[cf.Key] = v
+				}
+				continue
+			}
+		}
+		if cf.Default != nil {
+			if pwKeys[cf.Key] && strings.TrimSpace(fmt.Sprint(cf.Default)) != "" {
+				out[cf.Key] = "********"
+			} else {
+				out[cf.Key] = cf.Default
+			}
+		}
+	}
+	return out
 }

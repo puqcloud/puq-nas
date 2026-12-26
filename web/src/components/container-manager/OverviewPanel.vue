@@ -3,9 +3,9 @@
 import { computed, ref } from 'vue'
 import {
   Activity, AlertTriangle, Box, CheckCircle2, Clock, Cpu, Database, FolderKanban,
-  Gauge, HardDrive, HeartPulse, Image as ImageIcon, Layers, ListChecks, Loader2,
-  MemoryStick, Network, RefreshCw, Server, Timer, Wifi, XCircle,
+  Gauge, HardDrive, HeartPulse, Image as ImageIcon, Layers, ListChecks, MemoryStick, Network, RefreshCw, Server, Timer, Wifi, XCircle,
 } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
 import { formatBps } from '../../composables/useContainerLiveStats'
 
 const props = defineProps<{
@@ -183,7 +183,7 @@ function openTopContainer(entry: any) {
         style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
         @click="emit('refresh')"
       >
-        <Loader2 v-if="refreshing" class="w-3.5 h-3.5 animate-spin text-sky-500" />
+        <PuqLoader variant="spinner" v-if="refreshing" class="w-3.5 h-3.5" />
         <RefreshCw v-else class="w-3.5 h-3.5" />
         <span>{{ refreshing ? 'Refreshing...' : 'Refresh' }}</span>
       </button>
@@ -199,7 +199,7 @@ function openTopContainer(entry: any) {
             <span>Docker Engine</span>
           </div>
           <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium" :class="engineTone">
-            <Loader2 v-if="engineStarting" class="w-3 h-3 animate-spin" />
+            <PuqLoader variant="spinner" v-if="engineStarting" class="w-3 h-3" />
             <span v-else class="w-1.5 h-1.5 rounded-full bg-current" />
             <span v-if="engineState === 'starting'">Starting · {{ formatDuration(engine.starting_seconds || 0) }}</span>
             <span v-else class="capitalize">{{ engine.state || 'unknown' }}</span>
@@ -538,7 +538,7 @@ function openTopContainer(entry: any) {
           <div v-for="op in recentOperations" :key="op.id" class="px-4 py-2.5 space-y-1.5" style="border-color: var(--puq-border);">
             <div class="flex items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0">
-                <Loader2 v-if="op.status === 'running' || op.status === 'queued'" class="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
+                <PuqLoader variant="spinner" v-if="op.status === 'running' || op.status === 'queued'" class="w-3.5 h-3.5 shrink-0" />
                 <CheckCircle2 v-else-if="op.status === 'completed'" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                 <XCircle v-else-if="op.status === 'failed'" class="w-3.5 h-3.5 text-rose-500 shrink-0" />
                 <Clock v-else class="w-3.5 h-3.5 shrink-0" style="color: var(--puq-text-muted);" />

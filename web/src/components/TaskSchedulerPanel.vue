@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { ChevronDown, ChevronRight, RefreshCw, X } from 'lucide-vue-next'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import ActionButton from './ActionButton.vue'
@@ -24,6 +25,12 @@ const runningTaskID = ref<string | null>(null)
 const err = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Task Scheduler')
+    notice.value = null
+  }
+})
 
 const tasks = ref<ScheduledTask[]>([])
 const enabledDraft = ref<Record<string, boolean>>({})
@@ -490,9 +497,10 @@ async function deleteSelectedTask() {
     const res = await fetch(`/api/v1/jobs/tasks/${encodeURIComponent(target.id)}`, { method: 'DELETE' })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    tasks.value = tasks.value.filter((t) => t.id !== target.id)
     if (selectedTaskID.value === target.id) selectedTaskID.value = null
     notice.value = `Task "${target.name}" deleted.`
-    await fetchTasksQuietly()
+    void fetchTasksQuietly()
   } catch (e) {
     err.value = e instanceof Error ? e.message : 'Failed to delete task'
   }
@@ -741,13 +749,6 @@ onBeforeUnmount(() => {
       </div>
 
       <InlineErrorAlert v-if="err" :message="err" @dismiss="err = null" />
-      <div
-        v-if="notice"
-        class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 flex items-center justify-between"
-      >
-        <span>{{ notice }}</span>
-        <button type="button" class="text-emerald-300/70 hover:text-emerald-200" @click="notice = null"><X class="h-3.5 w-3.5" /></button>
-      </div>
 
       <!-- Task Table -->
       <div class="rounded-xl border border-slate-800 bg-slate-950/50 overflow-hidden">

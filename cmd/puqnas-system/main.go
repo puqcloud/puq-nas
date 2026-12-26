@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,16 +27,50 @@ import (
 	"github.com/puqcloud/puq-nas/internal/version"
 )
 
+func parsePowerCLIInvocation(invokedAs string, args []string) (string, bool) {
+	switch invokedAs {
+	case "reboot":
+		return "reboot", true
+	case "poweroff", "halt":
+		return "poweroff", true
+	case "shutdown":
+		mode := "poweroff"
+		for _, a := range args {
+			if a == "-r" || strings.HasPrefix(a, "-r") {
+				mode = "reboot"
+			}
+		}
+		return mode, true
+	}
+	return "", false
+}
+
 func main() {
+	if mode, ok := parsePowerCLIInvocation(filepath.Base(os.Args[0]), os.Args[1:]); ok {
+		runtime.ExecuteCleanHostShutdown("/mnt/md0", mode)
+		return
+	}
+
 	md0Dir := flag.String("md0", "/mnt/md0", "Mounted read-only md0 system directory")
 	slot := flag.String("slot", "", "Active boot slot (auto-detected from /proc/cmdline when empty)")
 	sock := flag.String("sock", runtime.DefaultSystemSocket, "Unix domain socket path for system service")
 	supervisorSock := flag.String("supervisor-sock", supervisor.DefaultSupervisorSocket, "Supervisor Unix socket path")
 	gatewaySock := flag.String("gateway-sock", "/run/puqnas/sockets/gateway.sock", "Gateway Unix socket path for SSE event forwarding")
 	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage Unix socket path for power preflight")
+	vmSock := flag.String("vm-sock", "/run/puqnas/sockets/vm.sock", "Virtual Machine service Unix socket path for power preflight")
 	coreSock := flag.String("core-sock", "", "Deprecated alias for -storage-sock")
+	powerExec := flag.String("power-exec", "", "Execute clean host shutdown/reboot (reboot | poweroff) and exit")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *powerExec != "" {
+		mode := strings.ToLower(strings.TrimSpace(*powerExec))
+		if mode != "reboot" {
+			mode = "poweroff"
+		}
+		runtime.ExecuteCleanHostShutdown(*md0Dir, mode)
+		return
+	}
 
 	if *showVersion {
 		info := version.Current()
@@ -94,8 +130,28 @@ func main() {
 			if active, phase := probeOne(startupStorageClient, resolvedStorageSock, "http://unix/internal/v1/storage/startup-status", "Starting storage service..."); active {
 				return true, phase
 			}
-			if active, phase := probeOne(startupAppsClient, "/run/puqnas/sockets/apps.sock", "http://unix/internal/v1/engine/startup-status", "Starting Docker Engine & applications..."); active {
+			const appsSockPath = "/run/puqnas/sockets/apps.sock"
+			if _, err := os.Stat(appsSockPath); err != nil {
+				if *supervisorSock != "" {
+					lCtx, lCancel := context.WithTimeout(context.Background(), time.Second)
+					svcs, serr := supervisor.NewClient(*supervisorSock).ListServices(lCtx)
+					lCancel()
+					if serr == nil {
+						for _, svcItem := range svcs {
+							if svcItem.ID == "apps" && svcItem.Enabled && (svcItem.State == supervisor.StateStarting || svcItem.State == supervisor.StateStopped) {
+								return true, "Starting Docker Engine & applications..."
+							}
+						}
+					}
+				}
+			} else if active, phase := probeOne(startupAppsClient, appsSockPath, "http://unix/internal/v1/engine/startup-status", "Starting Docker Engine & applications..."); active {
 				return true, phase
+			}
+			if *vmSock != "" {
+				startupVMClient := svc.NewUnixHTTPClient(*vmSock, 1200*time.Millisecond)
+				if active, phase := probeOne(startupVMClient, *vmSock, "http://unix/internal/v1/vms/startup-status", "Starting Virtual Machine Manager..."); active {
+					return true, phase
+				}
 			}
 			return false, ""
 		})
@@ -121,6 +177,24 @@ func main() {
 			if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&pf) != nil {
 				return fallback
 			}
+			if *vmSock != "" {
+				vmClient := svc.NewUnixHTTPClient(*vmSock, 3*time.Second)
+				if vmReq, verr := http.NewRequest(http.MethodGet, "http://unix/internal/v1/power/preflight", nil); verr == nil {
+					if vmRes, verr := vmClient.Do(vmReq); verr == nil {
+						defer func() { _ = vmRes.Body.Close() }()
+						if vmRes.StatusCode == http.StatusOK {
+							var vpf storage.PowerPreflight
+							if json.NewDecoder(io.LimitReader(vmRes.Body, 1<<20)).Decode(&vpf) == nil {
+								if !vpf.CanPowerAction {
+									pf.CanPowerAction = false
+								}
+								pf.CriticalTasks = append(pf.CriticalTasks, vpf.CriticalTasks...)
+								pf.WarningTasks = append(pf.WarningTasks, vpf.WarningTasks...)
+							}
+						}
+					}
+				}
+			}
 			return pf
 		})
 	}
@@ -133,6 +207,7 @@ func main() {
 	stopRegional := make(chan struct{})
 	defer close(stopRegional)
 	go rt.StartRegionalSyncLoop(stopRegional)
+	go runtime.StartACPIAndCADPowerListener(stopRegional, *md0Dir)
 
 	errCh := make(chan error, 1)
 	go func() {

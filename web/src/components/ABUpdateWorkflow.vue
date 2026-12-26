@@ -6,7 +6,6 @@ import {
   Check,
   CheckCircle2,
   Circle,
-  Loader2,
   Power,
   RotateCcw,
   ShieldAlert,
@@ -17,6 +16,7 @@ import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import PowerStateOverlay from './PowerStateOverlay.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
+import PuqLoader from './PuqLoader.vue'
 import type { PowerPreflight, RuntimeState } from '../desktop/types'
 
 const props = defineProps<{
@@ -403,7 +403,7 @@ onBeforeUnmount(clearAllTimers)
             :class="idx <= stagingStepIdx ? 'text-slate-100' : 'text-slate-500'"
           >
             <Check v-if="idx < stagingStepIdx" class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-            <Loader2 v-else-if="idx === stagingStepIdx" class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+            <PuqLoader v-else-if="idx === stagingStepIdx" variant="spinner" class="h-4 w-4" />
             <Circle v-else class="h-3.5 w-3.5 shrink-0 text-slate-600" />
             <span>{{ label }}</span>
           </div>

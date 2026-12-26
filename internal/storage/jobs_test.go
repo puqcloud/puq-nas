@@ -2,7 +2,11 @@
 
 package storage
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/puqcloud/puq-nas/internal/system"
+)
 
 func TestParseMDStatProgress(t *testing.T) {
 	sample := `Personalities : [raid1] [raid6] [raid5] [raid4] 
@@ -95,5 +99,57 @@ func TestPowerPreflightIncludesP5Operations(t *testing.T) {
 	}
 	if !hasBenchmarkWarning {
 		t.Fatalf("expected running benchmark in warning_tasks, got %+v", res.WarningTasks)
+	}
+}
+
+func TestParseMDStatProgressDelayedAndAggregateMonotonic(t *testing.T) {
+	sample := `Personalities : [raid6]
+md10 : active raid6 sdc3[0] sde3[1] sdf3[2] sdh3[3] sdi3[4] sdk3[5] sdn3[6]
+      41779200 blocks super 1.2 level 6, 512k chunk, algorithm 2 [7/7] [UUUUUUU]
+
+md11 : active raid6 sdc4[0] sde4[1] sdf4[2] sdh4[3] sdk4[4]
+      31457280 blocks super 1.2 level 6, 512k chunk, algorithm 2 [5/4] [UUUU_]
+      [==========>..........]  recovery = 50.0% (5242880/10485760) finish=1.0min speed=102400K/sec
+
+md12 : active raid6 sdc5[0] sde5[1] sdf5[2] sdh5[3]
+      20971520 blocks super 1.2 level 6, 512k chunk, algorithm 2 [4/3] [UUU_]
+      resync=DELAYED
+`
+	prog := ParseMDStatProgress(sample)
+	if _, ok := prog["md10"]; ok {
+		t.Fatalf("expected completed md10 not to be active in ParseMDStatProgress")
+	}
+	if !prog["md11"].Busy || prog["md11"].Delayed || prog["md11"].Percent != 50.0 {
+		t.Fatalf("unexpected md11 progress: %+v", prog["md11"])
+	}
+	if !prog["md12"].Busy || !prog["md12"].Delayed {
+		t.Fatalf("expected md12 DELAYED to be parsed as Busy+Delayed: %+v", prog["md12"])
+	}
+
+	layers := []MDLayerRecord{
+		{Index: 1, MDDev: "/dev/md10", SliceBytes: 8 * 1024 * 1024 * 1024},
+		{Index: 2, MDDev: "/dev/md11", SliceBytes: 10 * 1024 * 1024 * 1024},
+		{Index: 3, MDDev: "/dev/md12", SliceBytes: 10 * 1024 * 1024 * 1024},
+	}
+	liveArrays := []system.MDArrayInfo{
+		{Name: "md10", SyncStatus: "[7/7] [UUUUUUU]"},
+		{Name: "md11", SyncStatus: "[5/4] [UUUU_]", SyncAction: "recovery", Members: []string{"sdc4[0]", "sde4[1]", "sdf4[2]", "sdh4[3]", "sdk4[4]"}},
+		{Name: "md12", SyncStatus: "[4/3] [UUU_]", SyncAction: "resync", SyncDelayed: true, Members: []string{"sdc5[0]", "sde5[1]", "sdf5[2]", "sdh5[3]"}},
+	}
+	agg := aggregatePoolMDProgress(layers, []string{"/dev/md10", "/dev/md11", "/dev/md12"}, prog, liveArrays, 0)
+	if agg == nil || !agg.Busy {
+		t.Fatalf("expected non-nil busy aggregated job, got %+v", agg)
+	}
+	// (8 + 5 + 0) / 28 = 46.4%
+	if agg.Percent < 46.0 || agg.Percent > 47.0 {
+		t.Fatalf("expected weighted aggregate ~46.4%%, got %.2f%%", agg.Percent)
+	}
+	if agg.ETAText == "" {
+		t.Fatalf("expected non-empty combined ETAText")
+	}
+	// Monotonic clamp check: even if prevMax is 60%, it must never regress.
+	aggClamped := aggregatePoolMDProgress(layers, []string{"/dev/md10", "/dev/md11", "/dev/md12"}, prog, liveArrays, 60.0)
+	if aggClamped == nil || aggClamped.Percent < 60.0 {
+		t.Fatalf("expected monotonic clamp >= 60.0, got %+v", aggClamped)
 	}
 }

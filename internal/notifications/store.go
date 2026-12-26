@@ -161,6 +161,18 @@ func (s *Store) AddWithMeta(category, groupKey, severity, title, message, detail
 		Read:          false,
 	}
 
+	levelLabel := severity
+	if levelLabel == "error" {
+		levelLabel = "critical"
+	}
+
+	if meta != nil && meta["notify_desktop"] == "false" {
+		if meta["notify_email"] == "true" {
+			go s.dispatchExternal(item, levelLabel)
+		}
+		return item
+	}
+
 	s.mu.Lock()
 	s.items = append([]Notification{item}, s.items...)
 	if len(s.items) > maxStoredItems {
@@ -174,10 +186,6 @@ func (s *Store) AddWithMeta(category, groupKey, severity, title, message, detail
 	s.persist(snapshot)
 	if hook != nil {
 		hook()
-	}
-	levelLabel := severity
-	if levelLabel == "error" {
-		levelLabel = "critical"
 	}
 	go s.dispatchExternal(item, levelLabel)
 	return item

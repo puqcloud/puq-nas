@@ -6,14 +6,13 @@ import {
   Archive,
   Bell,
   Box,
+  Cpu,
   Download,
   ExternalLink,
   FolderOpen,
   HardDrive,
   HeartHandshake,
   Info,
-  LayoutGrid,
-  Loader2,
   LogOut,
   MinusCircle,
   Package,
@@ -26,6 +25,7 @@ import {
   Settings,
   ShieldCheck,
   Terminal,
+  Thermometer,
   Trash2,
   User,
   Users,
@@ -33,30 +33,38 @@ import {
   WifiOff,
   X,
 } from 'lucide-vue-next'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 import DesktopWindow from '../desktop/DesktopWindow.vue'
 import { DESKTOP_APPS, getAppDef, useWindowManager } from '../desktop/useWindowManager'
 import { useTheme, type ThemeMode } from '../desktop/useTheme'
-import { onServerEvent } from '../desktop/useEventStream'
+import { onServerEvent, closeEventSource } from '../desktop/useEventStream'
+import { clearToasts } from '../desktop/useToastStore'
 import { useConnectionWatchdog } from '../desktop/useConnectionWatchdog'
 import { useFileTaskStore } from '../desktop/useFileTaskStore'
 import { useDockerTaskStore, type DockerTaskFilterTab } from '../desktop/useDockerTaskStore'
+import { useVMTaskStore } from '../desktop/useVMTaskStore'
+import { useVMDetailWindows } from '../desktop/useVMDetailWindows'
 import { PAYPAL_DONATE_URL, PUQ_GITHUB_URL, PUQ_WEBSITE_URL } from '../desktop/links'
 import { generateQRCodeDataURL } from '../utils/qrcode'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type {
   AppId,
   DesktopShortcut,
+  FanControllerStatus,
   NotificationItem,
   OnlineUpdateStatus,
   PowerBlockerTask,
   PowerPreflight,
   RuntimeState,
+  SensorsSnapshot,
   SessionSummary,
   StorageOverview,
   SystemInfo,
   TelemetrySnapshot,
   UserPreferences,
   VolumeView,
+  WidgetKey,
 } from '../desktop/types'
 import ControlPanelApp from '../apps/ControlPanelApp.vue'
 import StorageManagerApp from '../apps/StorageManagerApp.vue'
@@ -65,6 +73,7 @@ import FileManagerApp from '../apps/FileManagerApp.vue'
 import LogCenterApp from '../apps/LogCenterApp.vue'
 import AppCenterApp from '../apps/AppCenterApp.vue'
 import ContainerManagerApp from '../apps/ContainerManagerApp.vue'
+import VirtualMachineManagerApp from '../apps/VirtualMachineManagerApp.vue'
 import WebShellApp from '../apps/WebShellApp.vue'
 import PlaceholderApp from '../apps/PlaceholderApp.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
@@ -76,11 +85,24 @@ import NotificationsHistoryModal from '../components/NotificationsHistoryModal.v
 import AppTrayBar from '../components/AppTrayBar.vue'
 import FileTaskMonitor from '../components/FileTaskMonitor.vue'
 import ContainerTaskMonitor from '../components/ContainerTaskMonitor.vue'
+import VMTaskMonitor from '../components/VMTaskMonitor.vue'
+import VMDetailWindow from '../components/vmm/VMDetailWindow.vue'
 
 const props = defineProps<{ state: RuntimeState }>()
-const emit = defineEmits<{ (e: 'refresh'): void }>()
+const emit = defineEmits<{ (e: 'refresh'): void; (e: 'auth-expired'): void }>()
 
 const { theme, setTheme } = useTheme()
+const vmTaskStore = useVMTaskStore()
+const {
+  vmWindows,
+  closeVMWindow,
+  closeAllVMWindows,
+  focusVMWindow,
+  minimizeVMWindow,
+  maximizeVMWindow,
+  moveVMWindow,
+  resizeVMWindow,
+} = useVMDetailWindows()
 
 const {
   windows,
@@ -102,11 +124,13 @@ const APP_PERM_KEY: Record<AppId, string> = {
   'file-manager': 'file_manager',
   'app-center': 'app_center',
   'container-manager': 'container_manager',
+  'virtual-machine-manager': 'virtual_machine_manager',
   'log-center': 'log_center',
   personal: 'web_ui',
   notifications: 'web_ui',
   'file-tasks': 'file_manager',
   'docker-tasks': 'container_manager',
+  'vm-tasks': 'virtual_machine_manager',
   about: 'web_ui',
   'web-shell': 'ssh',
 }
@@ -201,12 +225,15 @@ const showMainMenu = ref(false)
 const showWidgets = ref(true)
 const widgetsZIndex = ref(10)
 const showWidgetPicker = ref(false)
-const enabledWidgets = ref<Record<'users' | 'storage' | 'health' | 'resources', boolean>>({
+const enabledWidgets = ref<Record<WidgetKey, boolean>>({
   users: true,
   storage: true,
   health: true,
   resources: true,
+  thermal: true,
 })
+const thermalSensors = ref<SensorsSnapshot | null>(null)
+const fanCtrlStatus = ref<FanControllerStatus | null>(null)
 const desktopShortcuts = ref<DesktopShortcut[]>([{ app_id: 'control-panel', col: 0, row: 0 }])
 
 const selectedLanNIC = ref('')
@@ -265,6 +292,7 @@ const desktopWallpaperStyle = computed(() => {
     }
   }
   const presets: Record<string, string> = {
+    puq: 'radial-gradient(ellipse 65% 55% at 50% 48%, rgba(116, 38, 204, 0.28), transparent 68%), linear-gradient(135deg, #050814 0%, #0f172a 50%, #090d1f 100%)',
     ocean: 'linear-gradient(135deg, #082f49 0%, #0369a1 52%, #0f172a 100%)',
     aurora: 'linear-gradient(135deg, #064e3b 0%, #0e7490 50%, #1e1b4b 100%)',
     slate: 'linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #334155 100%)',
@@ -366,13 +394,12 @@ const {
   },
 })
 
+const redirectingToSignIn = ref(false)
+
 function goToSignIn() {
-  emit('refresh')
-  window.setTimeout(() => {
-    if (authRequired.value && props.state.authenticated && !props.state.locked) {
-      window.location.reload()
-    }
-  }, 800)
+  if (redirectingToSignIn.value) return
+  redirectingToSignIn.value = true
+  emit('auth-expired')
 }
 
 let lastJobFetchAt = 0
@@ -395,11 +422,13 @@ const APP_ICONS: Record<AppId, typeof Settings> = {
   'file-manager': FolderOpen,
   'app-center': Package,
   'container-manager': Box,
+  'virtual-machine-manager': Cpu,
   'log-center': ScrollText,
   personal: User,
   notifications: Bell,
   'file-tasks': Archive,
   'docker-tasks': Box,
+  'vm-tasks': Cpu,
   about: Info,
   'web-shell': Terminal,
 }
@@ -408,6 +437,7 @@ const topWindowID = computed(() => {
   const visible = [
     ...windows.value.filter((w) => !w.minimized).map((w) => ({ id: w.id, zIndex: w.zIndex })),
     ...iframeAppWindows.value.filter((w) => !w.minimized).map((w) => ({ id: w.id, zIndex: w.zIndex })),
+    ...vmWindows.filter((w) => !w.minimized).map((w) => ({ id: w.id, zIndex: w.zIndex })),
   ]
   if (visible.length === 0) return ''
   return visible.reduce((a, b) => (a.zIndex > b.zIndex ? a : b)).id
@@ -714,8 +744,11 @@ const healthOverallSummary = computed(() => {
 
 function volWidgetStatus(vol: VolumeView): { label: string; textClass: string; badgeClass: string; spinning: boolean; degraded: boolean } {
   const st = vol.state || ''
-  if (st === 'critical' || st === 'degraded' || vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed') {
-    return { label: 'Degraded', textClass: 'text-rose-600', badgeClass: 'bg-rose-500', spinning: false, degraded: true }
+  if (st === 'critical' || vol.pool_health_status === 'crashed') {
+    return { label: 'Critical', textClass: 'text-rose-600', badgeClass: 'bg-rose-500', spinning: false, degraded: true }
+  }
+  if (st === 'locked' || !vol.mounted) {
+    return { label: 'Locked', textClass: 'text-amber-600', badgeClass: 'bg-amber-500', spinning: false, degraded: false }
   }
   if (st === 'expanding') {
     return { label: 'Expanding', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
@@ -728,9 +761,6 @@ function volWidgetStatus(vol: VolumeView): { label: string; textClass: string; b
   }
   if (st === 'repairing' || st === 'replacing' || st === 'resyncing' || st === 'synchronizing' || st === 'reshaping' || vol.active_job?.busy) {
     return { label: st === 'replacing' ? 'Replacing' : st === 'repairing' ? 'Repairing' : st === 'resyncing' ? 'Resyncing' : st === 'reshaping' ? 'Reshaping' : 'Syncing', textClass: 'text-[#0077e6]', badgeClass: 'bg-[#0077e6]', spinning: true, degraded: false }
-  }
-  if (st === 'locked' || !vol.mounted) {
-    return { label: 'Locked', textClass: 'text-amber-600', badgeClass: 'bg-amber-500', spinning: false, degraded: false }
   }
   return { label: 'Healthy', textClass: 'text-emerald-600', badgeClass: 'bg-emerald-500', spinning: false, degraded: false }
 }
@@ -780,6 +810,7 @@ async function loadUserPreferences() {
         storage: prefs.enabled_widgets.storage ?? true,
         health: prefs.enabled_widgets.health ?? true,
         resources: prefs.enabled_widgets.resources ?? true,
+        thermal: prefs.enabled_widgets.thermal ?? true,
       }
     }
     showWidgets.value = prefs.show_widgets ?? true
@@ -1108,9 +1139,21 @@ function hideWidgetsPanel() {
   void savePreferences({ show_widgets: false }).catch(() => {})
 }
 
-function toggleWidgetItem(key: 'users' | 'storage' | 'health' | 'resources') {
+function toggleWidgetItem(key: WidgetKey) {
   enabledWidgets.value[key] = !enabledWidgets.value[key]
   void savePreferences({ enabled_widgets: { ...enabledWidgets.value } }).catch(() => {})
+}
+
+async function fetchThermalSensors() {
+  if (!canUseWidgets.value) return
+  try {
+    const res = await fetch('/api/v1/system/sensors', { cache: 'no-store' })
+    if (res.ok) {
+      thermalSensors.value = (await res.json()) as SensorsSnapshot
+    }
+  } catch {
+    // Non-fatal.
+  }
 }
 
 function handleTaskbarClick(winId: string) {
@@ -1129,6 +1172,15 @@ function handleTaskbarClick(winId: string) {
       aw.minimized = true
     } else {
       focusIframeAppWindow(aw.id)
+    }
+    return
+  }
+  const vw = vmWindows.find((item) => item.id === winId)
+  if (vw) {
+    if (!vw.minimized && topWindowID.value === vw.id && !widgetsAreOnTop.value) {
+      minimizeVMWindow(vw.vmUuid)
+    } else {
+      focusVMWindow(vw.vmUuid, allocateTopZ)
     }
   }
 }
@@ -1261,8 +1313,18 @@ async function removeShortcutFromDesktop(appId: string) {
   await savePreferences({ desktop_shortcuts: updated }).catch(() => {})
 }
 
+function teardownDesktopSession() {
+  fileTaskStore.stopPolling()
+  dockerTaskStore.stopPolling()
+  vmTaskStore.stopStream(true)
+  closeAllVMWindows()
+  closeEventSource()
+  clearToasts()
+}
+
 async function signOut() {
   showUserMenu.value = false
+  teardownDesktopSession()
   await fetch('/api/v1/auth/logout', { method: 'POST' })
   emit('refresh')
 }
@@ -1495,11 +1557,17 @@ onMounted(() => {
   fetchSystemAndStorage()
   void fetchNotifications()
   void fetchOnlineUpdate()
+  if (canUseWidgets.value) {
+    void fetchThermalSensors()
+  }
   if (canUseApp('file-manager')) {
     fileTaskStore.startPolling(props.state.username || 'admin')
   }
   if (canUseApp('container-manager')) {
     dockerTaskStore.startPolling(props.state.username || 'admin')
+  }
+  if (canUseApp('virtual-machine-manager')) {
+    vmTaskStore.startStream()
   }
   fastTimer = window.setInterval(() => {
     const storageBusy = Boolean(
@@ -1555,13 +1623,22 @@ onMounted(() => {
         void fetchOnlineUpdate()
       }
     }),
+    onServerEvent('system.sensors', (payload) => {
+      if (payload && typeof payload === 'object') {
+        thermalSensors.value = payload as SensorsSnapshot
+      }
+    }),
+    onServerEvent('system.fans', (payload) => {
+      if (payload && typeof payload === 'object') {
+        fanCtrlStatus.value = payload as FanControllerStatus
+      }
+    }),
   )
   window.addEventListener('keydown', onKeyDown)
 })
 
 onBeforeUnmount(() => {
-  fileTaskStore.stopPolling()
-  dockerTaskStore.stopPolling()
+  teardownDesktopSession()
   if (fastTimer !== null) window.clearInterval(fastTimer)
   if (tickTimer !== null) {
     window.clearInterval(tickTimer)
@@ -1594,11 +1671,16 @@ onBeforeUnmount(() => {
           type="button"
           title="Main Menu"
           aria-label="Main Menu"
-          class="flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/80"
-          :class="showMainMenu ? 'bg-[#0077e6] text-white shadow-sm' : 'bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 hover:text-white'"
+          class="group flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400/80"
+          :class="showMainMenu ? 'bg-violet-500/25 ring-1 ring-violet-400/60 shadow-sm' : 'hover:bg-white/10'"
           @click="showMainMenu = !showMainMenu; showNotifications = false; showUserMenu = false; contextMenu = null"
         >
-          <LayoutGrid class="h-5 w-5" :stroke-width="2.4" />
+          <img
+            src="/branding/puq-cube-64.webp"
+            alt="PUQ-NAS Menu"
+            draggable="false"
+            class="h-7 w-7 object-contain drop-shadow-sm transition-transform group-hover:scale-105 select-none"
+          />
         </button>
 
         <div class="h-5 w-px bg-white/15 mx-0.5" />
@@ -1639,6 +1721,23 @@ onBeforeUnmount(() => {
             <img v-if="aw.iconUrl" :src="aw.iconUrl" alt="" class="h-3.5 w-3.5 rounded shrink-0 object-contain" />
             <Box v-else class="h-3.5 w-3.5 shrink-0" />
             <span class="truncate">{{ aw.title }}</span>
+          </button>
+          <button
+            v-for="vw in vmWindows"
+            :key="vw.id"
+            type="button"
+            class="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition max-w-44 truncate cursor-pointer"
+            :class="
+              !vw.minimized && topWindowID === vw.id && !widgetsAreOnTop
+                ? 'bg-[#0077e6]/45 text-white border border-sky-400/50'
+                : vw.minimized
+                  ? 'bg-white/5 text-slate-400 border border-white/10 hover:text-slate-200'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/20'
+            "
+            @click="handleTaskbarClick(vw.id)"
+          >
+            <Cpu class="h-3.5 w-3.5 shrink-0" />
+            <span class="truncate">{{ vw.title }}</span>
           </button>
         </div>
       </div>
@@ -1682,7 +1781,7 @@ onBeforeUnmount(() => {
           :class="windows.some((w) => w.appId === 'file-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
           @click.stop="toggleFileTaskMonitorWindow()"
         >
-          <Loader2 v-if="fileTaskStore.activeCount.value > 0" class="h-4 w-4 animate-spin text-sky-300" />
+          <PuqLoader v-if="fileTaskStore.activeCount.value > 0" variant="spinner" class="h-4 w-4" />
           <Archive v-else class="h-4 w-4" />
           <span
             v-if="fileTaskStore.activeCount.value > 0"
@@ -1700,13 +1799,31 @@ onBeforeUnmount(() => {
           :class="windows.some((w) => w.appId === 'docker-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
           @click.stop="toggleDockerTaskMonitorWindow()"
         >
-          <Loader2 v-if="dockerTaskStore.activeCount.value > 0" class="h-4 w-4 animate-spin text-cyan-300" />
+          <PuqLoader v-if="dockerTaskStore.activeCount.value > 0" variant="spinner" class="h-4 w-4" />
           <Box v-else class="h-4 w-4" />
           <span
             v-if="dockerTaskStore.activeCount.value > 0"
             class="rounded-full bg-cyan-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
           >
             {{ dockerTaskStore.activeCount.value }}
+          </span>
+        </button>
+
+        <button
+          v-if="canUseApp('virtual-machine-manager') && (vmTaskStore.activeCount.value > 0 || windows.some((w) => w.appId === 'vm-tasks'))"
+          type="button"
+          title="VM Task Monitor"
+          class="relative flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition cursor-pointer"
+          :class="windows.some((w) => w.appId === 'vm-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click.stop="openApp('vm-tasks')"
+        >
+          <PuqLoader v-if="vmTaskStore.activeCount.value > 0" variant="spinner" class="h-4 w-4" />
+          <Cpu v-else class="h-4 w-4" />
+          <span
+            v-if="vmTaskStore.activeCount.value > 0"
+            class="rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+          >
+            {{ vmTaskStore.activeCount.value }}
           </span>
         </button>
 
@@ -1828,8 +1945,20 @@ onBeforeUnmount(() => {
       v-if="state.startup_initializing"
       class="relative z-[55] shrink-0 flex items-center justify-center gap-2.5 border-b border-sky-400/30 bg-sky-950/90 px-4 py-1.5 text-xs text-sky-100 backdrop-blur-md"
     >
-      <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-sky-300" />
+      <PuqLoader variant="wave" class="h-5 w-5" />
       <span class="font-semibold text-white">System startup in progress:</span>
+      <span
+        v-if="/docker|container/i.test(state.startup_phase || '')"
+        class="rounded-full bg-sky-500/25 border border-sky-400/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-200 shrink-0"
+      >
+        Docker Engine
+      </span>
+      <span
+        v-else-if="/virtual machine|\bvm\b/i.test(state.startup_phase || '')"
+        class="rounded-full bg-indigo-500/25 border border-indigo-400/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-indigo-200 shrink-0"
+      >
+        Virtual Machines
+      </span>
       <span class="text-sky-200 truncate">
         {{ state.startup_phase || 'Mounting encrypted storage pools and starting Stage 2 services...' }}
       </span>
@@ -1844,6 +1973,24 @@ onBeforeUnmount(() => {
       class="relative z-10 isolate flex-1 overflow-hidden"
       @click="showNotifications = false; showUserMenu = false; showWidgetPicker = false; contextMenu = null"
     >
+      <!-- Desktop Wallpaper Brand Watermark -->
+      <div
+        v-if="!(userPrefs?.custom_background && userPrefs?.background_preset === 'custom' && userPrefs?.background_image_data)"
+        class="pointer-events-none select-none absolute inset-0 z-0 flex items-center justify-center"
+      >
+        <div
+          class="rounded-full px-14 py-10"
+          style="background: radial-gradient(ellipse 55% 50% at 50% 50%, rgba(2, 6, 23, 0.62) 0%, rgba(2, 6, 23, 0.22) 52%, transparent 78%);"
+        >
+          <img
+            src="/branding/puq-nas-lockup-dark.webp"
+            alt=""
+            draggable="false"
+            class="w-64 sm:w-80 max-w-[55vw] opacity-90 drop-shadow-[0_10px_28px_rgba(0,0,0,0.6)]"
+          />
+        </div>
+      </div>
+
       <!-- Draggable Desktop Shortcut Grid (filtered strictly by user's allowed apps) -->
       <button
         v-for="sc in visibleDesktopShortcuts"
@@ -1918,6 +2065,9 @@ onBeforeUnmount(() => {
           :telemetry="telemetry"
           :history="history"
           :sessions="sessions"
+          :initial-section="w.section"
+          @refresh="refreshAll"
+          @open-app="(appId, section) => openApp(appId, section)"
         />
         <FileManagerApp
           v-else-if="w.appId === 'file-manager'"
@@ -1939,6 +2089,13 @@ onBeforeUnmount(() => {
           :initial-section="w.section"
           :task-monitor-visible="windows.some((dw) => dw.appId === 'docker-tasks' && !dw.minimized && dw.zIndex > w.zIndex)"
           @open-task-monitor="(tab) => { dockerTaskStore.openMonitor(tab); openApp('docker-tasks', tab || dockerTaskStore.monitorFilter.value) }"
+        />
+        <VirtualMachineManagerApp
+          v-else-if="w.appId === 'virtual-machine-manager'"
+          :is-admin="isAdmin"
+          :initial-section="w.section"
+          @open-app="(id, sec) => openApp(id as AppId, sec)"
+          @open-task-monitor="openApp('vm-tasks')"
         />
         <WebShellApp
           v-else-if="w.appId === 'web-shell'"
@@ -1999,18 +2156,22 @@ onBeforeUnmount(() => {
           @remove-import="dockerTaskStore.removeImageImport"
           @clear-completed="dockerTaskStore.clearCompleted()"
         />
+        <VMTaskMonitor
+          v-else-if="w.appId === 'vm-tasks'"
+          @close="closeDesktopWindow(w)"
+        />
         <div
           v-else-if="w.appId === 'about'"
           class="flex h-full flex-col justify-between text-xs"
           style="background-color: var(--puq-bg-window); color: var(--puq-text);"
         >
           <div
-            class="flex items-center gap-3 px-6 py-4 text-white"
-            style="background: linear-gradient(135deg, #0b162c 0%, #0077e6 100%);"
+            class="flex items-center gap-3.5 px-6 py-4 text-white"
+            style="background: linear-gradient(135deg, #090d1f 0%, #4c1d95 55%, #0077e6 100%);"
           >
-            <ShieldCheck class="h-6 w-6 shrink-0" />
-            <div>
-              <div class="text-base font-bold tracking-tight">PUQ-NAS Operating System<span v-if="state.hostname" class="font-mono font-normal text-white/85"> · {{ state.hostname }}</span></div>
+            <PuqLogo variant="lockup" surface="dark" class="h-9" />
+            <div class="border-l border-white/25 pl-3.5">
+              <div class="text-sm font-bold tracking-tight">Operating System<span v-if="state.hostname" class="font-mono font-normal text-white/85"> · {{ state.hostname }}</span></div>
               <div class="font-mono text-[11px] text-white/85">
                 Version {{ state.os_version }} &middot; Boot {{ state.boot_version }} ({{ state.running_slot }})
               </div>
@@ -2087,6 +2248,27 @@ onBeforeUnmount(() => {
         </div>
       </DesktopWindow>
 
+      <DesktopWindow
+        v-for="vw in (authRequired ? [] : vmWindows)"
+        :key="vw.id"
+        :win="(vw as any)"
+        :is-top="vw.id === topWindowID && !widgetsAreOnTop"
+        @focus="focusVMWindow(vw.vmUuid, allocateTopZ)"
+        @minimize="minimizeVMWindow(vw.vmUuid)"
+        @maximize="maximizeVMWindow(vw.vmUuid)"
+        @close="closeVMWindow(vw.vmUuid)"
+        @move="(x, y) => moveVMWindow(vw.vmUuid, x, y)"
+        @resize="(w, h) => resizeVMWindow(vw.vmUuid, w, h)"
+      >
+        <VMDetailWindow
+          :vm-uuid="vw.vmUuid"
+          :initial-tab="vw.initialTab"
+          :is-admin="isAdmin"
+          @updated="vmTaskStore.state.lastCompletedSeq++"
+          @close="closeVMWindow(vw.vmUuid)"
+        />
+      </DesktopWindow>
+
       <!-- Collapsible Right Widgets Sidebar (gated by widgets app permission) -->
       <aside
         v-if="canUseWidgets && showWidgets"
@@ -2129,7 +2311,7 @@ onBeforeUnmount(() => {
             @click.stop
           >
             <label
-              v-for="(label, key) in { users: 'Connected Users', storage: 'Storage', health: 'System Health', resources: 'Resource Monitor' }"
+              v-for="(label, key) in ({ users: 'Connected Users', storage: 'Storage', health: 'System Health', resources: 'Resource Monitor', thermal: 'Thermal & Sensors' } as Record<WidgetKey, string>)"
               :key="key"
               class="flex items-center justify-between rounded px-2 py-1 hover:bg-[#e8f3ff] hover:text-[#0077e6] cursor-pointer"
             >
@@ -2180,7 +2362,7 @@ onBeforeUnmount(() => {
                   :disabled="revokingSessionID === sess.id"
                   @click.stop="revokeSession(sess)"
                 >
-                  <Loader2 v-if="revokingSessionID === sess.id" class="h-3.5 w-3.5 animate-spin" />
+                  <PuqLoader v-if="revokingSessionID === sess.id" variant="spinner" class="h-3.5 w-3.5" />
                   <MinusCircle v-else class="h-3.5 w-3.5" />
                 </button>
                 <span v-else class="text-[10px] text-[#0077e6] font-mono shrink-0" title="Current session">you</span>
@@ -2220,7 +2402,7 @@ onBeforeUnmount(() => {
                     class="absolute -bottom-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full text-[9px] text-white font-bold"
                     :class="volWidgetStatus(vol).badgeClass"
                   >
-                    <Loader2 v-if="volWidgetStatus(vol).spinning" class="h-2.5 w-2.5 animate-spin" />
+                    <PuqLoader v-if="volWidgetStatus(vol).spinning" variant="spinner" class="h-2.5 w-2.5" />
                     <template v-else-if="volWidgetStatus(vol).degraded">!</template>
                     <template v-else>&#10003;</template>
                   </span>
@@ -2269,20 +2451,19 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex items-center gap-3 py-1">
+              <PuqLoader v-if="healthOverallTone === 'syncing'" variant="spinner" class="h-11 w-11 shrink-0" />
               <div
+                v-else
                 class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
                 :class="
                   healthOverallTone === 'healthy'
                     ? 'bg-emerald-500 text-white'
-                    : healthOverallTone === 'syncing'
-                      ? 'bg-[#0077e6] text-white'
-                      : healthOverallTone === 'warn'
-                        ? 'bg-amber-500 text-white'
-                        : 'bg-rose-500 text-white'
+                    : healthOverallTone === 'warn'
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-rose-500 text-white'
                 "
               >
                 <CheckCircle2 v-if="healthOverallTone === 'healthy'" class="h-6 w-6" />
-                <Loader2 v-else-if="healthOverallTone === 'syncing'" class="h-6 w-6 animate-spin" />
                 <AlertTriangle v-else class="h-6 w-6" />
               </div>
               <div class="min-w-0">
@@ -2413,6 +2594,86 @@ onBeforeUnmount(() => {
               </svg>
             </div>
           </div>
+
+          <!-- 5. Thermal & Sensors Widget -->
+          <div
+            v-if="enabledWidgets.thermal"
+            class="rounded-xl border p-3 text-xs space-y-2.5 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
+            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            @click="openApp('resource-monitor', 'sensors')"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <Thermometer class="h-4 w-4 text-amber-500 shrink-0" />
+                <span class="font-semibold truncate">Thermal &amp; Sensors</span>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span
+                  class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                  :class="
+                    thermalSensors?.overall_status === 'critical'
+                      ? 'bg-rose-500/15 text-rose-500'
+                      : thermalSensors?.overall_status === 'warning'
+                        ? 'bg-amber-500/15 text-amber-500'
+                        : 'bg-emerald-500/15 text-emerald-500'
+                  "
+                >
+                  {{ thermalSensors?.overall_status || 'normal' }}
+                </span>
+                <button
+                  type="button"
+                  title="Cooling & Fan Control"
+                  class="rounded p-0.5 hover:bg-black/5 transition cursor-pointer"
+                  style="color: var(--puq-text-muted);"
+                  @click.stop="openApp('control-panel', 'hardware-power')"
+                >
+                  <Settings class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div class="space-y-1.5 text-[11px]">
+              <div
+                v-for="sr in thermalSensors?.widget_sensors || []"
+                :key="sr.id"
+                class="flex items-center justify-between gap-2"
+              >
+                <span class="truncate" :title="sr.name" style="color: var(--puq-text-muted);">{{ sr.name }}</span>
+                <span
+                  class="font-mono tabular-nums font-medium shrink-0"
+                  :class="
+                    sr.status === 'critical'
+                      ? 'text-rose-500'
+                      : sr.status === 'warning'
+                        ? 'text-amber-500'
+                        : ''
+                  "
+                >
+                  {{ sr.standby ? 'Standby' : sr.unit === 'C' ? `${sr.value.toFixed(1)}°C` : `${sr.value} ${sr.unit}` }}
+                </span>
+              </div>
+              <div
+                v-if="!thermalSensors || (thermalSensors.widget_sensors || []).length === 0"
+                class="text-[11px]"
+                style="color: var(--puq-text-muted);"
+              >
+                No hardware sensors detected on this host.
+              </div>
+            </div>
+
+            <div
+              class="flex items-center justify-between gap-2 text-[10px] border-t pt-1.5"
+              style="border-color: var(--puq-border); color: var(--puq-text-muted);"
+            >
+              <span class="truncate">Fan: {{ fanCtrlStatus?.state === 'MANUAL' ? 'Zone Controller' : fanCtrlStatus?.state === 'FAILSAFE' ? 'Fail-Safe' : (thermalSensors?.summary?.fan_mode || 'Hardware Auto') }}</span>
+              <span v-if="(thermalSensors?.active_alarms?.length ?? 0) > 0" class="text-rose-500 font-semibold shrink-0">
+                {{ thermalSensors?.active_alarms?.length }} alarm(s)
+              </span>
+              <span v-else-if="thermalSensors?.summary?.active_fan_count" class="font-mono tabular-nums shrink-0">
+                {{ thermalSensors.summary.active_fan_count }} fan(s)
+              </span>
+            </div>
+          </div>
         </div>
       </aside>
     </div>
@@ -2429,8 +2690,11 @@ onBeforeUnmount(() => {
       <div
         :class="userPrefs?.main_menu_style === 'compact'
           ? 'w-full max-w-3xl rounded-2xl border border-white/15 bg-slate-900/95 p-4 shadow-2xl space-y-4 backdrop-blur-xl'
-          : 'w-full max-w-[90rem] px-4 sm:px-10 space-y-7'"
+          : 'w-full max-w-[90rem] px-4 sm:px-10 space-y-6'"
       >
+        <div class="flex justify-center">
+          <PuqLogo variant="lockup" surface="dark" :class="userPrefs?.main_menu_style === 'compact' ? 'h-8' : 'h-10'" />
+        </div>
         <div class="max-w-lg mx-auto">
           <input
             v-model="menuFilter"
@@ -2743,10 +3007,10 @@ onBeforeUnmount(() => {
       >
         <div
           class="flex items-center justify-between px-5 py-3.5 text-white"
-          style="background: linear-gradient(135deg, #0b162c 0%, #0077e6 100%);"
+          style="background: linear-gradient(135deg, #090d1f 0%, #4c1d95 55%, #0077e6 100%);"
         >
           <div class="flex items-center gap-2 font-semibold text-sm">
-            <HeartHandshake class="h-4 w-4" />
+            <PuqLogo variant="cube" class="h-6 w-6" />
             <span>Support PUQ-NAS</span>
           </div>
           <button type="button" class="cursor-pointer text-white/80 hover:text-white" aria-label="Close" @click="closeDonateModal">
@@ -2758,7 +3022,7 @@ onBeforeUnmount(() => {
             If you find PUQ-NAS useful, you can support its development with a donation via PayPal.
           </p>
           <div class="mx-auto flex min-h-[200px] w-[200px] items-center justify-center rounded-xl border p-2" style="border-color: var(--puq-border-strong); background-color: #ffffff;">
-            <Loader2 v-if="donateQrLoading" class="h-8 w-8 animate-spin text-[#0077e6]" />
+            <PuqLoader v-if="donateQrLoading" variant="float" class="h-12 w-12" />
             <div v-else-if="donateQrError" class="px-3 text-[11px] text-rose-600">{{ donateQrError }}</div>
             <img v-else-if="donateQrDataUrl" :src="donateQrDataUrl" alt="PayPal donation QR code" class="h-48 w-48" />
           </div>
@@ -2807,15 +3071,16 @@ onBeforeUnmount(() => {
         class="w-full max-w-md rounded-2xl border p-7 text-center shadow-2xl space-y-4"
         style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
       >
-        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-500/15 text-rose-600">
-          <WifiOff class="h-6 w-6" />
-        </div>
-        <h2 class="text-base font-semibold">Connection to {{ state.hostname }} lost</h2>
+        <PuqLogo variant="cube" class="h-12 w-12 mx-auto" />
+        <h2 class="text-base font-semibold flex items-center justify-center gap-2">
+          <WifiOff class="h-4 w-4 text-rose-500" />
+          <span>Connection to {{ state.hostname }} lost</span>
+        </h2>
         <p class="text-xs leading-relaxed" style="color: var(--puq-text-muted);">
           {{ reconnectNote }}
         </p>
         <div class="inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[11px] font-mono" style="border-color: var(--puq-border);">
-          <Loader2 class="h-3.5 w-3.5 animate-spin text-[#0077e6]" />
+          <PuqLoader variant="chase" class="h-4 w-4" />
           <span>Monitoring link &amp; boot state</span>
         </div>
         <div>
@@ -2825,7 +3090,8 @@ onBeforeUnmount(() => {
             :disabled="watchdogChecking"
             @click="retryConnectionNow"
           >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': watchdogChecking }" />
+            <PuqLoader v-if="watchdogChecking" variant="spinner" class="h-3.5 w-3.5" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
             <span>Check Connection Now</span>
           </button>
         </div>
@@ -2842,9 +3108,7 @@ onBeforeUnmount(() => {
         class="w-full max-w-md rounded-2xl border p-7 text-center shadow-2xl space-y-4"
         style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
       >
-        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#0077e6]/15 text-[#0077e6]">
-          <LogOut class="h-6 w-6" />
-        </div>
+        <PuqLogo variant="cube" class="h-12 w-12 mx-auto" />
         <h2 class="text-base font-semibold">
           {{ authReason === 'locked' ? `Vault locked on ${state.hostname}` : 'Authentication required' }}
         </h2>
@@ -2854,11 +3118,13 @@ onBeforeUnmount(() => {
         <div>
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer"
+            class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0066cc] disabled:opacity-70 cursor-pointer"
+            :disabled="redirectingToSignIn"
             @click="goToSignIn"
           >
-            <LogOut class="h-3.5 w-3.5" />
-            <span>{{ authReason === 'locked' ? 'Unlock & Sign In' : 'Sign In' }}</span>
+            <PuqLoader v-if="redirectingToSignIn" variant="spinner" class="h-3.5 w-3.5" />
+            <LogOut v-else class="h-3.5 w-3.5" />
+            <span>{{ redirectingToSignIn ? 'Opening Sign In...' : (authReason === 'locked' ? 'Unlock & Sign In' : 'Sign In') }}</span>
           </button>
         </div>
       </div>

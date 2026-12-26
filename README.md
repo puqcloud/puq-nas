@@ -1,7 +1,9 @@
+![PUQ-NAS](./assets/branding/puq-nas-banner.png)
+
 # PUQ-NAS
 
 [![Release](https://img.shields.io/github/v/release/puqcloud/puq-nas?include_prereleases&label=Release&color=0077e6)](https://github.com/puqcloud/puq-nas/releases/latest)
-[![Boot USB](https://img.shields.io/badge/Boot%20USB-v0.2.0-0ea5e9.svg)](https://github.com/puqcloud/puq-nas/releases/latest)
+[![Boot USB](https://img.shields.io/badge/Boot%20USB-v0.3.0-0ea5e9.svg)](https://github.com/puqcloud/puq-nas/releases/latest)
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 [![OS: Debian 13 Trixie](https://img.shields.io/badge/OS-Debian%2013%20Trixie%20%7C%20linux%2Famd64-A81D33.svg?logo=debian&logoColor=white)](https://www.debian.org/)
 [![Backend: Go 1.23 stdlib](https://img.shields.io/badge/Backend-Go%201.23%20(stdlib--only)-00ADD8.svg?logo=go&logoColor=white)](https://go.dev/)
@@ -98,7 +100,7 @@ Whether you are a developer building a NAS integration or using an AI coding age
 | **Base OS & Boot** | Debian 13 (`trixie` `main`), Linux Kernel `6.12 LTS`, GRUB2 (UEFI + Legacy BIOS), Read-Only `PUQBOOT` USB + `kexec`, `zstd` SquashFS + `tmpfs` `OverlayFS`, dual `slot-a` / `slot-b` A/B system partitions on `md0` |
 | **Cryptography & Updates** | `LUKS2` (`cryptsetup`), per-boot ephemeral encrypted swap (`md1`), Ed25519-signed release manifests, `SHA-256` verification, RFC 6238 `TOTP` 2FA, `PUQ-NAS Local CA` + TLS 1.2/1.3 |
 | **Storage Stack** | `mdadm` (`PUQ-HR1`, `PUQ-HR2`, `RAID 0/1/5/6/10`), `LVM2` (`dm-cache` `smq` RO/RW SSD Cache + 128 MiB HA reserve), `Btrfs` (subvolumes, `qgroup` quotas, `FICLONE` Fast Clone, `FIDEDUPERANGE` block deduplication, scrub/balance) |
-| **Backend Control Plane** | **Go 1.23 (100% standard library — zero external Go module dependencies, `CGO_ENABLED=0`)**, 9 supervised daemons under `puqnasd` over Unix Domain Sockets (`SO_PEERCRED`), SSE event hub, and `puqctl` CLI/TUI |
+| **Backend Control Plane** | **Go 1.23 (100% standard library — zero external Go module dependencies, `CGO_ENABLED=0`)**, 10 supervised daemons under `puqnasd` over Unix Domain Sockets (`SO_PEERCRED`), SSE event hub, and `puqctl` CLI/TUI |
 | **Web Desktop SPA** | Vue 3 (Composition API), TypeScript, Tailwind CSS, Vite, `xterm.js` (`NAS Web Shell` & container consoles), embedded via `go:embed` |
 | **Containers & File Protocols** | Docker Engine (`docker.io` + Compose v2 + NVIDIA/VA-API Docker CDI + NOCOW `Quota Volumes`), `Samba` (`vfs_btrfs`, `WS-Discovery`, `mDNS`), Kernel `NFSv3/v4.1/v4.2`, `FTP/FTPS`, `SFTP`, `rsync`, `nftables` |
 
@@ -111,7 +113,7 @@ PUQ-NAS is built as a **100% original Clean-Room implementation** under **GNU GP
 ### Encryption, Boot & System Security
 - **Mandatory `LUKS2` Encryption:** All data volumes, configuration vault (`vault.luks`), and ephemeral swap (`md1`).
 - **Read-Only OS + A/B Slots:** Dual `slot-a` / `slot-b` atomic OS updates with boot-attempt tracking, pending-update cancellation, and automatic rollback.
-- **Read-Only Boot USB (`0.2.0`, `kexec`):** Boots the kernel/initrd from `md0` while keeping the USB stick strictly read-only, with manifest-driven version checks, combined online `Boot USB + OS` updates, and live chunked flash progress.
+- **Read-Only Boot USB (`0.3.0`, `kexec`):** Boots the kernel/initrd from `md0` while keeping the USB stick strictly read-only, with enterprise SAS/RAID HBA early-boot drivers (`megaraid_sas`, `mpt3sas`, `smartpqi`, `hpsa`, `aacraid`), embedded CA root certificates, manifest-driven version checks, combined online `Boot USB + OS` updates, and live chunked flash progress.
 - **Online Updates (Manual Only):** GitHub Releases integration with `ETag` polling, Ed25519 signature verification, `SHA-256` verification, resumable `HTTP Range` downloads, 3x/day staggered checks, and online Installer support.
 - **Access Hardening:** RFC 6238 `TOTP` 2FA with replay protection (`lastUsedStep`), fine-grained RBAC (`Allow`/`Deny` per app and endpoint), `nftables` Firewall profiles, `Auto-Block`, `DoS Protection`, session rotation & revocation on password change/reset, strict config input validation, and SSH key management (`root` key-only + per-user keys).
 
@@ -130,6 +132,8 @@ PUQ-NAS is built as a **100% original Clean-Room implementation** under **GNU GP
 ### Apps, Containers & Hardware
 - **Always-On Docker Engine & Compose-First Container Manager:** Continuous `dockerd` supervisor (`NOCOW` BoltDB, `nf_conntrack_netlink`, 45s graceful shutdown), multi-source project import (`Files` / `Archive` / `NAS Folder` / `Paste YAML`), canonical `<project>_<service>` naming, unified Container Detail view with sparklines & healthchecks, Visual Compose Editor, Quick Host Mounts, graphical Docker networks, interactive `xterm.js` container terminals, `Container Task Monitor`, and NOCOW `Quota Volumes` (`Save Folder`, sparse move, `Mount`/`Unmount`, `Locate .img`, `Import Existing Disk`, and cron `fstrim`).
 - **Docker-Isolated `PUQ Apps` & `App Center`:** Unprivileged containers behind an authenticated reverse proxy with theme-aware startup/retry UX, remote `index.json` catalogs, custom Package Sources, one-click & scheduled updates, unified `EULA`/Licenses ledger, strict RBAC, Taskbar Tray API, and image pruning.
+- **KVM/QEMU Virtual Machine Manager (`puqnas-vm`):** Single-node hypervisor with `OVMF` UEFI (branded boot splash + `swtpm` TPM 2.0) and `SeaBIOS`, `noVNC` + `xterm.js` serial consoles, standalone `VM Detail` windows, live QMP hotplug & throttling, live `drive-mirror` disk/config migration (`local_btrfs`, NAS `folder`, `NFS`, backup repositories), full cloning, live RAM snapshots, pure-Go `.vma.zst`/`OVA` import & backup with `.protected` locks, `Cloud-Init`, `nftables` VM firewall, and `puqctl vm` CLI.
+- **Thermal, IPMI/BMC & Zone-Based Fan Control (`Hardware & Power`):** `lm-sensors`, `ipmitool`, CPU/RAPL, motherboard, GPU, and zero-wake `drivetemp`/`smartctl -n standby` drive telemetry; `Thermal & Sensors` widget and historical charts with configurable alarms; interactive SVG fan curve editor with 4-stage acoustic smoother (`hwmon-pwm`, Dell/Supermicro/ASRock IPMI, read-only), Dry-Run simulator, `Fail-Safe` hardware `AUTO` restoration, `Wake on LAN`, RAID-aware `HDD Hibernation`, and `Chassis LEDs`.
 - **Interactive Host & CLI Access:** Browser-based `NAS Web Shell` (`xterm.js`) over HTTPS `:3035` (per-user RBAC + `sudo`) and local `puqctl` CLI/TUI over `/run/puqnas/puqctl.sock` (`SO_PEERCRED` auth, SSE `--watch`, Bash completion).
 - **Driver Manager & Multi-GPU Telemetry:** Optional kernel modules, NVIDIA/Intel/AMD GPU packages, offline `.puqdrv` archives, and Docker CDI spec generation (`/var/run/cdi/`).
 - **Device Manager & Kernel Tuning:** Live PCI/USB/Storage/CPU tree (`sysfs`) and hardware-adaptive kernel tuning profiles (`vm.max_map_count = 1048576` alignment & live drift check).
@@ -143,7 +147,7 @@ PUQ-NAS is built as a **100% original Clean-Room implementation** under **GNU GP
 
 ## Architecture & Repository Layout
 
-- `cmd/` — Isolated Go daemons (`puqnasd` supervisor, `puqnas-gateway`, `puqnas-system`, `puqnas-storage`, `puqnas-storage-maint`, `puqnas-files`, `puqnas-logs`, `puqnas-jobs`, `puqnas-monitor`, `puqnas-apps`, `puqnas-installer`, `puqnas-usb`, `puqnas-core`, `puqctl`)
+- `cmd/` — Isolated Go daemons (`puqnasd` supervisor, `puqnas-gateway`, `puqnas-system`, `puqnas-storage`, `puqnas-jobs`, `puqnas-monitor`, `puqnas-apps`, `puqnas-vm`, `puqnas-core`, `puqnas-installer`, `puqnas-usb`, `puqctl`)
 - `internal/` — Go packages (**Go standard library only** — zero third-party Go module dependencies)
 - `web/` — Vue 3 + TypeScript + Tailwind CSS Web Desktop SPA (embedded into Go binaries)
 - `build/` — Rootless Read-Only Boot USB (`boot-usb/`) and Debian `trixie` SquashFS OS (`rootfs/`) builders

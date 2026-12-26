@@ -357,10 +357,16 @@ func (s *Store) dispatchExternal(item Notification, levelLabel string) {
 		hostname = "puq-nas"
 	}
 
-	if cfg.Email.SenderEnabled && strings.TrimSpace(cfg.Email.SMTPServer) != "" {
+	skipEmail := item.Metadata != nil && item.Metadata["notify_email"] == "false"
+	forceEmail := item.Metadata != nil && item.Metadata["notify_email"] == "true"
+	if !skipEmail && cfg.Email.SenderEnabled && strings.TrimSpace(cfg.Email.SMTPServer) != "" {
 		var rcpts []string
 		for _, prof := range cfg.Email.Recipients {
 			if !prof.Enabled || strings.TrimSpace(prof.Email) == "" {
+				continue
+			}
+			if forceEmail {
+				rcpts = append(rcpts, prof.Email)
 				continue
 			}
 			if rule, ok := rulesByID[prof.RuleID]; ok && ruleMatchesEvent(rule, item.EventKey, levelLabel) {

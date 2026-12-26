@@ -156,6 +156,20 @@ func (c *SystemClient) MasterKey() (string, bool) {
 	return payload.MasterKey, true
 }
 
+func extractRemoteErrorMessage(raw []byte, statusCode int) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return http.StatusText(statusCode)
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) == nil && strings.TrimSpace(payload.Error) != "" {
+		return strings.TrimSpace(payload.Error)
+	}
+	return trimmed
+}
+
 // ReadVaultFile reads config-enc/<relPath> via puqnas-system.
 func (c *SystemClient) ReadVaultFile(relPath string) ([]byte, error) {
 	target := "http://unix/internal/v1/vault/file?path=" + url.QueryEscape(relPath)
@@ -173,7 +187,7 @@ func (c *SystemClient) ReadVaultFile(relPath string) ([]byte, error) {
 	}
 	if res.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 8*1024))
-		return nil, fmt.Errorf("remote vault read %s HTTP %d: %s", relPath, res.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("remote vault read %s HTTP %d: %s", relPath, res.StatusCode, extractRemoteErrorMessage(raw, res.StatusCode))
 	}
 	return io.ReadAll(io.LimitReader(res.Body, 16<<20))
 }
@@ -193,11 +207,41 @@ func (c *SystemClient) WriteVaultFile(relPath string, data []byte) error {
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent {
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 8*1024))
-		msg := strings.TrimSpace(string(raw))
-		if msg == "" {
-			msg = http.StatusText(res.StatusCode)
+		return errors.New(extractRemoteErrorMessage(raw, res.StatusCode))
+	}
+	return nil
+}
+
+// WriteVaultFiles atomically writes multiple config-enc/<relPath> files in a single vault.luks mount cycle.
+func (c *SystemClient) WriteVaultFiles(files map[string][]byte) error {
+	if len(files) == 0 {
+		return nil
+	}
+	body, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPut, "http://unix/internal/v1/vault/files", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNotFound {
+		for k, v := range files {
+			if werr := c.WriteVaultFile(k, v); werr != nil {
+				return werr
+			}
 		}
-		return errors.New(msg)
+		return nil
+	}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 8*1024))
+		return errors.New(extractRemoteErrorMessage(raw, res.StatusCode))
 	}
 	return nil
 }

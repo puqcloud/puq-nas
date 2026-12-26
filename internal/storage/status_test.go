@@ -76,9 +76,17 @@ func TestVolumeDisplayState(t *testing.T) {
 	}
 	degraded := base
 	degraded.PoolHealthStatus = "degraded"
+	if got := volumeDisplayState(degraded); got != StateHealthy {
+		t.Fatalf("expected mounted volume on degraded pool to stay healthy, got %q", got)
+	}
 	degraded.ActiveJob = &PoolJobStatus{Operation: "replace", Busy: true}
 	if got := volumeDisplayState(degraded); got != StateReplacing {
 		t.Fatalf("expected replacing volume during degraded pool, got %q", got)
+	}
+	crashed := base
+	crashed.PoolHealthStatus = "crashed"
+	if got := volumeDisplayState(crashed); got != StateCritical {
+		t.Fatalf("expected critical state for crashed pool, got %q", got)
 	}
 }
 

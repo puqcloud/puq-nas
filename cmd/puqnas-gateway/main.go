@@ -37,6 +37,7 @@ func main() {
 	jobsSock := flag.String("jobs-sock", "/run/puqnas/sockets/jobs.sock", "Jobs service Unix socket path")
 	monitorSock := flag.String("monitor-sock", "/run/puqnas/sockets/monitor.sock", "Monitor service Unix socket path")
 	appsSock := flag.String("apps-sock", "/run/puqnas/sockets/apps.sock", "Apps service Unix socket path")
+	vmSock := flag.String("vm-sock", "/run/puqnas/sockets/vm.sock", "Virtual Machine service Unix socket path")
 	supervisorSock := flag.String("supervisor-sock", supervisor.DefaultSupervisorSocket, "Supervisor Unix socket path")
 	cliSock := flag.String("cli-sock", "/run/puqnas/puqctl.sock", "Local CLI Unix socket path (SO_PEERCRED)")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
@@ -70,6 +71,7 @@ func main() {
 		JobsSock:         *jobsSock,
 		MonitorSock:    *monitorSock,
 		AppsSock:       *appsSock,
+		VMSock:         *vmSock,
 		SupervisorSock: *supervisorSock,
 		GatewaySock:    *sock,
 		CLISock:        *cliSock,

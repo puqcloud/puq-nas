@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   KeyRound,
@@ -43,6 +44,7 @@ const APP_LABELS: Record<string, string> = {
   control_panel: 'Control Panel',
   app_center: 'App Center',
   container_manager: 'Container Manager',
+  virtual_machine_manager: 'Virtual Machine Manager',
   smb: 'SMB (Windows File Service)',
   sftp: 'SFTP (SSH File Transfer)',
   ftp: 'FTP / FTPS',
@@ -99,6 +101,12 @@ const initialized = ref(false)
 const err = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Users & Groups')
+    notice.value = null
+  }
+})
 const userFilter = ref('')
 const groupFilter = ref('')
 const selectedUsername = ref<string | null>(null)
@@ -850,11 +858,16 @@ async function executeDeleteConfirm() {
     const res = await fetch(url, { method: 'DELETE' })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    if (modal.kind === 'user' && selectedUsername.value === modal.name) selectedUsername.value = null
-    if (modal.kind === 'group' && selectedGroupName.value === modal.name) selectedGroupName.value = null
+    if (modal.kind === 'user') {
+      users.value = users.value.filter((u) => u.username !== modal.name)
+      if (selectedUsername.value === modal.name) selectedUsername.value = null
+    } else {
+      groups.value = groups.value.filter((g) => g.name !== modal.name)
+      if (selectedGroupName.value === modal.name) selectedGroupName.value = null
+    }
     notice.value = `Deleted ${modal.kind} "${modal.name}".`
     confirmDelete.value = null
-    await loadAll()
+    void loadAll()
   } catch (e) {
     modalErr.value = e instanceof Error ? e.message : `Failed to delete ${modal.kind}`
   } finally {
@@ -978,9 +991,6 @@ onBeforeUnmount(() => {
     </div>
 
     <InlineErrorAlert :message="err" />
-    <div v-if="notice" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-      {{ notice }}
-    </div>
 
     <!-- TAB 1: USER (ref-023: no Export / no Delegate) -->
     <template v-if="activeTab === 'user'">

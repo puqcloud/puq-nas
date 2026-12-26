@@ -8,12 +8,12 @@ import {
   FolderKanban,
   HardDrive,
   Layers,
-  Loader2,
   RefreshCw,
   Scissors,
   Upload,
   XCircle,
 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
 import type { ClientImageImportItem, CMTaskItem } from '../desktop/types'
 import type { DockerTaskFilterTab } from '../desktop/useDockerTaskStore'
 
@@ -233,7 +233,7 @@ const hasCompleted = computed(
         :disabled="!hasCompleted || clearingBusy"
         @click="triggerClearCompleted"
       >
-        <Loader2 v-if="clearingBusy" class="h-3 w-3 animate-spin" />
+        <PuqLoader variant="spinner" v-if="clearingBusy" class="h-3 w-3" />
         <span>{{ clearingBusy ? 'Clearing...' : 'Clear completed items' }}</span>
       </button>
     </div>
@@ -291,12 +291,15 @@ const hasCompleted = computed(
             <XCircle class="h-3.5 w-3.5" />
           </button>
         </div>
-        <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--puq-bg-muted);">
-          <div
-            class="h-full transition-all duration-150"
-            :class="im.status === 'failed' ? 'bg-rose-500' : im.status === 'completed' ? 'bg-emerald-500' : 'bg-sky-500'"
-            :style="{ width: `${Math.min(100, Math.max(0, im.percent)).toFixed(1)}%` }"
-          />
+        <div class="mt-2 flex items-center gap-2">
+          <PuqLoader v-if="im.status === 'uploading'" variant="wave" class="h-4 w-4" />
+          <div class="h-1.5 flex-1 overflow-hidden rounded-full" style="background-color: var(--puq-bg-muted);">
+            <div
+              class="h-full transition-all duration-150"
+              :class="im.status === 'failed' ? 'bg-rose-500' : im.status === 'completed' ? 'bg-emerald-500' : 'bg-sky-500'"
+              :style="{ width: `${Math.min(100, Math.max(0, im.percent)).toFixed(1)}%` }"
+            />
+          </div>
         </div>
         <div class="mt-1.5 flex items-center justify-between text-[11px]" style="color: var(--puq-text-muted);">
           <span>{{ formatBytes(im.loadedBytes) }} / {{ formatBytes(im.sizeBytes) }}</span>
@@ -320,7 +323,7 @@ const hasCompleted = computed(
         <div class="flex items-start justify-between gap-2">
           <div class="flex min-w-0 flex-1 items-start gap-2.5">
             <div class="mt-0.5 rounded-lg p-1.5 text-sky-500" style="background-color: var(--puq-bg-muted);">
-              <Loader2 v-if="task.status === 'running' && task.percent === 0" class="h-4 w-4 animate-spin" />
+              <PuqLoader variant="spinner" v-if="task.status === 'running' && task.percent === 0" class="h-4 w-4" />
               <component :is="taskIcon(task.kind)" v-else class="h-4 w-4" />
             </div>
             <div class="min-w-0 flex-1">
@@ -372,7 +375,7 @@ const hasCompleted = computed(
               class="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-rose-500 transition hover:bg-rose-500/15 cursor-pointer disabled:opacity-50"
               @click="triggerTaskAction('cancel-task', task.id)"
             >
-              <Loader2 v-if="busyIds[task.id]" class="h-3 w-3 animate-spin" />
+              <PuqLoader variant="spinner" v-if="busyIds[task.id]" class="h-3 w-3" />
               <span>{{ busyIds[task.id] ? 'Cancelling...' : 'Cancel' }}</span>
             </button>
             <button
@@ -384,32 +387,35 @@ const hasCompleted = computed(
               title="Remove"
               @click="triggerTaskAction('remove-task', task.id)"
             >
-              <Loader2 v-if="busyIds[task.id]" class="h-3.5 w-3.5 animate-spin" />
+              <PuqLoader variant="spinner" v-if="busyIds[task.id]" class="h-3.5 w-3.5" />
               <XCircle v-else class="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
 
-        <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--puq-bg-muted);">
-          <div
-            class="h-full transition-all duration-200"
-            :class="
-              task.status === 'failed'
-                ? 'bg-rose-500'
-                : task.status === 'completed'
-                  ? 'bg-emerald-500'
-                  : task.status === 'cancelled'
-                    ? 'bg-amber-500'
-                    : task.percent === 0
-                      ? 'w-1/2 bg-sky-500 animate-pulse'
-                      : 'bg-sky-500'
-            "
-            :style="
-              task.status === 'running' && task.percent === 0
-                ? undefined
-                : { width: `${Math.min(100, Math.max(0, task.percent)).toFixed(1)}%` }
-            "
-          />
+        <div class="mt-2 flex items-center gap-2">
+          <PuqLoader v-if="task.status === 'running' || task.status === 'queued'" variant="wave" class="h-4 w-4" />
+          <div class="h-1.5 flex-1 overflow-hidden rounded-full" style="background-color: var(--puq-bg-muted);">
+            <div
+              class="h-full transition-all duration-200"
+              :class="
+                task.status === 'failed'
+                  ? 'bg-rose-500'
+                  : task.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : task.status === 'cancelled'
+                      ? 'bg-amber-500'
+                      : task.percent === 0
+                        ? 'w-1/2 bg-sky-500 animate-pulse'
+                        : 'bg-sky-500'
+              "
+              :style="
+                task.status === 'running' && task.percent === 0
+                  ? undefined
+                  : { width: `${Math.min(100, Math.max(0, task.percent)).toFixed(1)}%` }
+              "
+            />
+          </div>
         </div>
 
         <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]" style="color: var(--puq-text-muted);">

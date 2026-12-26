@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   Box,
@@ -48,6 +49,12 @@ const refreshing = ref(false)
 const rescanning = ref(false)
 const errMsg = ref<string | null>(null)
 const noticeMsg = ref<string | null>(null)
+watch(noticeMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Device Manager')
+    noticeMsg.value = null
+  }
+})
 
 const searchQuery = ref('')
 const onlyProblems = ref(false)
@@ -457,16 +464,6 @@ onMounted(() => {
     </div>
 
     <InlineErrorAlert v-if="errMsg" :message="errMsg" />
-
-    <div
-      v-if="noticeMsg"
-      class="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300"
-    >
-      <span>{{ noticeMsg }}</span>
-      <button type="button" class="text-emerald-300/80 hover:text-emerald-200" @click="noticeMsg = null">
-        <X class="w-3.5 h-3.5" />
-      </button>
-    </div>
 
     <!-- Filter & Tree Controls -->
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/50 p-3">

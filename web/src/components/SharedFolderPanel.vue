@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   ChevronDown,
   ChevronRight,
@@ -34,6 +35,12 @@ const actionBusy = ref(false)
 const err = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Shared Folders')
+    notice.value = null
+  }
+})
 
 const filterText = ref('')
 const selectedId = ref<string | null>(null)
@@ -120,7 +127,7 @@ const filteredFolders = computed(() => {
 
 const healthyMountedVolumes = computed(() =>
   (storageOv.value?.volumes || []).filter(
-    (v) => v.mounted && v.pool_health_status !== 'degraded' && v.pool_health_status !== 'crashed',
+    (v) => v.mounted && v.pool_health_status !== 'crashed',
   ),
 )
 
@@ -508,11 +515,12 @@ async function confirmDeleteFolder() {
     })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    folders.value = folders.value.filter((f) => f.id !== modal.folder.id)
     if (selectedId.value === modal.folder.id) selectedId.value = null
     if (expandedId.value === modal.folder.id) expandedId.value = null
     notice.value = `Deleted shared folder "${modal.folder.name}".`
     deleteModal.value = null
-    await loadAll()
+    void loadAll()
   } catch (e) {
     modalErr.value = e instanceof Error ? e.message : 'Failed to delete shared folder'
   } finally {
@@ -566,9 +574,6 @@ onMounted(() => {
     </div>
 
     <InlineErrorAlert :message="err" />
-    <div v-if="notice" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-      {{ notice }}
-    </div>
 
     <!-- Toolbar (ref-005, no Hybrid Share / no Encryption button) -->
     <div class="flex flex-wrap items-center justify-between gap-2">

@@ -231,7 +231,7 @@ func (m *Manager) CreateSharedFolder(req CreateSharedFolderRequest) (SharedFolde
 	if !vol.Mounted {
 		return SharedFolderView{}, fmt.Errorf("volume %q is locked or not mounted", vol.Name)
 	}
-	if vol.PoolHealthStatus == "degraded" || vol.PoolHealthStatus == "crashed" {
+	if vol.PoolHealthStatus == "crashed" {
 		return SharedFolderView{}, fmt.Errorf("volume %q pool health is %s", vol.Name, vol.PoolHealthStatus)
 	}
 
@@ -1194,8 +1194,8 @@ func (m *Manager) projectSharedFolderViews(records []SharedFolderRecord, vols []
 			view.MountPath = v.MountPath
 			if !v.Mounted {
 				view.Status = "locked"
-			} else if v.PoolHealthStatus == "degraded" || v.PoolHealthStatus == "crashed" {
-				view.Status = "degraded"
+			} else if v.PoolHealthStatus == "crashed" {
+				view.Status = "crashed"
 			} else if _, err := os.Stat(r.SubvolumePath); os.IsNotExist(err) {
 				view.Status = "missing"
 			} else {

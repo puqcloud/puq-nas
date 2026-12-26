@@ -53,6 +53,7 @@ type NetworkInterfaceConfig struct {
 	MTU               int      `json:"mtu,omitempty"`
 	VLANEnabled       bool     `json:"vlan_enabled,omitempty"`
 	VLANID            int      `json:"vlan_id,omitempty"`
+	VLANFiltering     bool     `json:"vlan_filtering,omitempty"`
 	IPv6Mode          string   `json:"ipv6_mode,omitempty"` // off | auto | manual
 	IPv6Address       string   `json:"ipv6_address,omitempty"`
 	IPv6PrefixLen     int      `json:"ipv6_prefix_len,omitempty"`
@@ -307,9 +308,7 @@ func ValidateNetworkConfig(in NetworkConfig) (NetworkConfig, error) {
 			}
 		case "bridge":
 			iface.Kind = "bridge"
-			if len(iface.Slaves) < 1 {
-				return cfg, fmt.Errorf("bridge interface %q requires at least 1 member port", iface.Name)
-			}
+			// Bridges may have 0 physical member ports (internal L2 VM bridge) or >=1 NIC/bond ports.
 		default:
 			return cfg, fmt.Errorf("unsupported interface kind %q", iface.Kind)
 		}
@@ -317,6 +316,8 @@ func ValidateNetworkConfig(in NetworkConfig) (NetworkConfig, error) {
 		switch strings.ToLower(strings.TrimSpace(iface.IPv4Mode)) {
 		case "", "dhcp":
 			iface.IPv4Mode = "dhcp"
+		case "none":
+			iface.IPv4Mode = "none"
 		case "manual":
 			iface.IPv4Mode = "manual"
 			if !isValidIPv4(iface.IPv4Address) {
@@ -369,6 +370,54 @@ func ValidateNetworkConfig(in NetworkConfig) (NetworkConfig, error) {
 			}
 		default:
 			return cfg, fmt.Errorf("invalid IPv6 mode %q on %s", iface.IPv6Mode, iface.Name)
+		}
+	}
+
+	// Promote default gateway from enslaved member ports to their parent bridge/bond,
+	// normalize enslaved member ports to ipv4_mode="none" (unless VLAN subinterface is active),
+	// or auto-select a manual interface with a configured gateway when DefaultGatewayInterface is empty.
+	slaveToMaster := buildSlaveMasterMap(cfg.Interfaces)
+	ifaceByName := make(map[string]*NetworkInterfaceConfig, len(cfg.Interfaces))
+	for i := range cfg.Interfaces {
+		ifaceByName[cfg.Interfaces[i].Name] = &cfg.Interfaces[i]
+		if master := slaveToMaster[cfg.Interfaces[i].Name]; master != "" && !cfg.Interfaces[i].VLANEnabled {
+			cfg.Interfaces[i].IPv4Mode = "none"
+			cfg.Interfaces[i].IPv4Address = ""
+			cfg.Interfaces[i].IPv4Netmask = ""
+			cfg.Interfaces[i].IPv4Gateway = ""
+			cfg.Interfaces[i].IPv4DNS = ""
+			cfg.Interfaces[i].SetDefaultGateway = false
+		}
+	}
+	if cfg.DefaultGatewayInterface != "" {
+		if master, ok := slaveToMaster[cfg.DefaultGatewayInterface]; ok {
+			if mIface := ifaceByName[master]; mIface != nil && mIface.IPv4Mode != "none" {
+				cfg.DefaultGatewayInterface = master
+				mIface.SetDefaultGateway = true
+			} else {
+				cfg.DefaultGatewayInterface = ""
+			}
+		} else if curIface := ifaceByName[cfg.DefaultGatewayInterface]; curIface != nil && curIface.IPv4Mode == "none" {
+			cfg.DefaultGatewayInterface = ""
+		}
+	}
+	if cfg.DefaultGatewayInterface == "" {
+		for i := range cfg.Interfaces {
+			ic := &cfg.Interfaces[i]
+			if slaveToMaster[ic.Name] == "" && ic.SetDefaultGateway && ic.IPv4Mode != "none" {
+				cfg.DefaultGatewayInterface = ic.Name
+				break
+			}
+		}
+	}
+	if cfg.DefaultGatewayInterface == "" {
+		for i := range cfg.Interfaces {
+			ic := &cfg.Interfaces[i]
+			if slaveToMaster[ic.Name] == "" && ic.IPv4Mode == "manual" && strings.TrimSpace(ic.IPv4Gateway) != "" {
+				cfg.DefaultGatewayInterface = ic.Name
+				ic.SetDefaultGateway = true
+				break
+			}
 		}
 	}
 
@@ -467,6 +516,7 @@ func collectLiveInterfaces(cfg NetworkConfig) ([]LiveInterfaceInfo, []system.Rou
 	for _, c := range cfg.Interfaces {
 		cfgMap[c.Name] = c
 	}
+	slaveToMaster := buildSlaveMasterMap(cfg.Interfaces)
 
 	out := make([]LiveInterfaceInfo, 0, len(ifaces))
 	seen := make(map[string]bool, len(ifaces))
@@ -521,17 +571,22 @@ func collectLiveInterfaces(cfg NetworkConfig) ([]LiveInterfaceInfo, []system.Rou
 
 		kind := detectKernelInterfaceKind(iface.Name)
 		liveSlaves, liveBondMode := readLiveVirtualDetails(iface.Name, kind)
+		isEnslaved := slaveToMaster[iface.Name] != "" || readSysNetFile(iface.Name, "master") != ""
 		c, hasCfg := cfgMap[iface.Name]
 		if !hasCfg {
+			ipv4Mode := "dhcp"
+			if isEnslaved {
+				ipv4Mode = "none"
+			}
 			c = NetworkInterfaceConfig{
 				Name:              iface.Name,
 				Kind:              kind,
 				BondMode:          liveBondMode,
 				Slaves:            liveSlaves,
-				IPv4Mode:          "dhcp",
+				IPv4Mode:          ipv4Mode,
 				MTU:               iface.MTU,
 				IPv6Mode:          "off",
-				SetDefaultGateway: iface.Name == defDev,
+				SetDefaultGateway: !isEnslaved && iface.Name == defDev,
 			}
 		} else {
 			if c.Kind == "" || (c.Kind == "physical" && (kind == "bond" || kind == "bridge")) {
@@ -542,6 +597,10 @@ func collectLiveInterfaces(cfg NetworkConfig) ([]LiveInterfaceInfo, []system.Rou
 			}
 			if len(c.Slaves) == 0 && len(liveSlaves) > 0 {
 				c.Slaves = liveSlaves
+			}
+			if isEnslaved && !c.VLANEnabled {
+				c.IPv4Mode = "none"
+				c.SetDefaultGateway = false
 			}
 		}
 		out = append(out, LiveInterfaceInfo{
@@ -597,15 +656,26 @@ func readLiveVirtualDetails(name, kind string) ([]string, string) {
 			}
 		}
 	case "bridge":
-		entries, err := os.ReadDir(filepath.Join("/sys/class/net", name, "brif"))
-		if err == nil {
-			for _, e := range entries {
-				slaves = append(slaves, e.Name())
-			}
-			slices.Sort(slaves)
-		}
+		slaves = readBridgeUplinkPorts(name, "/sys")
 	}
 	return slaves, bondMode
+}
+
+func readBridgeUplinkPorts(name, sysRoot string) []string {
+	entries, err := os.ReadDir(filepath.Join(sysRoot, "class", "net", name, "brif"))
+	if err != nil {
+		return nil
+	}
+	var slaves []string
+	for _, e := range entries {
+		port := strings.TrimSpace(e.Name())
+		if port == "" || system.IsInternalContainerInterface(port, sysRoot) {
+			continue
+		}
+		slaves = append(slaves, port)
+	}
+	slices.Sort(slaves)
+	return slaves
 }
 
 // DeleteVirtualInterface deletes a kernel bond or bridge interface and removes it from persisted network-config.json.
@@ -721,12 +791,25 @@ func (m *Manager) ApplyNetworkConfig(raw NetworkConfig, requireConfirm bool) (Ne
 		delay = defaultNetRollbackTimeout
 	}
 	applier := m.applyNetworkHook
+	delHook := m.deleteIfaceHook
 	m.mu.Unlock()
 
+	if applier == nil && len(cfg.Interfaces) > 0 && len(prevCfg.Interfaces) == 0 {
+		liveIfaces, _, _, _, _ := collectLiveInterfaces(prevCfg)
+		for _, li := range liveIfaces {
+			prevCfg.Interfaces = append(prevCfg.Interfaces, li.Config)
+		}
+	}
+
+	teardownRemovedVirtualInterfaces(prevCfg, cfg, delHook)
 	if err := m.runNetworkApplier(applier, cfg); err != nil {
 		// Attempt immediate restore on apply error.
+		teardownRemovedVirtualInterfaces(cfg, prevCfg, delHook)
 		_ = m.runNetworkApplier(applier, prevCfg)
 		return NetworkApplyResult{}, err
+	}
+	if applier == nil {
+		go m.applyPersistedHardwarePowerOnUnlock()
 	}
 
 	if !requireConfirm {
@@ -776,6 +859,11 @@ func (m *Manager) ConfirmNetworkConfig(pendingID string) error {
 		return errors.New("system is locked")
 	}
 	if m.pendingNet == nil {
+		pid := strings.TrimSpace(pendingID)
+		if pid != "" && pid == m.lastConfirmedNetID {
+			m.mu.Unlock()
+			return nil
+		}
 		m.mu.Unlock()
 		return errors.New("no pending network confirmation found")
 	}
@@ -786,8 +874,10 @@ func (m *Manager) ConfirmNetworkConfig(pendingID string) error {
 	if m.pendingNet.timer != nil {
 		m.pendingNet.timer.Stop()
 	}
+	confirmedID := m.pendingNet.id
 	cfg := cloneNetworkConfig(m.pendingNet.nextCfg)
 	m.pendingNet = nil
+	m.lastConfirmedNetID = confirmedID
 	m.mu.Unlock()
 
 	return m.persistConfirmedNetwork(cfg)
@@ -812,10 +902,13 @@ func (m *Manager) RollbackNetworkConfig(pendingID string) error {
 		m.pendingNet.timer.Stop()
 	}
 	prev := cloneNetworkConfig(m.pendingNet.prevCfg)
+	next := cloneNetworkConfig(m.pendingNet.nextCfg)
 	m.pendingNet = nil
 	applier := m.applyNetworkHook
+	delHook := m.deleteIfaceHook
 	m.mu.Unlock()
 
+	teardownRemovedVirtualInterfaces(next, prev, delHook)
 	return m.runNetworkApplier(applier, prev)
 }
 
@@ -826,11 +919,14 @@ func (m *Manager) autoRollbackPendingNetwork(pendingID string) {
 		return
 	}
 	prev := cloneNetworkConfig(m.pendingNet.prevCfg)
+	next := cloneNetworkConfig(m.pendingNet.nextCfg)
 	m.pendingNet = nil
 	applier := m.applyNetworkHook
+	delHook := m.deleteIfaceHook
 	m.mu.Unlock()
 
 	log.Printf("puqnas-system: network confirm deadline expired (%s); reverting to previous working network config", pendingID)
+	teardownRemovedVirtualInterfaces(next, prev, delHook)
 	if err := m.runNetworkApplier(applier, prev); err != nil {
 		log.Printf("puqnas-system: network auto-rollback error (%v); triggering DHCP fallback", err)
 		_ = runDHCPFallback()
@@ -897,6 +993,79 @@ func (m *Manager) runNetworkApplier(hook func(NetworkConfig) error, cfg NetworkC
 	return applyNetworkToOS(cfg)
 }
 
+func teardownRemovedVirtualInterfaces(fromCfg, toCfg NetworkConfig, delHook func(string) error) {
+	keep := make(map[string]NetworkInterfaceConfig, len(toCfg.Interfaces))
+	for _, c := range toCfg.Interfaces {
+		keep[c.Name] = c
+	}
+
+	// Tear down 802.1Q VLAN subinterfaces that were disabled or removed.
+	if delHook == nil {
+		for _, fc := range fromCfg.Interfaces {
+			if fc.VLANEnabled && fc.VLANID > 0 {
+				tc, ok := keep[fc.Name]
+				if !ok || !tc.VLANEnabled || tc.VLANID != fc.VLANID {
+					vlanDev := fmt.Sprintf("%s.%d", fc.Name, fc.VLANID)
+					stopUDHCPC(vlanDev)
+					_ = exec.Command("ip", "link", "set", "dev", vlanDev, "down").Run()
+					_ = exec.Command("ip", "link", "del", "dev", vlanDev).Run()
+				}
+			}
+		}
+	}
+
+	type virtTarget struct {
+		name string
+		kind string
+	}
+	seen := make(map[string]bool)
+	var toDelete []virtTarget
+	for _, fc := range fromCfg.Interfaces {
+		if fc.Kind != "bridge" && fc.Kind != "bond" {
+			continue
+		}
+		if _, ok := keep[fc.Name]; !ok && !seen[fc.Name] {
+			seen[fc.Name] = true
+			toDelete = append(toDelete, virtTarget{name: fc.Name, kind: fc.Kind})
+		}
+	}
+	if delHook == nil && len(toCfg.Interfaces) > 0 {
+		ifaces, _, _, _, _ := collectLiveInterfaces(fromCfg)
+		for _, li := range ifaces {
+			if li.Kind != "bridge" && li.Kind != "bond" {
+				continue
+			}
+			if _, ok := keep[li.Name]; !ok && !seen[li.Name] {
+				seen[li.Name] = true
+				toDelete = append(toDelete, virtTarget{name: li.Name, kind: li.Kind})
+			}
+		}
+	}
+
+	// Delete bridges first, then bonds.
+	for _, passKind := range []string{"bridge", "bond"} {
+		for _, vt := range toDelete {
+			if vt.kind != passKind {
+				continue
+			}
+			if delHook != nil {
+				_ = delHook(vt.name)
+				continue
+			}
+			if _, err := os.Stat(filepath.Join("/sys/class/net", vt.name)); err != nil {
+				continue
+			}
+			stopUDHCPC(vt.name)
+			slaves, _ := readLiveVirtualDetails(vt.name, vt.kind)
+			for _, sl := range slaves {
+				_ = exec.Command("ip", "link", "set", sl, "nomaster").Run()
+			}
+			_ = exec.Command("ip", "link", "set", "dev", vt.name, "down").Run()
+			_ = exec.Command("ip", "link", "del", "dev", vt.name).Run()
+		}
+	}
+}
+
 func formatEtcHosts(hostname string) string {
 	h := strings.TrimSpace(hostname)
 	if h == "" || strings.EqualFold(h, "localhost") {
@@ -935,6 +1104,12 @@ func applyNetworkToOS(cfg NetworkConfig) error {
 	enslavedPorts := collectConfiguredSlavePorts(cfg.Interfaces)
 	ordered := orderInterfacesForOSApply(cfg.Interfaces)
 	dhcpHost := resolveDHCPHostname(cfg.Hostname)
+
+	// Persist active gateway/DNS policy for udhcpc.script so secondary DHCP NICs cannot hijack the default route.
+	if os.Geteuid() == 0 {
+		writeNetworkPolicyEnv(cfg)
+	}
+
 	configuredDevs := make(map[string]bool, len(ordered))
 	for _, iface := range ordered {
 		configuredDevs[iface.Name] = true
@@ -972,7 +1147,105 @@ func applyNetworkToOS(cfg NetworkConfig) error {
 			return fmt.Errorf("apply static route %s: %w (%s)", dst, err, strings.TrimSpace(string(out)))
 		}
 	}
+	if os.Geteuid() == 0 {
+		enforcePrimaryDefaultGateway(cfg)
+		ensureConfiguredBridgesForwarding(cfg.Interfaces)
+	}
 	return nil
+}
+
+func writeNetworkPolicyEnv(cfg NetworkConfig) {
+	manualDNS := "0"
+	if cfg.ManualDNS && strings.TrimSpace(cfg.PreferredDNS) != "" {
+		manualDNS = "1"
+	} else {
+		for _, iface := range cfg.Interfaces {
+			if (iface.Name == cfg.DefaultGatewayInterface || iface.SetDefaultGateway) && strings.TrimSpace(iface.IPv4DNS) != "" {
+				manualDNS = "1"
+				break
+			}
+		}
+	}
+	content := fmt.Sprintf("DEFAULT_GW_IFACE=%q\nMANUAL_DNS=%s\n", strings.TrimSpace(cfg.DefaultGatewayInterface), manualDNS)
+	_ = os.MkdirAll("/run/puqnas", 0o755)
+	_ = os.WriteFile("/run/puqnas/net-policy.env", []byte(content), 0o644)
+}
+
+func enforcePrimaryDefaultGateway(cfg NetworkConfig) {
+	defDev := strings.TrimSpace(cfg.DefaultGatewayInterface)
+	if defDev == "" {
+		return
+	}
+	var defGW string
+	var addrDev string
+	for _, iface := range cfg.Interfaces {
+		if iface.Name == defDev {
+			if iface.IPv4Mode == "manual" && strings.TrimSpace(iface.IPv4Gateway) != "" {
+				defGW = strings.TrimSpace(iface.IPv4Gateway)
+				addrDev = iface.Name
+				if iface.VLANEnabled && iface.VLANID > 0 {
+					addrDev = fmt.Sprintf("%s.%d", iface.Name, iface.VLANID)
+				}
+			}
+			break
+		}
+	}
+	if defGW == "" || addrDev == "" {
+		return
+	}
+	for _, rt := range system.ReadIPv4Routes() {
+		if rt.Destination == "0.0.0.0" && rt.Interface != addrDev {
+			_ = exec.Command("ip", "route", "del", "default", "dev", rt.Interface).Run()
+		}
+	}
+	_ = exec.Command("ip", "route", "replace", "default", "via", defGW, "dev", addrDev).Run()
+}
+
+func buildSlaveMasterMap(ifaces []NetworkInterfaceConfig) map[string]string {
+	out := make(map[string]string)
+	for _, iface := range ifaces {
+		if iface.Kind != "bond" && iface.Kind != "bridge" {
+			continue
+		}
+		for _, slave := range iface.Slaves {
+			s := strings.TrimSpace(slave)
+			if s != "" {
+				out[s] = iface.Name
+			}
+		}
+	}
+	return out
+}
+
+func ensureConfiguredBridgesForwarding(ifaces []NetworkInterfaceConfig) {
+	script := `table bridge puqnas_vm_fwd
+delete table bridge puqnas_vm_fwd
+table bridge puqnas_vm_fwd {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+  }
+}
+`
+	if nftBin, err := exec.LookPath("nft"); err == nil {
+		cmd := exec.Command(nftBin, "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		_ = cmd.Run()
+	}
+	ipt, err := exec.LookPath("iptables")
+	if err != nil {
+		return
+	}
+	for _, iface := range ifaces {
+		if iface.Kind != "bridge" || iface.Name == "" {
+			continue
+		}
+		if exec.Command(ipt, "-C", "DOCKER-USER", "-i", iface.Name, "-j", "ACCEPT").Run() != nil {
+			_ = exec.Command(ipt, "-I", "DOCKER-USER", "1", "-i", iface.Name, "-j", "ACCEPT").Run()
+		}
+		if exec.Command(ipt, "-C", "DOCKER-USER", "-o", iface.Name, "-j", "ACCEPT").Run() != nil {
+			_ = exec.Command(ipt, "-I", "DOCKER-USER", "1", "-o", iface.Name, "-j", "ACCEPT").Run()
+		}
+	}
 }
 
 func collectConfiguredSlavePorts(ifaces []NetworkInterfaceConfig) map[string]bool {
@@ -1041,22 +1314,41 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 		}
 	case "bridge":
 		if _, err := os.Stat(filepath.Join("/sys/class/net", iface.Name)); os.IsNotExist(err) {
-			if out, err := exec.Command("ip", "link", "add", iface.Name, "type", "bridge", "forward_delay", "0").CombinedOutput(); err != nil {
+			if out, err := exec.Command("ip", "link", "add", iface.Name, "type", "bridge", "forward_delay", "0", "stp_state", "0").CombinedOutput(); err != nil {
 				return fmt.Errorf("create bridge %s: %w (%s)", iface.Name, err, strings.TrimSpace(string(out)))
 			}
 		} else {
 			curSlaves, _ := readLiveVirtualDetails(iface.Name, "bridge")
 			for _, old := range curSlaves {
+				if system.IsInternalContainerInterface(old, "/sys") {
+					continue
+				}
 				if !slices.Contains(iface.Slaves, old) {
 					_ = exec.Command("ip", "link", "set", old, "nomaster").Run()
 				}
 			}
+			_ = exec.Command("ip", "link", "set", "dev", iface.Name, "type", "bridge", "forward_delay", "0", "stp_state", "0").Run()
 		}
 		_ = exec.Command("ip", "link", "set", iface.Name, "up").Run()
+		if iface.VLANFiltering {
+			_ = exec.Command("ip", "link", "set", "dev", iface.Name, "type", "bridge", "vlan_filtering", "1").Run()
+			_ = exec.Command("bridge", "vlan", "add", "vid", "1", "dev", iface.Name, "self", "pvid", "untagged").Run()
+		} else {
+			_ = exec.Command("ip", "link", "set", "dev", iface.Name, "type", "bridge", "vlan_filtering", "0").Run()
+		}
 		for _, slave := range iface.Slaves {
 			_ = exec.Command("ip", "-4", "addr", "flush", "dev", slave).Run()
 			_ = exec.Command("ip", "link", "set", slave, "master", iface.Name).Run()
 			_ = exec.Command("ip", "link", "set", slave, "up").Run()
+			if iface.VLANFiltering {
+				_ = exec.Command("bridge", "vlan", "add", "vid", "1", "dev", slave, "pvid", "untagged").Run()
+				_ = exec.Command("bridge", "vlan", "add", "vid", "2-4094", "dev", slave).Run()
+			}
+		}
+		if len(iface.Slaves) > 0 {
+			if mac := readSysNetFile(iface.Slaves[0], "address"); mac != "" && mac != "00:00:00:00:00:00" {
+				_ = exec.Command("ip", "link", "set", "dev", iface.Name, "address", mac).Run()
+			}
 		}
 	}
 
@@ -1068,6 +1360,7 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 	if isEnslaved && !iface.VLANEnabled {
 		stopUDHCPC(targetDev)
 		_ = exec.Command("ip", "-4", "addr", "flush", "dev", targetDev).Run()
+		_ = exec.Command("ip", "route", "del", "default", "dev", targetDev).Run()
 		_ = exec.Command("ip", "link", "set", targetDev, "up").Run()
 		return nil
 	}
@@ -1105,6 +1398,10 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 		if err := startUDHCPC(addrDev, dhcpHost); err != nil {
 			log.Printf("puqnas-system: start udhcpc on %s failed: %v", addrDev, err)
 		}
+	} else if iface.IPv4Mode == "none" {
+		stopUDHCPC(addrDev)
+		_ = exec.Command("ip", "-4", "addr", "flush", "dev", addrDev).Run()
+		_ = exec.Command("ip", "link", "set", addrDev, "up").Run()
 	}
 
 	if iface.IPv6Mode == "manual" && strings.TrimSpace(iface.IPv6Address) != "" {
@@ -1179,7 +1476,33 @@ func startUDHCPC(iface, hostname string) error {
 	go func() {
 		_ = cmd.Wait()
 	}()
+	if os.Geteuid() == 0 {
+		deadline := time.Now().Add(3500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if ifaceHasIPv4(iface) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
 	return nil
+}
+
+func ifaceHasIPv4(name string) bool {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.To4() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func restartActiveUDHCPCForHostname(hostname string, skipDevs map[string]bool) {

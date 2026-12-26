@@ -92,3 +92,15 @@ func TestRemoteManagerUDSClient(t *testing.T) {
 		t.Fatalf("updated ReadVaultFile mismatch: %q err=%v", string(updated), err)
 	}
 }
+
+func TestExtractRemoteErrorMessage(t *testing.T) {
+	if got := extractRemoteErrorMessage([]byte(`{"error":"failed to unlock vault for writing"}`), 400); got != "failed to unlock vault for writing" {
+		t.Fatalf("expected unwrapped error message, got %q", got)
+	}
+	if got := extractRemoteErrorMessage([]byte("plain error text\n"), 500); got != "plain error text" {
+		t.Fatalf("expected plain text trim, got %q", got)
+	}
+	if got := extractRemoteErrorMessage(nil, http.StatusBadRequest); got != http.StatusText(http.StatusBadRequest) {
+		t.Fatalf("expected status text fallback, got %q", got)
+	}
+}

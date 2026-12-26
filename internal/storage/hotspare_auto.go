@@ -5,6 +5,7 @@ package storage
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -149,6 +150,11 @@ func (m *Manager) tryAutoReplace() {
 			if p.HealthStatus == "degraded" && !replaceDegraded {
 				continue
 			}
+			if p.UnassignedMissingDrives > 0 {
+				if m.healIncompletePoolMemberLayers(p.ID) {
+					return
+				}
+			}
 			if p.ActiveJob != nil && p.ActiveJob.Busy {
 				continue
 			}
@@ -175,7 +181,35 @@ func (m *Manager) tryAutoReplace() {
 					}
 				}
 				return false
-			}, p.RequiredSpareBytes, poolClass)
+			}, p.MinRepairDiskBytes, poolClass)
+			// Prefer larger spares first so multi-layer PUQ-HR slices are satisfied cleanly.
+			sort.SliceStable(candidates, func(i, j int) bool {
+				ai := meta[candidates[i].DiskDev].AvailableBytes
+				aj := meta[candidates[j].DiskDev].AvailableBytes
+				if ai == aj {
+					return candidates[i].DiskDev < candidates[j].DiskDev
+				}
+				return ai > aj
+			})
+			missingToFill := p.UnassignedMissingDrives
+			if missingToFill <= 0 {
+				missingToFill = p.InsufficientDrives
+			}
+			if missingToFill > 1 && len(candidates) > 1 {
+				batch := make([]string, 0, missingToFill)
+				for _, hs := range candidates {
+					batch = append(batch, hs.DiskDev)
+					if len(batch) >= missingToFill {
+						break
+					}
+				}
+				if _, err := m.RepairPool(p.ID, batch); err == nil {
+					m.clearAutoReplaceFailure("pool:" + p.ID)
+					m.emitChange("auto_replace_started", "info", "Auto Replacement started",
+						fmt.Sprintf("Hot Spares (%s) replaced failed drives in %s.", strings.Join(batch, ", "), p.Name))
+					return
+				}
+			}
 			for _, hs := range candidates {
 				if _, err := m.RepairPool(p.ID, []string{hs.DiskDev}); err != nil {
 					m.emitAutoReplaceFailure("pool:"+p.ID, "Auto Replacement failed",
@@ -224,6 +258,7 @@ func (m *Manager) tryAutoReplace() {
 				return false
 			}, reqSpareBytes, "FLASH")
 			for _, hs := range candidates {
+				m.InvalidateSSDCacheTelemetry()
 				m.setCacheJob(cache.ID, &PoolJobStatus{
 					Operation:  "repair",
 					Label:      "Repairing SSD Cache",
@@ -290,6 +325,7 @@ func (m *Manager) tryAutoReplace() {
 							latest.Caches[i].ExpectedDisks = cache.ExpectedDisks
 						}
 					}
+					pruneResolvedDeactivatedDisks(latest, fresh.Disks, fresh.Arrays)
 					cfg2 = *latest
 					return nil
 				})
@@ -305,7 +341,15 @@ func (m *Manager) tryAutoReplace() {
 					m.updateCacheJobPercent(cache.ID, pct)
 					m.emitJobProgress(cache.PoolID)
 				})
+				m.InvalidateSSDCacheTelemetry()
+				for _, c := range cfg2.Caches {
+					if c.ID == cache.ID {
+						_, _, _ = m.cacheStatusCached(c)
+						break
+					}
+				}
 				m.setCacheJob(cache.ID, nil)
+				m.InvalidateOverviewCache()
 				m.emitJobProgress(cache.PoolID)
 				m.clearAutoReplaceFailure("cache:" + cache.ID)
 				m.emitChange("auto_replace_cache_started", "info", "SSD cache Auto Replacement completed",
@@ -429,4 +473,187 @@ func (m *Manager) replaceCacheWithSpare(cache SSDCacheStatus, spareDev string) e
 	}
 	cleanup()
 	return fmt.Errorf("lvconvert --repair cachevol: %w", lastErr)
+}
+
+
+// healIncompletePoolMemberLayers attaches missing RAID slices onto existing pool member drives
+// when a previous multi-layer repair skipped a top slice due to capacity rounding.
+func (m *Manager) healIncompletePoolMemberLayers(poolID string) bool {
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return false
+	}
+	var poolVG string
+	for _, p := range cfg.Pools {
+		if p.ID == poolID {
+			poolVG = p.VGName
+			break
+		}
+	}
+	if poolVG == "" {
+		return false
+	}
+	releaseLVM, err := m.beginLVMOp(poolVG, "Completing Multi-Layer Pool Repair")
+	if err != nil {
+		return false
+	}
+	defer releaseLVM()
+
+	cfg, err = m.loadConfig()
+	if err != nil {
+		return false
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return false
+	}
+	pool := cfg.Pools[pIdx]
+	sysInfo := system.CollectSystemInfo()
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+	arrByName := make(map[string]system.MDArrayInfo, len(sysInfo.Arrays))
+	for _, a := range sysInfo.Arrays {
+		arrByName[a.Name] = a
+	}
+
+	var healedMDs []string
+	healedSet := make(map[string]bool)
+	for li := range pool.Layers {
+		layer := &pool.Layers[li]
+		if layer.MDDev == "" || layer.SliceBytes == 0 {
+			continue
+		}
+		arr, ok := arrByName[filepath.Base(layer.MDDev)]
+		if !ok {
+			continue
+		}
+		online := strings.Count(arr.SyncStatus, "U")
+		missing := strings.Count(arr.SyncStatus, "_")
+		if missing <= 0 {
+			continue
+		}
+
+		disksInLayer := make(map[string]bool)
+		nonFailed := 0
+		for _, mem := range arr.Members {
+			if strings.Contains(mem, "(F)") || strings.TrimSpace(mem) == "" {
+				continue
+			}
+			nonFailed++
+			partName := mem
+			if idx := strings.Index(mem, "["); idx > 0 {
+				partName = mem[:idx]
+			}
+			if dd, _ := partitionDiskAndNumber(filepath.Join("/dev", partName)); dd != "" {
+				disksInLayer[dd] = true
+			}
+		}
+		rebuilding := 0
+		if nonFailed > online {
+			rebuilding = nonFailed - online
+			if rebuilding > missing {
+				rebuilding = missing
+			}
+		}
+		unassigned := missing - rebuilding
+		if unassigned <= 0 {
+			continue
+		}
+
+		_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", "detached")
+		_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", "detached")
+		for _, mem := range arr.Members {
+			if !strings.Contains(mem, "(F)") {
+				continue
+			}
+			partName := mem
+			if idx := strings.Index(mem, "["); idx > 0 {
+				partName = mem[:idx]
+			}
+			fPart := filepath.Join("/dev", partName)
+			_ = runCmd("", nil, "mdadm", layer.MDDev, "--fail", fPart)
+			_ = runCmd("", nil, "mdadm", layer.MDDev, "--remove", fPart)
+			layer.Partitions = removeString(layer.Partitions, fPart)
+		}
+
+		for _, dev := range pool.Disks {
+			if unassigned <= 0 {
+				break
+			}
+			if disksInLayer[dev] {
+				continue
+			}
+			d, ok := byDev[dev]
+			if !ok {
+				continue
+			}
+			if _, deact := isDiskDeactivated(cfg, d); deact {
+				continue
+			}
+			free, gErr := gptFreeBytes(dev, d.LogicalBlockSize)
+			if gErr != nil || free < layer.SliceBytes+2*1024*1024 {
+				continue
+			}
+			partPath, pErr := appendGPTPartition(dev, layer.SliceBytes/(1024*1024), fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+			if pErr != nil {
+				continue
+			}
+			if addErr := runCmd("", nil, "mdadm", layer.MDDev, "--add", partPath); addErr != nil {
+				continue
+			}
+			layer.Partitions = append(layer.Partitions, partPath)
+			disksInLayer[dev] = true
+			unassigned--
+			if !healedSet[layer.MDDev] {
+				healedSet[layer.MDDev] = true
+				healedMDs = append(healedMDs, layer.MDDev)
+			}
+		}
+	}
+	if len(healedMDs) == 0 {
+		return false
+	}
+
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		for i := range latest.Pools {
+			if latest.Pools[i].ID == pool.ID {
+				latest.Pools[i].Layers = append([]MDLayerRecord(nil), pool.Layers...)
+				break
+			}
+		}
+		pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, system.ReadLiveMDArrays())
+		return nil
+	}); err != nil {
+		return false
+	}
+
+	m.mu.Lock()
+	if cur := m.jobs[pool.ID]; cur != nil && cur.Busy {
+		existing := make(map[string]bool, len(cur.TargetMDs))
+		for _, md := range cur.TargetMDs {
+			existing[md] = true
+		}
+		for _, md := range healedMDs {
+			if !existing[md] {
+				cur.TargetMDs = append(cur.TargetMDs, md)
+			}
+		}
+		m.mu.Unlock()
+	} else {
+		m.mu.Unlock()
+		m.watchMDProgressAsync(pool.ID, pool.Name, "repair", "Repairing", 1, 1, healedMDs, nil)
+	}
+
+	m.InvalidateOverviewCache()
+	m.emitChange("pool_layers_healed", "info", "Multi-layer RAID repair completed slot assignment",
+		fmt.Sprintf("Attached missing RAID slice(s) (%s) on active member drive in %s.", strings.Join(healedMDs, ", "), pool.Name))
+	return true
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   Activity,
   AlertTriangle,
@@ -13,7 +14,6 @@ import {
   HardDrive,
   Info,
   Layers,
-  Loader2,
   Network,
   Play,
   RefreshCw,
@@ -23,6 +23,7 @@ import {
   Share2,
   Shield,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Terminal,
   Upload,
@@ -33,6 +34,7 @@ import StorageLocationsPanel from '../components/StorageLocationsPanel.vue'
 import LogSettingsPanel from '../components/LogSettingsPanel.vue'
 import RegionalOptionsPanel from '../components/RegionalOptionsPanel.vue'
 import KernelTuningPanel from '../components/KernelTuningPanel.vue'
+import HardwarePowerPanel from '../components/HardwarePowerPanel.vue'
 import SharedFolderPanel from '../components/SharedFolderPanel.vue'
 import FileServicesPanel from '../components/FileServicesPanel.vue'
 import TaskSchedulerPanel from '../components/TaskSchedulerPanel.vue'
@@ -45,6 +47,8 @@ import DeviceManagerPanel from '../components/DeviceManagerPanel.vue'
 import DriverManagerPanel from '../components/DriverManagerPanel.vue'
 import ABUpdateWorkflow from '../components/ABUpdateWorkflow.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 import { onServerEvent } from '../desktop/useEventStream'
 import type { AppId, BootUSBFlashProgress, DiskInfo, OnlineUpdateDownloadProgress, OnlineUpdateStatus, RuntimeState, StorageDiskView, StorageOverview, SystemInfo, TelemetrySnapshot } from '../desktop/types'
 
@@ -68,6 +72,12 @@ const infoTab = ref<'general' | 'network' | 'storage' | 'service'>('general')
 const usbImgFile = ref<File | null>(null)
 const usbUpdating = ref(false)
 const usbMsg = ref<string | null>(null)
+watch(usbMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Boot USB Update')
+    usbMsg.value = null
+  }
+})
 const usbErr = ref<string | null>(null)
 const usbProgress = ref<BootUSBFlashProgress | null>(null)
 let usbPollTimer: number | null = null
@@ -323,6 +333,7 @@ const ITEMS: PanelItem[] = [
   { id: 'logs', label: 'Logs & Rotation', group: 'System', desc: 'Log storage (@puq-logs), size/day limits, logrotate & remote Syslog', live: true, icon: FileText },
   { id: 'regional', label: 'Regional Options', group: 'System', desc: 'Timezone, NTP sync & date format', live: true, icon: ServerCog },
   { id: 'performance', label: 'Performance & Kernel', group: 'System', desc: 'Adaptive kernel profiles, NIC queues & KVM virtualization tuning', live: true, icon: Cpu },
+  { id: 'hardware-power', label: 'Hardware & Power', group: 'System', desc: 'Zone fan control, thermal curves, IPMI/BMC, Wake-on-LAN & HDD hibernation', live: true, icon: SlidersHorizontal },
   { id: 'notification', label: 'Notification', group: 'System', desc: 'Notification rules, event levels, Email (SMTP) & Webhooks', live: true, icon: Bell },
   { id: 'update', label: 'Update & Restore', group: 'System', desc: 'A/B OS slot updates, rollback & config backup', live: true, icon: RefreshCw },
   { id: 'services', label: 'Services', group: 'Services', desc: 'System services, healthchecks, restart & live logs', live: true, icon: Activity },
@@ -1033,6 +1044,13 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="infoTab === 'general'" class="space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+            <PuqLogo variant="lockup" surface="auto" class="h-9" />
+            <div class="text-right font-mono text-[11px] text-slate-400">
+              <div class="text-slate-200 font-semibold">{{ state.hostname }}</div>
+              <div>PUQ-NAS v{{ state.os_version }} &middot; {{ state.running_slot }}</div>
+            </div>
+          </div>
           <div class="grid gap-3 sm:grid-cols-2">
             <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2">
               <div class="font-semibold text-slate-300 uppercase tracking-wider">Basic Information</div>
@@ -1347,7 +1365,8 @@ onBeforeUnmount(() => {
                 class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
                 @click="checkOnlineUpdateNow"
               >
-                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': onlineChecking }" />
+                <PuqLoader v-if="onlineChecking" variant="spinner" class="h-3.5 w-3.5" />
+                <RefreshCw v-else class="h-3.5 w-3.5" />
                 {{ onlineChecking ? 'Checking...' : 'Check Now' }}
               </button>
             </div>
@@ -1419,8 +1438,9 @@ onBeforeUnmount(() => {
               class="space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-2.5"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="font-medium text-sky-300">
-                  {{ onlineDownloadStageLabel }}
+                <span class="inline-flex items-center gap-2 font-medium text-sky-300">
+                  <PuqLoader variant="wave" class="h-6 w-6" />
+                  <span>{{ onlineDownloadStageLabel }}</span>
                 </span>
                 <div class="flex items-center gap-2">
                   <span class="font-mono text-slate-300">
@@ -1541,10 +1561,12 @@ onBeforeUnmount(() => {
             Verifies GPT + PUQBOOT partition and refreshes the physical Boot USB drive in-place via <span class="font-mono">puqnas-usb</span>.
           </p>
           <div v-if="usbErr" class="mb-1 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs leading-relaxed text-rose-200">{{ usbErr }}</div>
-          <div v-if="usbMsg" class="mb-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs leading-relaxed text-emerald-200">{{ usbMsg }}</div>
           <div v-if="usbProgress && usbProgress.active" class="space-y-2 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-medium text-sky-300">{{ usbProgress.stage_label || 'Updating Boot USB...' }}</span>
+              <span class="inline-flex items-center gap-2 font-medium text-sky-300">
+                <PuqLoader :variant="usbProgress.stage === 'verifying_image' || usbProgress.stage === 'verifying_flash' ? 'chase' : 'wave'" class="h-6 w-6" />
+                <span>{{ usbProgress.stage_label || 'Updating Boot USB...' }}</span>
+              </span>
               <span class="font-mono text-slate-300">
                 {{ usbProgress.percent }}%
                 <template v-if="usbProgress.total_bytes > 0">
@@ -1585,7 +1607,7 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-40"
               @click="applyBootUSBUpdate"
             >
-              <Loader2 v-if="usbUpdating" class="h-3.5 w-3.5 animate-spin" />
+              <PuqLoader v-if="usbUpdating" variant="spinner" class="h-3.5 w-3.5" />
               <Upload v-else class="h-3.5 w-3.5" />
               {{ usbUpdating ? 'Verifying & Flashing...' : 'Verify & Update Boot USB' }}
             </button>
@@ -1616,7 +1638,8 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               @click="fetchServices()"
             >
-              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': servicesLoading }" />
+              <PuqLoader v-if="servicesLoading" variant="spinner" class="h-3.5 w-3.5" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
               Refresh
             </button>
           </div>
@@ -1696,7 +1719,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 rounded-md bg-emerald-600/90 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
                   @click="runServiceAction(svc, 'start')"
                 >
-                  <Loader2 v-if="actingServiceId === svc.id" class="h-3 w-3 animate-spin" />
+                  <PuqLoader v-if="actingServiceId === svc.id" variant="spinner" class="h-3 w-3" />
                   <Play v-else class="h-3 w-3" />
                   Start
                 </button>
@@ -1707,7 +1730,8 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
                   @click="runServiceAction(svc, 'restart')"
                 >
-                  <RotateCw class="h-3 w-3" :class="{ 'animate-spin': actingServiceId === svc.id }" />
+                  <PuqLoader v-if="actingServiceId === svc.id" variant="spinner" class="h-3 w-3" />
+                  <RotateCw v-else class="h-3 w-3" />
                   Restart
                 </button>
                 <button
@@ -1717,7 +1741,7 @@ onBeforeUnmount(() => {
                   class="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
                   @click="runServiceAction(svc, 'stop')"
                 >
-                  <Loader2 v-if="actingServiceId === svc.id" class="h-3 w-3 animate-spin" />
+                  <PuqLoader v-if="actingServiceId === svc.id" variant="spinner" class="h-3 w-3" />
                   <Square v-else class="h-3 w-3" />
                   Stop
                 </button>
@@ -1728,7 +1752,7 @@ onBeforeUnmount(() => {
                   :class="selectedLogService === svc.id ? 'border-sky-500/50 bg-sky-500/20 text-sky-200' : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700'"
                   @click="fetchServiceLogs(svc.id)"
                 >
-                  <Loader2 v-if="logsLoading && selectedLogService === svc.id" class="h-3 w-3 animate-spin" />
+                  <PuqLoader v-if="logsLoading && selectedLogService === svc.id" variant="spinner" class="h-3 w-3" />
                   <FileText v-else class="h-3 w-3" />
                   Logs
                 </button>
@@ -1853,6 +1877,9 @@ onBeforeUnmount(() => {
       <!-- Performance & Kernel -->
       <div v-else-if="activeSection === 'performance'" class="flex-1 min-h-full flex flex-col">
         <KernelTuningPanel />
+      </div>
+      <div v-else-if="activeSection === 'hardware-power'" class="flex-1 min-h-full flex flex-col">
+        <HardwarePowerPanel />
       </div>
 
       <!-- User & Group -->

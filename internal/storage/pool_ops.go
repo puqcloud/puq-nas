@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -135,6 +136,21 @@ func (m *Manager) singleVolumeIDLocked(cfg PoolsConfig, poolID string) string {
 		return volID
 	}
 	return ""
+}
+
+func repairableDiskDataBytes(info system.DiskInfo) uint64 {
+	base := AvailableDataBytes(info.SizeBytes)
+	// Initialized PUQ-NAS disks place p1 (10 GiB at 1 MiB) + p2 (2 GiB), ending at 12 GiB + 1 MiB.
+	// Leaving 6 MiB total slack covers the 1 MiB start offset, GPT backup header, and 4 MiB alignment,
+	// allowing same-size replacement drives to match pools expanded up to actual GPT capacity.
+	const postSystemSlack = 6 * 1024 * 1024
+	if info.SizeBytes > SystemReserveBytes+postSystemSlack+MinSliceBytes {
+		actual := alignDown(info.SizeBytes-SystemReserveBytes-postSystemSlack, SliceAlignBytes)
+		if actual > base {
+			return actual
+		}
+	}
+	return base
 }
 
 func (m *Manager) finishMDGrowth(poolID string, mdDevs []string, backupFiles []string, autoExpand bool) error {
@@ -536,6 +552,20 @@ func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, 
 	}
 
 	expectedClass := mediaClass(poolExpectedMediaType(*pool, system.PreflightInfo{Disks: sysInfo.Disks}))
+	var minLayerSlice uint64
+	var degradedLayers []MDLayerRecord
+	for _, layer := range pool.Layers {
+		if layer.MDDev == "" {
+			continue
+		}
+		if countDegradedSlots(sysInfo.Arrays, layer.MDDev) > 0 {
+			degradedLayers = append(degradedLayers, layer)
+			if minLayerSlice == 0 || layer.SliceBytes < minLayerSlice {
+				minLayerSlice = layer.SliceBytes
+			}
+		}
+	}
+
 	remainingAvail := make(map[string]uint64, len(cleanTargets))
 	for _, dev := range cleanTargets {
 		info, err := m.requireInitializedActiveDiskEx(dev, cfg, md0Members, byDev, true)
@@ -545,12 +575,48 @@ func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, 
 		if expectedClass != "" && mediaClass(info.MediaType) != expectedClass {
 			return nil, fmt.Errorf("drive class mismatch: pool uses %s class, selected %s (%s)", expectedClass, info.MediaType, dev)
 		}
-		avail := AvailableDataBytes(info.SizeBytes)
-		if avail < minRepairBytes {
-			return nil, fmt.Errorf("drive %s (%d MiB free) is smaller than required repair capacity (%d MiB)",
-				dev, avail/(1024*1024), minRepairBytes/(1024*1024))
+		avail := repairableDiskDataBytes(info)
+		if minLayerSlice > 0 && avail < minLayerSlice {
+			return nil, fmt.Errorf("drive %s (%d MiB free) is smaller than smallest degraded layer (%d MiB)",
+				dev, avail/(1024*1024), minLayerSlice/(1024*1024))
 		}
 		remainingAvail[dev] = avail
+	}
+
+	// Order replacement drives largest-first so larger drives cover multi-layer slices
+	// while smaller drives fill lower-tier degraded slots cleanly in one pass.
+	sort.SliceStable(cleanTargets, func(i, j int) bool {
+		if remainingAvail[cleanTargets[i]] == remainingAvail[cleanTargets[j]] {
+			return cleanTargets[i] < cleanTargets[j]
+		}
+		return remainingAvail[cleanTargets[i]] > remainingAvail[cleanTargets[j]]
+	})
+
+	// Dry-run assignment check so we never wipe a selected drive that cannot fit any degraded layer.
+	simAvail := make(map[string]uint64, len(cleanTargets))
+	for _, dev := range cleanTargets {
+		simAvail[dev] = remainingAvail[dev]
+	}
+	simAssigned := make(map[string]bool, len(cleanTargets))
+	for _, layer := range degradedLayers {
+		missing := countDegradedSlots(sysInfo.Arrays, layer.MDDev)
+		added := 0
+		for _, dev := range cleanTargets {
+			if added >= missing {
+				break
+			}
+			if simAvail[dev] >= layer.SliceBytes {
+				simAvail[dev] -= layer.SliceBytes
+				simAssigned[dev] = true
+				added++
+			}
+		}
+	}
+	for _, dev := range cleanTargets {
+		if !simAssigned[dev] {
+			return nil, fmt.Errorf("drive %s (%d MiB free) cannot fit any remaining degraded RAID slot (min pool repair slice: %d MiB)",
+				dev, remainingAvail[dev]/(1024*1024), minRepairBytes/(1024*1024))
+		}
 	}
 
 	for _, dev := range cleanTargets {
@@ -656,6 +722,7 @@ func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, 
 			}
 		}
 		latest.HotSpares = filtered
+		pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, system.ReadLiveMDArrays())
 		return nil
 	}); err != nil {
 		return nil, err
@@ -737,9 +804,9 @@ func (m *Manager) ReplaceDrive(poolID, sourceDisk, targetDisk string) (*PoolReco
 			}
 		}
 	}
-	if AvailableDataBytes(tgtInfo.SizeBytes) < requiredBytes {
+	if repairableDiskDataBytes(tgtInfo) < requiredBytes {
 		return nil, fmt.Errorf("replacement drive %s (%d MiB free) is smaller than required pool slices (%d MiB)",
-			targetDisk, AvailableDataBytes(tgtInfo.SizeBytes)/(1024*1024), requiredBytes/(1024*1024))
+			targetDisk, repairableDiskDataBytes(tgtInfo)/(1024*1024), requiredBytes/(1024*1024))
 	}
 
 	_ = wipeDataPartitions(targetDisk)
@@ -858,7 +925,7 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 				}
 			}
 
-			backupFile := filepath.Join(mdGrowBackupDir, fmt.Sprintf("grow-%s.bak", pool.ID))
+			backupFile := filepath.Join(mdGrowBackupDir, fmt.Sprintf("grow-%s-%s.bak", pool.ID, filepath.Base(layer.MDDev)))
 			var addedParts []string
 			for _, c := range cands {
 				partPath, err := appendGPTPartition(c.DevPath, sliceBytes/(1024*1024), fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
@@ -1244,6 +1311,560 @@ func (m *Manager) ChangeRAIDType(poolID, targetRAID string, addDisks []string, a
 	m.watchMDProgressAsync(pool.ID, pool.Name, "change_raid", fmt.Sprintf("Changing RAID type (%s -> %s)", strings.ToUpper(current), strings.ToUpper(target)), 1, 1, []string{mdDev}, func() error {
 		return m.finishMDGrowth(pool.ID, []string{mdDev}, []string{backupFile}, autoExpandVolume)
 	})
+	cp := *pool
+	return &cp, nil
+}
+
+func computePoolExpandableBytes(p PoolRecord, byDev map[string]system.DiskInfo) uint64 {
+	if len(p.Disks) == 0 || len(p.Layers) == 0 {
+		return 0
+	}
+	usedByDisk := make(map[string]uint64, len(p.Disks))
+	for _, layer := range p.Layers {
+		for _, part := range layer.Partitions {
+			diskDev, _ := partitionDiskAndNumber(part)
+			if diskDev != "" {
+				usedByDisk[diskDev] += layer.SliceBytes
+			}
+		}
+	}
+	remByDisk := make(map[string]uint64, len(p.Disks))
+	for _, dev := range p.Disks {
+		d, ok := byDev[dev]
+		if !ok {
+			return 0
+		}
+		avail := AvailableDataBytes(d.SizeBytes)
+		if avail <= usedByDisk[dev] {
+			remByDisk[dev] = 0
+		} else {
+			remByDisk[dev] = alignDown(avail-usedByDisk[dev], SliceAlignBytes)
+		}
+	}
+
+	rt := strings.ToLower(strings.TrimSpace(p.RAIDType))
+	if rt == "puq-hr1" || rt == "puq-hr2" {
+		var expandable uint64
+		// 1. Existing layers missing newer/larger pool member disks.
+		for _, layer := range p.Layers {
+			if layer.MDDev == "" || layer.SliceBytes == 0 {
+				continue
+			}
+			layerDisks := make(map[string]bool, len(layer.Partitions))
+			for _, part := range layer.Partitions {
+				if dd, _ := partitionDiskAndNumber(part); dd != "" {
+					layerDisks[dd] = true
+				}
+			}
+			extra := 0
+			for _, dev := range p.Disks {
+				if layerDisks[dev] || remByDisk[dev] < layer.SliceBytes {
+					continue
+				}
+				remByDisk[dev] -= layer.SliceBytes
+				extra++
+			}
+			if extra > 0 {
+				expandable += layer.SliceBytes * uint64(extra)
+			}
+		}
+
+		// 2. Remaining free tail space eligible for new horizontal RAID tiers.
+		minDisks := 2
+		parityDisks := 1
+		if rt == "puq-hr2" {
+			minDisks = 4
+			parityDisks = 2
+		}
+		for {
+			var active []string
+			var tierMin uint64
+			for _, dev := range p.Disks {
+				rem := alignDown(remByDisk[dev], SliceAlignBytes)
+				if rem >= MinSliceBytes {
+					active = append(active, dev)
+					if tierMin == 0 || rem < tierMin {
+						tierMin = rem
+					}
+				}
+			}
+			if len(active) < minDisks || tierMin < MinSliceBytes {
+				break
+			}
+			for _, dev := range active {
+				remByDisk[dev] -= tierMin
+			}
+			dataMult := len(active) - parityDisks
+			if rt == "puq-hr1" && len(active) == 2 {
+				dataMult = 1
+			}
+			if dataMult > 0 {
+				expandable += tierMin * uint64(dataMult)
+			}
+		}
+		return alignDown(expandable, SliceAlignBytes)
+	}
+
+	// Single-layer standard RAID / Basic pool expansion when all member disks grew.
+	if len(p.Layers) != 1 {
+		return 0
+	}
+	var minRem uint64
+	for i, dev := range p.Disks {
+		rem := remByDisk[dev]
+		if rem < MinSliceBytes {
+			return 0
+		}
+		if i == 0 || rem < minRem {
+			minRem = rem
+		}
+	}
+	if minRem < MinSliceBytes {
+		return 0
+	}
+	switch rt {
+	case "basic", "raid1":
+		return minRem
+	case "raid5":
+		return minRem * uint64(len(p.Disks)-1)
+	case "raid6":
+		return minRem * uint64(len(p.Disks)-2)
+	case "raid10":
+		return minRem * uint64(len(p.Disks)/2)
+	default:
+		return 0
+	}
+}
+
+func growLastGPTPartition(diskDev, partPath string, addBytes uint64) error {
+	diskDev, partNum := partitionDiskAndNumber(partPath)
+	if diskDev == "" || partNum < 3 {
+		return fmt.Errorf("invalid partition %s", partPath)
+	}
+	nums, err := listGPTPartitionNumbers(diskDev)
+	if err != nil || len(nums) == 0 || nums[len(nums)-1] != partNum {
+		return fmt.Errorf("partition %s is not the last GPT partition on %s", partPath, diskDev)
+	}
+	partBase := filepath.Base(partPath)
+	startRaw, err := os.ReadFile(filepath.Join("/sys/class/block", partBase, "start"))
+	if err != nil {
+		return fmt.Errorf("read start sector of %s: %w", partPath, err)
+	}
+	startSec, err := strconv.ParseUint(strings.TrimSpace(string(startRaw)), 10, 64)
+	if err != nil || startSec == 0 {
+		return fmt.Errorf("parse start sector of %s", partPath)
+	}
+	sizeRaw, err := os.ReadFile(filepath.Join("/sys/class/block", partBase, "size"))
+	if err != nil {
+		return fmt.Errorf("read size sectors of %s: %w", partPath, err)
+	}
+	curSec, err := strconv.ParseUint(strings.TrimSpace(string(sizeRaw)), 10, 64)
+	if err != nil || curSec == 0 {
+		return fmt.Errorf("parse size sectors of %s", partPath)
+	}
+	lbs := uint64(512)
+	if lbsRaw, lerr := os.ReadFile(filepath.Join("/sys/class/block", filepath.Base(diskDev), "queue", "logical_block_size")); lerr == nil {
+		if v, perr := strconv.ParseUint(strings.TrimSpace(string(lbsRaw)), 10, 64); perr == nil && v >= 512 {
+			lbs = v
+		}
+	}
+	addSec := alignDown(addBytes, SliceAlignBytes) / lbs
+	endSec := startSec + curSec + addSec - 1
+	label := fmt.Sprintf("PUQ-GROW-%d", partNum)
+	if err := runCmd("", nil, "sgdisk",
+		"-d", strconv.Itoa(partNum),
+		"-n", fmt.Sprintf("%d:%d:%d", partNum, startSec, endSec),
+		"-t", fmt.Sprintf("%d:FD00", partNum),
+		"-c", fmt.Sprintf("%d:%s", partNum, label),
+		diskDev,
+	); err != nil {
+		return err
+	}
+	_ = runCmd("", nil, "partx", "-u", diskDev)
+	return nil
+}
+
+// ExpandPoolCapacity expands a healthy pool online to claim unallocated capacity gained
+// after replacing smaller member drives with larger ones, and optionally expands its volume.
+func (m *Manager) ExpandPoolCapacity(poolID string, autoExpandVolume bool) (*PoolRecord, error) {
+	if _, ok := m.rt.MasterKey(); !ok {
+		return nil, errors.New("system is locked in Stage 1")
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	pIdx := -1
+	for i := range cfg.Pools {
+		if cfg.Pools[i].ID == poolID {
+			pIdx = i
+			break
+		}
+	}
+	if pIdx < 0 {
+		return nil, fmt.Errorf("pool %q not found", poolID)
+	}
+	pool := &cfg.Pools[pIdx]
+	if busy, lbl := m.isPoolBusy(*pool); busy {
+		return nil, fmt.Errorf("storage pool is busy (%s)", lbl)
+	}
+
+	sysInfo := system.CollectSystemInfo()
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		byDev[d.DevPath] = d
+	}
+	hSt, _, _, _, _, _, _, _ := evaluatePoolHealthViewWithUnassigned(*pool, sysInfo.Arrays, byDev, nil, cfg.DeactivatedDisks)
+	if hSt != "healthy" {
+		return nil, fmt.Errorf("storage pool must be healthy to expand capacity (current: %s)", hSt)
+	}
+	if computePoolExpandableBytes(*pool, byDev) < MinSliceBytes {
+		return nil, errors.New("no expandable unallocated capacity available on pool drives")
+	}
+
+	releaseLVM, err := m.beginLVMOp(pool.VGName, "Expanding Pool Capacity")
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLVM()
+
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	_ = os.MkdirAll(mdGrowBackupDir, 0o700)
+	rt := strings.ToLower(strings.TrimSpace(pool.RAIDType))
+
+	if rt == "puq-hr1" || rt == "puq-hr2" {
+		usedByDisk := make(map[string]uint64, len(pool.Disks))
+		for _, layer := range pool.Layers {
+			for _, part := range layer.Partitions {
+				if dd, _ := partitionDiskAndNumber(part); dd != "" {
+					usedByDisk[dd] += layer.SliceBytes
+				}
+			}
+		}
+		remByDisk := make(map[string]uint64, len(pool.Disks))
+		for _, dev := range pool.Disks {
+			d := byDev[dev]
+			avail := AvailableDataBytes(d.SizeBytes)
+			if avail > usedByDisk[dev] {
+				rem := alignDown(avail-usedByDisk[dev], SliceAlignBytes)
+				if free, gErr := gptFreeBytes(dev, d.LogicalBlockSize); gErr == nil {
+					const gptSlack = 8 * 1024 * 1024
+					if free <= gptSlack {
+						rem = 0
+					} else if clamped := alignDown(free-gptSlack, SliceAlignBytes); clamped < rem {
+						rem = clamped
+					}
+				}
+				remByDisk[dev] = rem
+			}
+		}
+
+		// Step 1: Grow existing layers where newer/larger member disks were missing.
+		var reshapedMDs []string
+		var backupFiles []string
+		for li := range pool.Layers {
+			layer := &pool.Layers[li]
+			if layer.MDDev == "" || layer.SliceBytes == 0 {
+				continue
+			}
+			layerDisks := make(map[string]bool, len(layer.Partitions))
+			for _, part := range layer.Partitions {
+				if dd, _ := partitionDiskAndNumber(part); dd != "" {
+					layerDisks[dd] = true
+				}
+			}
+			var addedParts []string
+			for _, dev := range pool.Disks {
+				if layerDisks[dev] || remByDisk[dev] < layer.SliceBytes {
+					continue
+				}
+				partPath, err := appendGPTPartition(dev, layer.SliceBytes/(1024*1024), fmt.Sprintf("PUQ-%s-L%d", pool.ID, layer.Index))
+				if err != nil {
+					return nil, fmt.Errorf("partition %s for %s: %w", dev, layer.MDDev, err)
+				}
+				if err := runCmd("", nil, "mdadm", layer.MDDev, "--add", partPath); err != nil {
+					return nil, fmt.Errorf("mdadm add %s to %s: %w", partPath, layer.MDDev, err)
+				}
+				addedParts = append(addedParts, partPath)
+				remByDisk[dev] -= layer.SliceBytes
+			}
+			if len(addedParts) == 0 {
+				continue
+			}
+			newCount := len(layer.Partitions) + len(addedParts)
+			backupFile := filepath.Join(mdGrowBackupDir, fmt.Sprintf("grow-%s-%s.bak", pool.ID, filepath.Base(layer.MDDev)))
+			_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=none")
+			growArgs := []string{"--grow", layer.MDDev, fmt.Sprintf("--raid-devices=%d", newCount)}
+			if layer.MDLevel == "raid1" && rt == "puq-hr1" && newCount >= 3 {
+				growArgs = append(growArgs, "--level=5")
+				layer.MDLevel = "raid5"
+			}
+			if layer.MDLevel == "raid5" || layer.MDLevel == "raid6" {
+				growArgs = append(growArgs, "--backup-file="+backupFile)
+				backupFiles = append(backupFiles, backupFile)
+			}
+			if err := runCmd("", nil, "mdadm", growArgs...); err != nil {
+				_ = runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--bitmap=internal")
+				return nil, fmt.Errorf("mdadm grow %s: %w", layer.MDDev, err)
+			}
+			layer.Partitions = append(layer.Partitions, addedParts...)
+			reshapedMDs = append(reshapedMDs, layer.MDDev)
+		}
+
+		// Step 2: Plan any remaining tail capacity into new upper RAID layers.
+		var tailCands []DiskCandidate
+		for _, dev := range pool.Disks {
+			rem := alignDown(remByDisk[dev], SliceAlignBytes)
+			if rem >= MinSliceBytes {
+				tailCands = append(tailCands, DiskCandidate{
+					DevPath:   dev,
+					SizeBytes: rem + SystemReserveBytes + gptTailSlack,
+					MediaType: byDev[dev].MediaType,
+				})
+			}
+		}
+		var tailLayers []LayerPlan
+		if subPlan, pErr := PlanPool(rt, tailCands); pErr == nil && len(subPlan.Layers) > 0 {
+			tailLayers = subPlan.Layers
+		}
+
+		// Recalculate TotalUsableBytes for existing grown layers.
+		var totalUsable uint64
+		for _, l := range pool.Layers {
+			cnt := len(l.Partitions)
+			switch l.MDLevel {
+			case "raid1":
+				totalUsable += l.SliceBytes
+			case "raid5":
+				if cnt >= 2 {
+					totalUsable += l.SliceBytes * uint64(cnt-1)
+				}
+			case "raid6":
+				if cnt >= 3 {
+					totalUsable += l.SliceBytes * uint64(cnt-2)
+				}
+			}
+		}
+		pool.TotalUsableBytes = totalUsable
+		if err := m.saveConfig(cfg); err != nil {
+			return nil, err
+		}
+
+		addTailLayers := func() error {
+			if len(tailLayers) == 0 {
+				if autoExpandVolume {
+					if c2, cerr := m.loadConfig(); cerr == nil {
+						if vid := m.singleVolumeIDLocked(c2, pool.ID); vid != "" {
+							_ = m.ExpandVolume(vid, 0, true)
+						}
+					}
+				}
+				return nil
+			}
+			c2, cerr := m.loadConfig()
+			if cerr != nil {
+				return cerr
+			}
+			var targetP *PoolRecord
+			for i := range c2.Pools {
+				if c2.Pools[i].ID == pool.ID {
+					targetP = &c2.Pools[i]
+					break
+				}
+			}
+			if targetP == nil {
+				return fmt.Errorf("pool %s disappeared", pool.ID)
+			}
+			var tailCands []DiskCandidate
+			for _, dev := range targetP.Disks {
+				d := byDev[dev]
+				free, gErr := gptFreeBytes(dev, d.LogicalBlockSize)
+				if gErr != nil {
+					continue
+				}
+				const gptTailMargin = 4 * 1024 * 1024
+				if free <= gptTailMargin+MinSliceBytes {
+					continue
+				}
+				safeRem := alignDown(free-gptTailMargin, SliceAlignBytes)
+				usedOnDisk := uint64(0)
+				for _, l := range targetP.Layers {
+					for _, part := range l.Partitions {
+						if dd, _ := partitionDiskAndNumber(part); dd == dev {
+							usedOnDisk += l.SliceBytes
+						}
+					}
+				}
+				avail := AvailableDataBytes(d.SizeBytes)
+				if avail <= usedOnDisk {
+					continue
+				}
+				maxByAvail := alignDown(avail-usedOnDisk, SliceAlignBytes)
+				if safeRem > maxByAvail {
+					safeRem = maxByAvail
+				}
+				if safeRem >= MinSliceBytes {
+					tailCands = append(tailCands, DiskCandidate{
+						DevPath:   dev,
+						SizeBytes: safeRem + SystemReserveBytes + gptTailSlack,
+						MediaType: d.MediaType,
+					})
+				}
+			}
+			var rePlannedTail []LayerPlan
+			if subPlan, pErr := PlanPool(rt, tailCands); pErr == nil && len(subPlan.Layers) > 0 {
+				rePlannedTail = subPlan.Layers
+			}
+			if len(rePlannedTail) == 0 {
+				if autoExpandVolume {
+					if vid := m.singleVolumeIDLocked(c2, targetP.ID); vid != "" {
+						_ = m.ExpandVolume(vid, 0, true)
+					}
+				}
+				return nil
+			}
+			nextMD := nextFreeMDNumber()
+			nextIdx := len(targetP.Layers) + 1
+			var pvDevs []string
+			var extraUsable uint64
+			for _, lp := range rePlannedTail {
+				sliceMiB := lp.SliceBytes / (1024 * 1024)
+				parts := make([]string, 0, len(lp.Disks))
+				for _, diskDev := range lp.Disks {
+					partPath, err := appendGPTPartition(diskDev, sliceMiB, fmt.Sprintf("PUQ-%s-L%d", targetP.ID, nextIdx))
+					if err != nil {
+						return fmt.Errorf("partition %s: %w", diskDev, err)
+					}
+					parts = append(parts, partPath)
+				}
+				mdDev := fmt.Sprintf("/dev/md%d", nextMD)
+				nextMD++
+				mdName := fmt.Sprintf("%s_l%d", targetP.ID, nextIdx)
+				args := []string{
+					"--create", mdDev,
+					"--level=" + lp.MDLevel,
+					fmt.Sprintf("--raid-devices=%d", len(parts)),
+					"--metadata=1.2",
+					"--homehost=puqnas",
+					"--name=" + mdName,
+					"--assume-clean", "--force", "--run",
+					"--bitmap=internal",
+				}
+				args = append(args, parts...)
+				if err := runCmd("", nil, "mdadm", args...); err != nil {
+					return fmt.Errorf("create MD layer %s: %w", mdDev, err)
+				}
+				pvDevs = append(pvDevs, mdDev)
+				targetP.Layers = append(targetP.Layers, MDLayerRecord{
+					Index:      nextIdx,
+					MDDev:      mdDev,
+					UUID:       inspectMDUUID(mdDev),
+					MDLevel:    lp.MDLevel,
+					SliceBytes: lp.SliceBytes,
+					Partitions: parts,
+				})
+				extraUsable += lp.UsableBytes
+				nextIdx++
+			}
+			for _, pv := range pvDevs {
+				if err := runCmd("", noUdevEnv, "lvm", "pvcreate", "-ff", "-y", pv); err != nil {
+					return fmt.Errorf("pvcreate %s: %w", pv, err)
+				}
+			}
+			vgArgs := append([]string{"vgextend", targetP.VGName}, pvDevs...)
+			if err := runCmd("", noUdevEnv, "lvm", vgArgs...); err != nil {
+				return fmt.Errorf("vgextend %s: %w", targetP.VGName, err)
+			}
+			targetP.TotalUsableBytes += extraUsable
+			if err := m.saveConfig(c2); err != nil {
+				return err
+			}
+			if autoExpandVolume {
+				if vid := m.singleVolumeIDLocked(c2, targetP.ID); vid != "" {
+					_ = m.ExpandVolume(vid, 0, true)
+				}
+			}
+			return nil
+		}
+
+		if len(reshapedMDs) > 0 {
+			m.watchMDProgressAsync(pool.ID, pool.Name, "add_drive", "Expanding pool capacity", 1, 1, reshapedMDs, func() error {
+				if err := m.finishMDGrowth(pool.ID, reshapedMDs, backupFiles, false); err != nil {
+					return err
+				}
+				return addTailLayers()
+			})
+		} else {
+			if err := addTailLayers(); err != nil {
+				return nil, err
+			}
+			m.InvalidateOverviewCache()
+		}
+		cp := *pool
+		return &cp, nil
+	}
+
+	// Single-layer standard RAID / Basic expansion.
+	if len(pool.Layers) != 1 {
+		return nil, errors.New("unsupported multi-layer non-HR pool for capacity expansion")
+	}
+	layer := &pool.Layers[0]
+	var minRem uint64
+	for i, dev := range pool.Disks {
+		avail := AvailableDataBytes(byDev[dev].SizeBytes)
+		if avail <= layer.SliceBytes {
+			return nil, fmt.Errorf("drive %s has no additional space", dev)
+		}
+		rem := alignDown(avail-layer.SliceBytes, SliceAlignBytes)
+		if i == 0 || rem < minRem {
+			minRem = rem
+		}
+	}
+	if minRem < MinSliceBytes {
+		return nil, errors.New("additional space per drive is below minimum 256 MiB slice")
+	}
+	for _, part := range layer.Partitions {
+		if err := growLastGPTPartition("", part, minRem); err != nil {
+			return nil, err
+		}
+	}
+	layer.SliceBytes += minRem
+	switch rt {
+	case "basic":
+		pool.TotalUsableBytes = layer.SliceBytes
+		if err := runCmd("", noUdevEnv, "lvm", "pvresize", layer.Partitions[0]); err != nil {
+			return nil, fmt.Errorf("pvresize %s: %w", layer.Partitions[0], err)
+		}
+		if err := m.saveConfig(cfg); err != nil {
+			return nil, err
+		}
+		if autoExpandVolume {
+			if vid := m.singleVolumeIDLocked(cfg, pool.ID); vid != "" {
+				_ = m.ExpandVolume(vid, 0, true)
+			}
+		}
+	default:
+		if err := runCmd("", nil, "mdadm", "--grow", layer.MDDev, "--size=max"); err != nil {
+			return nil, fmt.Errorf("mdadm grow %s size=max: %w", layer.MDDev, err)
+		}
+		switch rt {
+		case "raid1":
+			pool.TotalUsableBytes = layer.SliceBytes
+		case "raid5":
+			pool.TotalUsableBytes = layer.SliceBytes * uint64(len(pool.Disks)-1)
+		case "raid6":
+			pool.TotalUsableBytes = layer.SliceBytes * uint64(len(pool.Disks)-2)
+		case "raid10":
+			pool.TotalUsableBytes = layer.SliceBytes * uint64(len(pool.Disks)/2)
+		}
+		if err := m.saveConfig(cfg); err != nil {
+			return nil, err
+		}
+		m.watchMDProgressAsync(pool.ID, pool.Name, "add_drive", "Expanding pool capacity", 1, 1, []string{layer.MDDev}, func() error {
+			return m.finishMDGrowth(pool.ID, []string{layer.MDDev}, nil, autoExpandVolume)
+		})
+	}
+	m.InvalidateOverviewCache()
 	cp := *pool
 	return &cp, nil
 }

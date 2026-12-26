@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Folder, FolderPlus, File as FileIcon, RefreshCw, HardDrive, X, Check, Loader2 } from 'lucide-vue-next'
+import { Folder, FolderPlus, File as FileIcon, RefreshCw, HardDrive, X, Check } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
 import InlineErrorAlert from '../InlineErrorAlert.vue'
 
 interface BrowseRoot {
@@ -348,7 +349,7 @@ onMounted(() => {
               class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-sky-600 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
               @click="createFolder"
             >
-              <Loader2 v-if="creatingDirBusy" class="w-3 h-3 animate-spin" />
+              <PuqLoader variant="spinner" v-if="creatingDirBusy" class="w-3 h-3" />
               <span>{{ creatingDirBusy ? 'Creating...' : 'Create' }}</span>
             </button>
           </div>
@@ -357,7 +358,7 @@ onMounted(() => {
 
           <div class="rounded-xl border overflow-hidden max-h-56 overflow-y-auto" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-card);">
             <div v-if="loading && entries.length === 0" class="p-6 flex items-center justify-center gap-2 text-xs" style="color: var(--puq-text-muted);">
-              <Loader2 class="w-4 h-4 animate-spin text-sky-500" />
+              <PuqLoader variant="spinner" class="w-4 h-4" />
               <span>Loading folders...</span>
             </div>
             <div v-else-if="entries.length === 0" class="p-6 text-center text-xs" style="color: var(--puq-text-muted);">
@@ -392,7 +393,7 @@ onMounted(() => {
           <InlineErrorAlert :message="error || null" />
           <div class="rounded-xl border overflow-hidden max-h-64 overflow-y-auto" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-card);">
             <div v-if="loading && quotaVolumes.length === 0" class="p-6 flex items-center justify-center gap-2 text-xs" style="color: var(--puq-text-muted);">
-              <Loader2 class="w-4 h-4 animate-spin text-emerald-500" />
+              <PuqLoader variant="spinner" class="w-4 h-4" />
               <span>Loading quota volumes...</span>
             </div>
             <div v-else-if="quotaVolumes.length === 0" class="p-6 text-center text-xs" style="color: var(--puq-text-muted);">

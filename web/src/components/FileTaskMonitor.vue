@@ -8,13 +8,13 @@ import {
   CheckCircle2,
   Copy,
   FolderInput,
-  Loader2,
   PackageOpen,
   RefreshCw,
   Trash2,
   X,
   XCircle,
 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
 import type { ClientDownloadItem, ClientUploadItem, FileTask } from '../desktop/types'
 
 const props = defineProps<{
@@ -39,6 +39,28 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref<'upload' | 'download' | 'background'>(props.initialTab ?? 'background')
+const refreshing = ref(false)
+const clearingBusy = ref(false)
+const busyIds = ref<Record<string, boolean>>({})
+
+function triggerRefresh() {
+  refreshing.value = true
+  emit('refresh')
+  window.setTimeout(() => {
+    refreshing.value = false
+  }, 300)
+}
+
+function triggerItemAction(kind: 'cancel-upload' | 'remove-upload' | 'remove-download' | 'cancel-task' | 'remove-task', id: string) {
+  if (busyIds.value[id]) return
+  busyIds.value = { ...busyIds.value, [id]: true }
+  emit(kind as 'cancel-task', id)
+  window.setTimeout(() => {
+    const next = { ...busyIds.value }
+    delete next[id]
+    busyIds.value = next
+  }, 600)
+}
 
 watch(
   () => props.initialTab,
@@ -152,9 +174,14 @@ const hasCompletedTasks = computed(() =>
 )
 
 function clearActiveTab() {
+  if (clearingBusy.value) return
+  clearingBusy.value = true
   if (activeTab.value === 'upload') emit('clear-uploads')
   else if (activeTab.value === 'download') emit('clear-downloads')
   else if (activeTab.value === 'background') emit('clear-tasks')
+  window.setTimeout(() => {
+    clearingBusy.value = false
+  }, 350)
 }
 </script>
 
@@ -229,11 +256,12 @@ function clearActiveTab() {
       </div>
       <button
         type="button"
-        class="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+        :disabled="refreshing"
+        class="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100 cursor-pointer disabled:opacity-50"
         title="Refresh tasks"
-        @click="emit('refresh')"
+        @click="triggerRefresh"
       >
-        <RefreshCw class="h-3.5 w-3.5" />
+        <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
       </button>
     </div>
 
@@ -248,15 +276,17 @@ function clearActiveTab() {
       </span>
       <button
         type="button"
-        class="rounded border border-slate-700/80 px-2.5 py-1 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+        class="inline-flex items-center gap-1.5 rounded border border-slate-700/80 px-2.5 py-1 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
         :disabled="
+          clearingBusy ||
           (activeTab === 'upload' && !hasCompletedUploads) ||
           (activeTab === 'download' && !hasCompletedDownloads) ||
           (activeTab === 'background' && !hasCompletedTasks)
         "
         @click="clearActiveTab"
       >
-        Clear completed items
+        <PuqLoader v-if="clearingBusy" variant="spinner" class="h-3 w-3" />
+        <span>{{ clearingBusy ? 'Clearing...' : 'Clear completed items' }}</span>
       </button>
     </div>
 
@@ -292,33 +322,40 @@ function clearActiveTab() {
             <button
               v-if="item.status === 'uploading' || item.status === 'queued'"
               type="button"
-              class="rounded px-2 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/15"
-              @click="emit('cancel-upload', item.id)"
+              :disabled="busyIds[item.id]"
+              class="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/15 disabled:opacity-50"
+              @click="triggerItemAction('cancel-upload', item.id)"
             >
-              Cancel
+              <PuqLoader v-if="busyIds[item.id]" variant="spinner" class="h-3 w-3" />
+              <span>Cancel</span>
             </button>
             <button
               v-else
               type="button"
-              class="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              :disabled="busyIds[item.id]"
+              class="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
               title="Remove"
-              @click="emit('remove-upload', item.id)"
+              @click="triggerItemAction('remove-upload', item.id)"
             >
-              <XCircle class="h-3.5 w-3.5" />
+              <PuqLoader v-if="busyIds[item.id]" variant="spinner" class="h-3.5 w-3.5" />
+              <XCircle v-else class="h-3.5 w-3.5" />
             </button>
           </div>
-          <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              class="h-full transition-all duration-150"
-              :class="
-                item.status === 'failed'
-                  ? 'bg-rose-500'
-                  : item.status === 'completed'
-                    ? 'bg-emerald-500'
-                    : 'bg-sky-500'
-              "
-              :style="{ width: `${Math.min(100, Math.max(0, item.percent)).toFixed(1)}%` }"
-            />
+          <div class="mt-2 flex items-center gap-2">
+            <PuqLoader v-if="item.status === 'uploading' || item.status === 'queued'" variant="wave" class="h-4 w-4" />
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+              <div
+                class="h-full transition-all duration-150"
+                :class="
+                  item.status === 'failed'
+                    ? 'bg-rose-500'
+                    : item.status === 'completed'
+                      ? 'bg-emerald-500'
+                      : 'bg-sky-500'
+                "
+                :style="{ width: `${Math.min(100, Math.max(0, item.percent)).toFixed(1)}%` }"
+              />
+            </div>
           </div>
           <div class="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
             <span>{{ formatBytes(item.loadedBytes) }} / {{ formatBytes(item.sizeBytes) }}</span>
@@ -363,11 +400,13 @@ function clearActiveTab() {
             <button
               v-if="item.status !== 'downloading'"
               type="button"
-              class="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              :disabled="busyIds[item.id]"
+              class="rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
               title="Remove"
-              @click="emit('remove-download', item.id)"
+              @click="triggerItemAction('remove-download', item.id)"
             >
-              <XCircle class="h-3.5 w-3.5" />
+              <PuqLoader v-if="busyIds[item.id]" variant="spinner" class="h-3.5 w-3.5" />
+              <XCircle v-else class="h-3.5 w-3.5" />
             </button>
           </div>
           <p v-if="item.error" class="mt-1.5 text-[11px] text-rose-400">{{ item.error }}</p>
@@ -414,36 +453,43 @@ function clearActiveTab() {
             <button
               v-if="(task.status === 'running' || task.status === 'queued') && task.can_cancel"
               type="button"
-              class="shrink-0 rounded px-2 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/15"
-              @click="emit('cancel-task', task.id)"
+              :disabled="busyIds[task.id]"
+              class="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/15 disabled:opacity-50"
+              @click="triggerItemAction('cancel-task', task.id)"
             >
-              Cancel
+              <PuqLoader v-if="busyIds[task.id]" variant="spinner" class="h-3 w-3" />
+              <span>Cancel</span>
             </button>
             <button
               v-else-if="task.status !== 'running' && task.status !== 'queued'"
               type="button"
-              class="shrink-0 rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              :disabled="busyIds[task.id]"
+              class="shrink-0 rounded p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
               title="Remove"
-              @click="emit('remove-task', task.id)"
+              @click="triggerItemAction('remove-task', task.id)"
             >
-              <XCircle class="h-3.5 w-3.5" />
+              <PuqLoader v-if="busyIds[task.id]" variant="spinner" class="h-3.5 w-3.5" />
+              <XCircle v-else class="h-3.5 w-3.5" />
             </button>
           </div>
 
-          <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              class="h-full transition-all duration-200"
-              :class="
-                task.status === 'failed'
-                  ? 'bg-rose-500'
-                  : task.status === 'completed'
-                    ? 'bg-emerald-500'
-                    : task.status === 'cancelled'
-                      ? 'bg-amber-500'
-                      : 'bg-sky-500'
-              "
-              :style="{ width: `${Math.min(100, Math.max(0, task.percent)).toFixed(1)}%` }"
-            />
+          <div class="mt-2 flex items-center gap-2">
+            <PuqLoader v-if="task.status === 'running' || task.status === 'queued'" variant="wave" class="h-4 w-4" />
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+              <div
+                class="h-full transition-all duration-200"
+                :class="
+                  task.status === 'failed'
+                    ? 'bg-rose-500'
+                    : task.status === 'completed'
+                      ? 'bg-emerald-500'
+                      : task.status === 'cancelled'
+                        ? 'bg-amber-500'
+                        : 'bg-sky-500'
+                "
+                :style="{ width: `${Math.min(100, Math.max(0, task.percent)).toFixed(1)}%` }"
+              />
+            </div>
           </div>
 
           <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">

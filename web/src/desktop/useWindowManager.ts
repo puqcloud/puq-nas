@@ -51,6 +51,14 @@ export const DESKTOP_APPS: DesktopAppDef[] = [
     defaultHeight: 680,
   },
   {
+    id: 'virtual-machine-manager',
+    title: 'Virtual Machine Manager',
+    subtitle: 'KVM/QEMU virtual machines, networks & backups',
+    accent: 'from-cyan-500 to-indigo-600',
+    defaultWidth: 1140,
+    defaultHeight: 720,
+  },
+  {
     id: 'log-center',
     title: 'Log Center',
     subtitle: 'Audit, auth & storage system logs',
@@ -107,6 +115,18 @@ export const DESKTOP_APPS: DesktopAppDef[] = [
     defaultPosition: 'top-right',
   },
   {
+    id: 'vm-tasks',
+    title: 'VM Task Monitor',
+    subtitle: 'Backups, restores, snapshots & background VM tasks',
+    accent: 'from-indigo-500 to-blue-600',
+    defaultWidth: 580,
+    defaultHeight: 460,
+    inMainMenu: false,
+    minWidth: 420,
+    minHeight: 300,
+    defaultPosition: 'top-right',
+  },
+  {
     id: 'about',
     title: 'About PUQ-NAS',
     subtitle: 'OS version, active A/B slot & GPLv3 license',
@@ -138,13 +158,18 @@ export function getAppDef(appId: AppId): DesktopAppDef {
   return DESKTOP_APPS.find((a) => a.id === appId) || DESKTOP_APPS[0]
 }
 
+let globalTopZ = 30
+
+export function allocateGlobalTopZ(): number {
+  globalTopZ += 1
+  return globalTopZ
+}
+
 export function useWindowManager() {
   const windows = ref<WindowState[]>([])
-  let topZ = 20
 
   function allocateTopZ(): number {
-    topZ += 1
-    return topZ
+    return allocateGlobalTopZ()
   }
 
   function openApp(appId: AppId, section?: string) {

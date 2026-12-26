@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   ChevronDown,
   ChevronRight,
@@ -35,6 +36,12 @@ const loading = ref(false)
 const saving = ref(false)
 const errMsg = ref<string | null>(null)
 const okMsg = ref<string | null>(null)
+watch(okMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Notifications')
+    okMsg.value = null
+  }
+})
 
 const savedSettings = ref<NotificationSettings | null>(null)
 const draft = ref<NotificationSettings | null>(null)
@@ -555,13 +562,6 @@ onMounted(fetchSettings)
 
     <div class="flex-1 overflow-auto p-5 space-y-4 text-xs">
       <InlineErrorAlert :message="errMsg" />
-      <div
-        v-if="okMsg"
-        class="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-700 flex items-center justify-between"
-      >
-        <span>{{ okMsg }}</span>
-        <button type="button" class="cursor-pointer hover:opacity-70" @click="okMsg = null"><X class="h-3.5 w-3.5" /></button>
-      </div>
 
       <template v-if="draft">
         <!-- TAB 1: EMAIL (ref-084 Clean-Room) -->

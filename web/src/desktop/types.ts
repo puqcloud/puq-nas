@@ -269,11 +269,13 @@ export type AppId =
   | 'file-manager'
   | 'app-center'
   | 'container-manager'
+  | 'virtual-machine-manager'
   | 'log-center'
   | 'personal'
   | 'notifications'
   | 'file-tasks'
   | 'docker-tasks'
+  | 'vm-tasks'
   | 'about'
   | 'web-shell'
 
@@ -437,7 +439,9 @@ export interface PoolView {
   health_status: 'healthy' | 'syncing' | 'degraded' | 'crashed' | string
   health_summary: string
   insufficient_drives: number
+  unassigned_missing_drives?: number
   degraded_drives?: string[]
+  rebuilding_drives?: string[]
   remaining_tolerance: number
   can_repair: boolean
   min_repair_disk_bytes?: number
@@ -446,6 +450,8 @@ export interface PoolView {
   disconnected_disks?: string[]
   active_job?: PoolJobStatus | null
   allowed_raid_targets?: string[]
+  expandable_bytes?: number
+  can_expand_capacity?: boolean
 }
 
 export interface WipeJob {
@@ -957,10 +963,12 @@ export interface PersonalEmailAccount {
   use_tls?: boolean
 }
 
+export type WidgetKey = 'users' | 'storage' | 'health' | 'resources' | 'thermal'
+
 export interface UserPreferences {
   theme: 'light' | 'dark'
   desktop_shortcuts: DesktopShortcut[]
-  enabled_widgets: Record<'users' | 'storage' | 'health' | 'resources', boolean>
+  enabled_widgets: Record<WidgetKey, boolean>
   show_widgets: boolean
   display_language?: 'system' | 'en' | string
   date_format?: string
@@ -1459,6 +1467,7 @@ export interface LogCategoryToggles {
   audit: boolean
   apps: boolean
   docker: boolean
+  vms?: boolean
 }
 
 export interface LogSettings {
@@ -1469,6 +1478,7 @@ export interface LogSettings {
   compress_rotated: boolean
   min_level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string
   docker_min_level?: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string
+  vms_min_level?: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string
   rate_limit_per_min?: number
   muted_sources?: string[]
   categories: LogCategoryToggles
@@ -1742,6 +1752,7 @@ export interface NetworkInterfaceConfig {
   mtu?: number
   vlan_enabled?: boolean
   vlan_id?: number
+  vlan_filtering?: boolean
   ipv6_mode?: 'off' | 'auto' | 'manual' | string
   ipv6_address?: string
   ipv6_prefix_len?: number
@@ -2358,4 +2369,271 @@ export interface BootUSBFlashProgress {
   message?: string
   error?: string
   updated_at?: string
+}
+
+export interface SensorReading {
+  id: string
+  name: string
+  category: string
+  source: string
+  chip?: string
+  unit: string
+  value: number
+  has_numeric: boolean
+  text_state?: string
+  standby?: boolean
+  disk_id?: string
+  disk_aliases?: string[]
+  dev_name?: string
+  pwm_percent?: number
+  status: 'normal' | 'warning' | 'critical' | 'standby' | 'info' | string
+  warning_threshold?: number
+  critical_threshold?: number
+  min_rpm_threshold?: number
+  pinned_to_widget: boolean
+}
+
+export interface SensorHistoryPoint {
+  timestamp: number
+  value: number
+}
+
+export interface SensorSummary {
+  cpu_temp_c?: number
+  max_drive_temp_c?: number
+  max_gpu_temp_c?: number
+  system_temp_c?: number
+  inlet_temp_c?: number
+  total_power_w?: number
+  active_fan_count: number
+  min_fan_rpm?: number
+  max_fan_rpm?: number
+  fan_mode: string
+}
+
+export interface ActiveSensorAlarm {
+  sensor_id: string
+  sensor_name: string
+  category: string
+  severity: 'warning' | 'critical' | string
+  value: number
+  threshold: number
+  unit: string
+  message: string
+  triggered_at: string
+}
+
+export interface BMCInfo {
+  available: boolean
+  device_id?: string
+  firmware_version?: string
+  manufacturer?: string
+  product_name?: string
+  ip_address?: string
+  mac_address?: string
+  ip_source?: string
+}
+
+export interface IPMISELEntry {
+  id: string
+  timestamp: string
+  sensor: string
+  event_type: string
+  direction?: string
+  message: string
+  severity: 'info' | 'warning' | 'critical' | string
+}
+
+export interface SensorsSnapshot {
+  timestamp: string
+  overall_status: 'normal' | 'warning' | 'critical' | string
+  summary: SensorSummary
+  temperatures: SensorReading[]
+  fans: SensorReading[]
+  power: SensorReading[]
+  voltages: SensorReading[]
+  psus: SensorReading[]
+  ipmi_available: boolean
+  bmc?: BMCInfo
+  active_alarms: ActiveSensorAlarm[]
+  widget_sensors: SensorReading[]
+  history?: Record<string, SensorHistoryPoint[]>
+}
+
+export interface SensorCategoryThreshold {
+  warning_c: number
+  critical_c: number
+}
+
+export interface SensorOverride {
+  warning_c?: number
+  critical_c?: number
+  min_rpm?: number
+  alarm_enabled?: boolean
+  pinned_to_widget: boolean
+}
+
+export interface SensorAlarmSettings {
+  enabled: boolean
+  cooldown_sec: number
+  hysteresis_c: number
+  default_fan_min_rpm: number
+  categories: Record<string, SensorCategoryThreshold>
+  overrides: Record<string, SensorOverride>
+}
+
+export interface CurvePoint {
+  value: number
+  pwm: number
+}
+
+export interface ZoneHeatRule {
+  id: string
+  label: string
+  source_type: 'sensor' | 'disk_group_max' | 'all_internal_disks_max' | 'all_gpus_max'
+  sensor_id?: string
+  fallback_sensor_id?: string
+  disk_ids?: string[]
+  smoothing_samples: number
+  points: CurvePoint[]
+}
+
+export interface CoolingZone {
+  id: string
+  name: string
+  mode: 'curve' | 'fixed' | 'auto'
+  fixed_pwm: number
+  fans: string[]
+  min_pwm: number
+  max_pwm: number
+  min_step_pct: number
+  hold_down_sec: number
+  ramp_up_pct_per_tick: number
+  ramp_down_pct_per_tick: number
+  rules: ZoneHeatRule[]
+}
+
+export interface FailSafeConfig {
+  action: 'hardware_auto' | 'full_100'
+  max_read_failures: number
+  cpu_avg_crit_c: number
+  cpu_raw_crit_c: number
+  cpu_recovery_c: number
+  inlet_crit_c: number
+  inlet_recovery_c: number
+  disk_crit_c: number
+  disk_recovery_c: number
+  gpu_crit_c: number
+  gpu_recovery_c: number
+}
+
+export interface FanControlConfig {
+  enabled: boolean
+  backend: string
+  poll_interval_sec: number
+  disk_poll_interval_sec: number
+  failsafe: FailSafeConfig
+  zones: CoolingZone[]
+}
+
+export interface FanChannelInfo {
+  id: string
+  name: string
+  backend: string
+  controllable: boolean
+  current_pwm?: number
+  current_rpm?: number
+  hwmon_path?: string
+  ipmi_channel?: string
+  note?: string
+}
+
+export interface BackendCapabilities {
+  platform: string
+  detected_backend: string
+  controllable: boolean
+  reason?: string
+  warning?: string
+  channels: FanChannelInfo[]
+}
+
+export interface RuleEvaluation {
+  rule_id: string
+  label: string
+  resolved_id?: string
+  raw_value: number
+  smoothed_value: number
+  unit: string
+  has_value: boolean
+  standby_only?: boolean
+  computed_pwm: number
+}
+
+export interface ZoneRuntimeStatus {
+  id: string
+  name: string
+  mode: string
+  current_pwm: number
+  target_pwm: number
+  held_target_pwm: number
+  hold_down_remaining_sec: number
+  active_reason: string
+  fan_rpms: Record<string, number>
+  rule_evaluations: RuleEvaluation[]
+}
+
+export interface FanControllerStatus {
+  state: 'AUTO' | 'MANUAL' | 'FAILSAFE' | 'IDENTIFY' | string
+  enabled: boolean
+  active_backend: string
+  controllable: boolean
+  failsafe_reason?: string
+  consecutive_read_failures: number
+  identify_channel_id?: string
+  identify_remaining_sec?: number
+  last_applied_at?: string
+  last_error?: string
+  zones: ZoneRuntimeStatus[]
+}
+
+export interface HardwarePowerConfig {
+  wol_enabled_interfaces: string[]
+  internal_hdd_spindown_min: number
+  external_hdd_spindown_min: number
+  led_brightness: Record<string, number>
+  updated_at?: string
+}
+
+export interface NICWoLStatus {
+  name: string
+  mac: string
+  state: string
+  supports_wol: boolean
+  supported_modes?: string
+  current_mode?: string
+  enabled: boolean
+}
+
+export interface ChassisLEDStatus {
+  id: string
+  name: string
+  brightness: number
+  max_brightness: number
+  trigger?: string
+}
+
+export interface HibernationStatus {
+  internal_eligible_hdd_count: number
+  external_eligible_hdd_count: number
+  flash_protected_count: number
+  active_sync_paused: boolean
+  last_applied_at?: string
+  last_error?: string
+}
+
+export interface HardwarePowerStatus {
+  config: HardwarePowerConfig
+  nics: NICWoLStatus[]
+  leds: ChassisLEDStatus[]
+  hibernation: HibernationStatus
 }

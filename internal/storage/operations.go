@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -155,6 +156,68 @@ func computeNextScrubRun(freq string) string {
 	}
 }
 
+func layerMaxTolerance(mdLevel string, slots int) int {
+	switch strings.ToLower(strings.TrimSpace(mdLevel)) {
+	case "raid1":
+		if slots >= 2 {
+			return slots - 1
+		}
+		return 0
+	case "raid5":
+		if slots >= 3 {
+			return 1
+		}
+		return 0
+	case "raid6":
+		if slots >= 4 {
+			return 2
+		}
+		return 0
+	case "raid10":
+		if slots >= 4 {
+			return 1
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func isMDMemberRebuilding(mdName, rawMember string, _ int, _ bool) (string, bool) {
+	if strings.Contains(rawMember, "(F)") {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(rawMember)
+	if trimmed == "" {
+		return "", false
+	}
+	partName := trimmed
+	if idx := strings.Index(trimmed, "["); idx > 0 {
+		partName = trimmed[:idx]
+	}
+	if partName == "" {
+		return "", false
+	}
+	diskDev, _ := partitionDiskAndNumber(filepath.Join("/dev", partName))
+	if diskDev == "" {
+		return "", false
+	}
+	if strings.Contains(trimmed, "(S)") || strings.Contains(trimmed, "(R)") {
+		return diskDev, true
+	}
+	if mdName != "" {
+		statePath := filepath.Join("/sys/block", mdName, "md", "dev-"+partName, "state")
+		if rawState, err := os.ReadFile(statePath); err == nil {
+			st := strings.TrimSpace(string(rawState))
+			if !strings.Contains(st, "faulty") && (strings.Contains(st, "spare") || strings.Contains(st, "replacement")) {
+				return diskDev, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
 func evaluatePoolHealthView(
 	p PoolRecord,
 	arrays []system.MDArrayInfo,
@@ -162,52 +225,42 @@ func evaluatePoolHealthView(
 	liveJob *PoolJobStatus,
 	deactivated map[string]string,
 ) (healthStatus, healthSummary string, insufficient int, degradedDrives []string, remainingTol int, canRepair bool, minRepairBytes uint64) {
+	healthStatus, healthSummary, insufficient, _, degradedDrives, _, remainingTol, canRepair, minRepairBytes = evaluatePoolHealthViewFull(p, arrays, byDev, liveJob, deactivated)
+	return
+}
+
+func evaluatePoolHealthViewWithUnassigned(
+	p PoolRecord,
+	arrays []system.MDArrayInfo,
+	byDev map[string]system.DiskInfo,
+	liveJob *PoolJobStatus,
+	deactivated map[string]string,
+) (healthStatus, healthSummary string, insufficient int, unassignedMissing int, degradedDrives []string, remainingTol int, canRepair bool, minRepairBytes uint64) {
+	healthStatus, healthSummary, insufficient, unassignedMissing, degradedDrives, _, remainingTol, canRepair, minRepairBytes = evaluatePoolHealthViewFull(p, arrays, byDev, liveJob, deactivated)
+	return
+}
+
+func evaluatePoolHealthViewFull(
+	p PoolRecord,
+	arrays []system.MDArrayInfo,
+	byDev map[string]system.DiskInfo,
+	liveJob *PoolJobStatus,
+	deactivated map[string]string,
+) (healthStatus, healthSummary string, insufficient int, unassignedMissing int, degradedDrives []string, rebuildingDrives []string, remainingTol int, canRepair bool, minRepairBytes uint64) {
 	arrByName := make(map[string]system.MDArrayInfo, len(arrays))
 	for _, a := range arrays {
 		arrByName[a.Name] = a
 	}
 
 	crashed := false
-	diskSlots := len(p.Disks)
-	for _, layer := range p.Layers {
-		if layer.MDDev == "" {
-			continue
-		}
-		if arr, ok := arrByName[filepath.Base(layer.MDDev)]; ok {
-			online := strings.Count(arr.SyncStatus, "U")
-			missing := strings.Count(arr.SyncStatus, "_")
-			if online+missing > diskSlots {
-				diskSlots = online + missing
-			}
-			if arr.SyncStatus != "" && online == 0 {
-				crashed = true
-			}
-		}
-	}
-
 	rt := strings.ToLower(strings.TrimSpace(p.RAIDType))
 	maxTol := 0
-	switch rt {
-	case "raid1", "raid5", "puq-hr1":
-		if diskSlots >= 2 {
-			maxTol = 1
-			if rt == "raid1" && diskSlots > 2 {
-				maxTol = diskSlots - 1
-			}
-		}
-	case "raid6", "puq-hr2":
-		if diskSlots >= 4 {
-			maxTol = 2
-		}
-	case "raid10":
-		if diskSlots >= 4 {
-			maxTol = 1
-		}
-	}
+	minLayerRemTol := -1
 
 	for _, layer := range p.Layers {
 		if layer.MDDev == "" {
 			// Single-disk basic/jbod slice: check disk/partition presence.
+			minLayerRemTol = 0
 			for _, part := range layer.Partitions {
 				diskDev, _ := partitionDiskAndNumber(part)
 				d, ok := byDev[diskDev]
@@ -217,14 +270,11 @@ func evaluatePoolHealthView(
 				} else {
 					_, deact = deactivated[diskDev]
 				}
-				if !ok {
+				if !ok || deact {
 					crashed = true
 					degradedDrives = append(degradedDrives, diskDev)
 					insufficient++
-				} else if deact {
-					crashed = true
-					degradedDrives = append(degradedDrives, diskDev)
-					insufficient++
+					unassignedMissing++
 				}
 			}
 			continue
@@ -232,12 +282,69 @@ func evaluatePoolHealthView(
 
 		arrName := filepath.Base(layer.MDDev)
 		arr, ok := arrByName[arrName]
-		if !ok {
+		if !ok || strings.EqualFold(strings.TrimSpace(arr.State), "inactive") {
 			crashed = true
 			insufficient++
+			unassignedMissing++
+			minLayerRemTol = 0
 			continue
 		}
+
+		online := strings.Count(arr.SyncStatus, "U")
 		missing := strings.Count(arr.SyncStatus, "_")
+		if arr.SyncStatus != "" && online == 0 {
+			crashed = true
+		}
+
+		layerSlots := online + missing
+		if layerSlots == 0 {
+			layerSlots = len(layer.Partitions)
+		}
+		if layerSlots == 0 {
+			layerSlots = len(p.Disks)
+		}
+
+		mdLvl := strings.ToLower(strings.TrimSpace(layer.MDLevel))
+		if mdLvl == "" {
+			mdLvl = strings.ToLower(strings.TrimSpace(arr.RAIDLevel))
+		}
+		if mdLvl == "" {
+			switch rt {
+			case "puq-hr2":
+				mdLvl = "raid6"
+			case "puq-hr1":
+				if layerSlots <= 2 {
+					mdLvl = "raid1"
+				} else {
+					mdLvl = "raid5"
+				}
+			default:
+				mdLvl = rt
+			}
+		}
+
+		lTol := layerMaxTolerance(mdLvl, layerSlots)
+		if lTol > maxTol {
+			maxTol = lTol
+		}
+		layerRemTol := lTol - missing
+		if layerRemTol < 0 {
+			layerRemTol = 0
+		}
+		if minLayerRemTol < 0 || layerRemTol < minLayerRemTol {
+			minLayerRemTol = layerRemTol
+		}
+
+		if lTol == 0 && missing > 0 {
+			crashed = true
+		} else if lTol > 0 && missing > lTol {
+			// RAID 10 can survive multiple failures across separate mirror pairs while keeping online > 0.
+			if mdLvl != "raid10" || online == 0 {
+				crashed = true
+			}
+		}
+
+		nonFailedMembers := 0
 		for _, m := range arr.Members {
 			if strings.Contains(m, "(F)") {
 				partName := m
@@ -248,14 +355,37 @@ func evaluatePoolHealthView(
 				if diskDev != "" {
 					degradedDrives = append(degradedDrives, diskDev)
 				}
+			} else if strings.TrimSpace(m) != "" {
+				nonFailedMembers++
+				if rebDisk, ok := isMDMemberRebuilding(arr.Name, m, layerSlots, missing > 0); ok {
+					rebuildingDrives = append(rebuildingDrives, rebDisk)
+				}
 			}
 		}
+
 		if missing > 0 {
-			minRepairBytes += layer.SliceBytes
+			if minRepairBytes == 0 || layer.SliceBytes < minRepairBytes {
+				minRepairBytes = layer.SliceBytes
+			}
 			if missing > insufficient {
 				insufficient = missing
 			}
+			rebuilding := 0
+			if nonFailedMembers > online {
+				rebuilding = nonFailedMembers - online
+				if rebuilding > missing {
+					rebuilding = missing
+				}
+			}
+			layerUnassigned := missing - rebuilding
+			if layerUnassigned > unassignedMissing {
+				unassignedMissing = layerUnassigned
+			}
 		}
+	}
+
+	if minLayerRemTol < 0 {
+		minLayerRemTol = layerMaxTolerance(rt, len(p.Disks))
 	}
 
 	// Deduplicate degradedDrives list.
@@ -271,37 +401,66 @@ func evaluatePoolHealthView(
 		degradedDrives = uniq
 	}
 
-	if crashed || (insufficient > 0 && maxTol == 0) || (insufficient > maxTol && maxTol > 0) {
-		return "crashed", "Storage pool redundancy exhausted or underlying device offline.", insufficient, degradedDrives, 0, false, minRepairBytes
+	// Deduplicate and sort rebuildingDrives list.
+	if len(rebuildingDrives) > 0 {
+		seen := make(map[string]bool, len(rebuildingDrives))
+		uniq := make([]string, 0, len(rebuildingDrives))
+		for _, d := range rebuildingDrives {
+			if d != "" && !seen[d] {
+				seen[d] = true
+				uniq = append(uniq, d)
+			}
+		}
+		sort.Strings(uniq)
+		rebuildingDrives = uniq
+	}
+
+	if crashed {
+		return "crashed", "Storage pool redundancy exhausted or underlying device offline.", insufficient, unassignedMissing, degradedDrives, rebuildingDrives, 0, false, minRepairBytes
 	}
 
 	if insufficient > 0 {
-		rem := maxTol - insufficient
-		if rem < 0 {
-			rem = 0
-		}
-		canRep := (liveJob == nil || !liveJob.Busy)
+		canRep := unassignedMissing > 0 && (liveJob == nil || !liveJob.Busy)
 		summary := fmt.Sprintf("This storage pool has degraded (%d missing drive slot(s)).", insufficient)
 		if liveJob != nil && liveJob.Busy {
-			summary = fmt.Sprintf("%s (%.1f%%)", liveJob.Label, liveJob.Percent)
+			if unassignedMissing == 0 {
+				summary = fmt.Sprintf("%s (%.1f%%)", liveJob.Label, liveJob.Percent)
+			} else {
+				summary = fmt.Sprintf("%s (%.1f%%) — %d drive slot(s) still missing", liveJob.Label, liveJob.Percent, unassignedMissing)
+			}
 		}
-		return "degraded", summary, insufficient, degradedDrives, rem, canRep, minRepairBytes
+		return "degraded", summary, insufficient, unassignedMissing, degradedDrives, rebuildingDrives, minLayerRemTol, canRep, minRepairBytes
 	}
 
 	if liveJob != nil && liveJob.Busy {
-		return "syncing", fmt.Sprintf("%s (%.1f%%)", liveJob.Label, liveJob.Percent), 0, nil, maxTol, false, 0
+		return "syncing", fmt.Sprintf("%s (%.1f%%)", liveJob.Label, liveJob.Percent), 0, 0, nil, rebuildingDrives, minLayerRemTol, false, 0
 	}
 
-	return "healthy", "Storage pool is healthy.", 0, nil, maxTol, false, 0
+	return "healthy", "Storage pool is healthy.", 0, 0, nil, nil, minLayerRemTol, false, 0
 }
 
 func evaluateStorageHealth(arrays []system.MDArrayInfo, pools []PoolView, vols []VolumeView, unsynced []string, sysSyncBusy bool) (string, string) {
 	degradedPools := 0
 	syncingPools := 0
 	syncSummary := ""
+	activelyRepairingMDNames := make(map[string]bool)
 	for _, p := range pools {
-		if p.HealthStatus == "crashed" || p.HealthStatus == "degraded" {
+		if p.HealthStatus == "crashed" {
 			degradedPools++
+		} else if p.HealthStatus == "degraded" {
+			if p.ActiveJob != nil && p.ActiveJob.Busy && p.UnassignedMissingDrives == 0 {
+				syncingPools++
+				if p.ActiveJob.Label != "" {
+					syncSummary = fmt.Sprintf("%s: %s (%.1f%%)", p.Name, p.ActiveJob.Label, p.ActiveJob.Percent)
+				}
+				for _, l := range p.Layers {
+					if l.MDDev != "" {
+						activelyRepairingMDNames[filepath.Base(l.MDDev)] = true
+					}
+				}
+			} else {
+				degradedPools++
+			}
 		} else if p.HealthStatus == "syncing" || (p.ActiveJob != nil && p.ActiveJob.Busy) {
 			syncingPools++
 			if p.ActiveJob != nil && p.ActiveJob.Label != "" {
@@ -331,6 +490,9 @@ func evaluateStorageHealth(arrays []system.MDArrayInfo, pools []PoolView, vols [
 			continue
 		}
 		if strings.Contains(arr.SyncStatus, "_") {
+			if activelyRepairingMDNames[arr.Name] {
+				continue
+			}
 			degradedDataArrays++
 		}
 	}
@@ -842,8 +1004,23 @@ func (m *Manager) UpdatePoolSettings(poolID, name string, description, stripeCac
 	if idx < 0 {
 		return nil, fmt.Errorf("pool %q not found", poolID)
 	}
+	oldName := cfg.Pools[idx].Name
 	if clean := strings.TrimSpace(name); clean != "" {
 		cfg.Pools[idx].Name = clean
+		if oldName != "" && oldName != clean && len(cfg.DeactivatedDisks) > 0 {
+			for key, reason := range cfg.DeactivatedDisks {
+				if pName, kind, ok := deactivatedReasonPoolName(reason); ok && pName == oldName {
+					switch kind {
+					case "disconnected":
+						cfg.DeactivatedDisks[key] = "Disconnected from " + clean
+					case "replaced":
+						cfg.DeactivatedDisks[key] = "Replaced in " + clean
+					case "failed":
+						cfg.DeactivatedDisks[key] = strings.Replace(reason, "Failed in "+oldName, "Failed in "+clean, 1)
+					}
+				}
+			}
+		}
 	}
 	if description != nil {
 		cfg.Pools[idx].Description = strings.TrimSpace(*description)
@@ -1261,6 +1438,16 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		filteredSpares = append(filteredSpares, hs)
 	}
 	cfg.HotSpares = filteredSpares
+	if len(cfg.DeactivatedDisks) > 0 {
+		sysDisks := system.CollectSystemInfoCached(2 * time.Second).Disks
+		for key, reason := range cfg.DeactivatedDisks {
+			if pName, _, ok := deactivatedReasonPoolName(reason); ok && pName == pool.Name {
+				if !isDeactivatedKeyPresent(key, sysDisks) {
+					delete(cfg.DeactivatedDisks, key)
+				}
+			}
+		}
+	}
 	if err := m.saveConfig(cfg); err != nil {
 		return err
 	}

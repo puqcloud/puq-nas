@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   Activity,
   AlertTriangle,
@@ -18,7 +19,6 @@ import {
   History,
   KeyRound,
   LayoutList,
-  Loader2,
   Lock,
   LogOut,
   MoreHorizontal,
@@ -33,6 +33,7 @@ import {
   Wrench,
   X,
 } from 'lucide-vue-next'
+import PuqLoader from '../components/PuqLoader.vue'
 import ActionButton from '../components/ActionButton.vue'
 import StorageCreationWizard from '../components/StorageCreationWizard.vue'
 import AddDriveWizard from '../components/AddDriveWizard.vue'
@@ -100,6 +101,12 @@ let lastOverviewSSEAt = 0
 const busyAction = ref<string | null>(null)
 const actionErr = ref<string | null>(null)
 const actionMsg = ref<string | null>(null)
+watch(actionMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Storage Manager')
+    actionMsg.value = null
+  }
+})
 const volumeActionErrors = ref<Record<string, string>>({})
 
 // Pool / Volume / Drive UI expansion state (preserved across live polls).
@@ -460,10 +467,11 @@ const topStorageIssues = computed<TopStorageIssue[]>(() => {
   if (!data) return issues
   for (const pool of data.pools || []) {
     if (pool.health_status !== 'degraded' && pool.health_status !== 'crashed') continue
+    const fullRepair = pool.state === 'repairing' && (pool.unassigned_missing_drives ?? 0) === 0
     issues.push({
       key: `pool-${pool.id}`,
-      tone: 'rose',
-      title: `${pool.name}: ${pool.health_status === 'crashed' ? 'Crashed' : 'Degraded'}`,
+      tone: fullRepair ? 'amber' : 'rose',
+      title: `${pool.name}: ${pool.health_status === 'crashed' ? 'Crashed' : fullRepair ? 'Repairing' : 'Degraded'}`,
       message: pool.health_summary || 'Storage pool needs attention. Open Storage for details and repair options.',
       actionLabel: 'Open Storage',
       targetKind: 'pool',
@@ -483,7 +491,7 @@ const topStorageIssues = computed<TopStorageIssue[]>(() => {
     })
   }
   for (const vol of data.volumes || []) {
-    if (vol.mounted && vol.pool_health_status !== 'degraded' && vol.pool_health_status !== 'crashed') continue
+    if (vol.mounted && vol.pool_health_status !== 'crashed') continue
     issues.push({
       key: `vol-${vol.id}`,
       tone: 'rose',
@@ -1026,12 +1034,17 @@ function storageStateLabel(state: string): string {
   }
 }
 
+function isPoolFullyRepairing(pool: PoolView): boolean {
+  return pool.health_status === 'degraded' && Boolean(pool.active_job?.busy) && (pool.unassigned_missing_drives ?? 0) === 0
+}
+
 function poolStateLabel(pool: PoolView): string {
   return storageStateLabel(pool.state)
 }
 
 function volumeStateLabel(vol: VolumeView): string {
-  if (vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed') return 'Degraded'
+  if (vol.pool_health_status === 'crashed' || vol.state === 'critical') return 'Critical'
+  if (!vol.mounted) return 'Locked'
   switch (vol.state) {
     case 'scrubbing':
       return 'Scrubbing'
@@ -1061,8 +1074,8 @@ async function loadOverview(silent = false) {
   if (!silent) {
     initialLoading.value = true
     loadErr.value = null
+    isRefreshingOverview.value = true
   }
-  isRefreshingOverview.value = true
   overviewInFlight = (async () => {
     try {
       const res = await fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 8000)
@@ -1193,6 +1206,23 @@ async function submitCreateVolume() {
       expandedPools.value[targetPoolID] = true
     },
     `Encrypted Btrfs volume "${addVolName.value}" created.`,
+  )
+}
+
+async function expandPoolCapacity(pool: PoolView) {
+  openPoolMenu.value = null
+  void runMutation(
+    `expand-pool-${pool.id}`,
+    async () => {
+      const res = await fetch(`/api/v1/storage/pools/${encodeURIComponent(pool.id)}/expand`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_expand_volume: poolVolumes(pool.id).length === 1 }),
+      })
+      const payload = (await res.json()) as { error?: string }
+      if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    },
+    `Capacity expansion started on ${pool.name}.`,
   )
 }
 
@@ -1878,8 +1908,20 @@ function driveLabelForDev(devPath: string, fallbackName?: string): string {
   return name
 }
 
+function poolDisconnectedSlots(pool: PoolView): string[] {
+  const missing = pool.unassigned_missing_drives ?? pool.missing_drive_slots ?? 0
+  if (missing <= 0) return []
+  return (pool.disconnected_disks || []).slice(0, missing)
+}
+
 function extraMissingSlots(pool: PoolView): number {
-  return Math.max(0, (pool.missing_drive_slots || 0) - (pool.disconnected_disks?.length || 0))
+  const missing = pool.unassigned_missing_drives ?? pool.missing_drive_slots ?? 0
+  if (missing <= 0) return 0
+  return Math.max(0, missing - poolDisconnectedSlots(pool).length)
+}
+
+function isPoolDriveRebuilding(pool: PoolView, devPath: string): boolean {
+  return Boolean((pool.rebuilding_drives || []).includes(devPath))
 }
 
 function missingDriveLabel(devPath: string): string {
@@ -2657,10 +2699,10 @@ onBeforeUnmount(() => {
                   <span
                     class="h-1.5 w-1.5 rounded-full shrink-0"
                     :class="
-                      pool.health_status === 'degraded' || pool.health_status === 'crashed'
-                        ? 'bg-rose-500'
-                        : pool.active_job?.busy
-                          ? 'bg-[#0077e6] animate-pulse'
+                      isPoolFullyRepairing(pool) || pool.active_job?.busy
+                        ? 'bg-[#0077e6] animate-pulse'
+                        : pool.health_status === 'degraded' || pool.health_status === 'crashed'
+                          ? 'bg-rose-500'
                           : 'bg-emerald-400'
                     "
                   />
@@ -2680,9 +2722,10 @@ onBeforeUnmount(() => {
                     aria-label="Repair storage pool or SSD cache"
                     @click="sidebarRepairMenuPool = sidebarRepairMenuPool === pool.id ? null : pool.id"
                   >
-                    <Loader2
+                    <PuqLoader
                       v-if="pool.active_job?.busy || poolCachesNeedingRepair(pool.id).some((c) => c.active_job?.busy)"
-                      class="h-2.5 w-2.5 animate-spin"
+                      variant="spinner"
+                      class="h-2.5 w-2.5"
                     />
                     <Wrench v-else class="h-2.5 w-2.5" />
                     <span>Repair</span>
@@ -2700,7 +2743,7 @@ onBeforeUnmount(() => {
                       @click="sidebarRepairMenuPool = null; openRepairModal(pool)"
                     >
                       <span class="truncate">Repair Storage Pool</span>
-                      <Loader2 v-if="pool.active_job?.busy" class="h-3 w-3 animate-spin shrink-0 text-sky-300" />
+                      <PuqLoader variant="spinner" v-if="pool.active_job?.busy" class="h-3 w-3 shrink-0" />
                     </button>
                     <button
                       v-for="cache in poolCachesNeedingRepair(pool.id)"
@@ -2712,7 +2755,7 @@ onBeforeUnmount(() => {
                       @click="sidebarRepairMenuPool = null; openSSDCacheRepair(cache)"
                     >
                       <span class="truncate">Repair SSD Cache</span>
-                      <Loader2 v-if="cache.active_job?.busy" class="h-3 w-3 animate-spin shrink-0 text-sky-300" />
+                      <PuqLoader variant="spinner" v-if="cache.active_job?.busy" class="h-3 w-3 shrink-0" />
                     </button>
                   </div>
                 </div>
@@ -2734,7 +2777,7 @@ onBeforeUnmount(() => {
                   "
                   @click.stop="openRepairModal(pool)"
                 >
-                  <Loader2 v-if="pool.active_job?.busy" class="h-2.5 w-2.5 animate-spin" />
+                  <PuqLoader v-if="pool.active_job?.busy" variant="spinner" class="h-2.5 w-2.5" />
                   <Wrench v-else class="h-2.5 w-2.5" />
                   <span v-if="pool.active_job?.busy && pool.active_job.percent > 0">{{ pool.active_job.percent.toFixed(0) }}%</span>
                   <span v-else>Repair</span>
@@ -2755,7 +2798,7 @@ onBeforeUnmount(() => {
                   "
                   @click.stop="openSSDCacheRepair(poolCachesNeedingRepair(pool.id)[0])"
                 >
-                  <Loader2 v-if="poolCachesNeedingRepair(pool.id)[0].active_job?.busy" class="h-2.5 w-2.5 animate-spin" />
+                  <PuqLoader v-if="poolCachesNeedingRepair(pool.id)[0].active_job?.busy" variant="spinner" class="h-2.5 w-2.5" />
                   <Wrench v-else class="h-2.5 w-2.5" />
                   <span v-if="poolCachesNeedingRepair(pool.id)[0].active_job?.busy && (poolCachesNeedingRepair(pool.id)[0].active_job?.percent || 0) > 0">
                     {{ (poolCachesNeedingRepair(pool.id)[0].active_job?.percent || 0).toFixed(0) }}%
@@ -2791,7 +2834,7 @@ onBeforeUnmount(() => {
                   "
                   @click.stop="openSSDCacheRepair(cacheForVolume(vol.id)!)"
                 >
-                  <Loader2 v-if="cacheForVolume(vol.id)?.active_job?.busy" class="h-2.5 w-2.5 animate-spin" />
+                  <PuqLoader v-if="cacheForVolume(vol.id)?.active_job?.busy" variant="spinner" class="h-2.5 w-2.5" />
                   <Wrench v-else class="h-2.5 w-2.5" />
                   <span v-if="cacheForVolume(vol.id)?.active_job?.busy && (cacheForVolume(vol.id)?.active_job?.percent || 0) > 0">
                     {{ (cacheForVolume(vol.id)?.active_job?.percent || 0).toFixed(0) }}%
@@ -2886,17 +2929,19 @@ onBeforeUnmount(() => {
           <ActionButton v-if="issue.actionLabel" size="xs" @click="openStorageIssue(issue)">{{ issue.actionLabel }}</ActionButton>
         </div>
       </div>
-      <div v-if="overview && (overview.stale || overview.degraded || overview.initializing || isRefreshingOverview)" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[11px]"
-        :class="overview.stale || overview.degraded ? 'border-amber-500/40 bg-amber-500/10 text-amber-200' : 'border-sky-500/30 bg-sky-500/10 text-sky-200'"
+      <div
+        v-if="overview && (overview.initializing || Boolean(overview.collector_last_error) || (overview.stale && (overview.snapshot_age_ms ?? 0) > 45000))"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[11px]"
+        :class="overview.stale || overview.collector_last_error ? 'border-amber-500/40 bg-amber-500/10 text-amber-200' : 'border-sky-500/30 bg-sky-500/10 text-sky-200'"
       >
         <div class="flex items-center gap-2 min-w-0">
-          <Loader2 v-if="isRefreshingOverview || overview.initializing" class="h-3.5 w-3.5 animate-spin shrink-0" />
+          <PuqLoader variant="spinner" v-if="overview.initializing" class="h-3.5 w-3.5 shrink-0" />
           <AlertTriangle v-else class="h-3.5 w-3.5 shrink-0" />
           <span class="truncate">
             {{
               overview.initializing
                 ? (overview.init_phase || 'Initializing storage overview...')
-                : (overview.stale_warning || (isRefreshingOverview ? 'Updating storage status...' : 'Showing cached storage snapshot.'))
+                : (overview.stale_warning || overview.collector_last_error || 'Showing cached storage snapshot.')
             }}
             <template v-if="overview.lvm_locked && overview.lvm_operation">
               ({{ overview.lvm_operation }})
@@ -2916,10 +2961,6 @@ onBeforeUnmount(() => {
         <span>{{ actionErr }}</span>
         <button type="button" class="text-rose-300 hover:opacity-75 cursor-pointer" @click="actionErr = null"><X class="h-3.5 w-3.5" /></button>
       </div>
-      <div v-if="actionMsg" class="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-emerald-200">
-        <span>{{ actionMsg }}</span>
-        <button type="button" class="text-emerald-300 hover:opacity-75 cursor-pointer" @click="actionMsg = null"><X class="h-3.5 w-3.5" /></button>
-      </div>
 
       <!-- Global Live System RAID Initialization Banner -->
       <div
@@ -2929,7 +2970,7 @@ onBeforeUnmount(() => {
       >
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex items-center gap-2 font-semibold text-[#0077e6]">
-            <Loader2 class="h-4 w-4 animate-spin shrink-0" />
+            <PuqLoader variant="spinner" class="h-4 w-4 shrink-0" />
             <span>
               {{ overview.system_sync_job.label }}... {{ overview.system_sync_job.percent.toFixed(1) }}%
               <template v-if="overview.system_sync_job.total_steps">
@@ -2967,20 +3008,19 @@ onBeforeUnmount(() => {
         <!-- Top System Health Banner -->
         <div class="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 flex flex-wrap items-center justify-between gap-4">
           <div class="flex items-center gap-4">
+            <PuqLoader v-if="overview.health_status === 'syncing'" variant="spinner" class="h-12 w-12 shrink-0" />
             <div
+              v-else
               class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full"
               :class="
                 overview.health_status === 'degraded' || overview.health_status === 'crashed'
                   ? 'bg-rose-500 text-white'
-                  : overview.health_status === 'syncing'
-                    ? 'bg-[#0077e6] text-white'
-                    : overview.health_status === 'warning'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'bg-emerald-500 text-white'
+                  : overview.health_status === 'warning'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-emerald-500 text-white'
               "
             >
               <CheckCircle2 v-if="overview.health_status === 'healthy'" class="h-7 w-7" />
-              <Loader2 v-else-if="overview.health_status === 'syncing'" class="h-7 w-7 animate-spin" />
               <AlertTriangle v-else class="h-7 w-7" />
             </div>
             <div>
@@ -3087,7 +3127,7 @@ onBeforeUnmount(() => {
                 <span
                   class="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold text-white"
                   :class="
-                    vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'
+                    vol.pool_health_status === 'crashed' || vol.state === 'critical'
                       ? 'bg-rose-500'
                       : vol.expanding || vol.active_job?.busy
                         ? 'bg-[#0077e6]'
@@ -3096,8 +3136,8 @@ onBeforeUnmount(() => {
                           : 'bg-amber-500'
                   "
                 >
-                  <Loader2 v-if="(vol.expanding || vol.active_job?.busy) && vol.pool_health_status !== 'degraded' && vol.pool_health_status !== 'crashed'" class="h-2.5 w-2.5 animate-spin" />
-                  <template v-else-if="vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'">!</template>
+                  <PuqLoader v-if="(vol.expanding || vol.active_job?.busy) && vol.pool_health_status !== 'crashed' && vol.state !== 'critical'" variant="spinner" class="h-2.5 w-2.5" />
+                  <template v-else-if="vol.pool_health_status === 'crashed' || vol.state === 'critical'">!</template>
                   <template v-else>&#10003;</template>
                 </span>
               </div>
@@ -3301,32 +3341,32 @@ onBeforeUnmount(() => {
                 <span
                   class="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-bold text-white"
                   :class="
-                    pool.health_status === 'degraded' || pool.health_status === 'crashed'
+                    pool.health_status === 'crashed' || (pool.health_status === 'degraded' && !isPoolFullyRepairing(pool))
                       ? 'bg-rose-500'
                       : pool.active_job?.busy
                         ? 'bg-[#0077e6]'
                         : 'bg-emerald-500'
                   "
                 >
-                  <Loader2 v-if="pool.active_job?.busy && pool.health_status !== 'degraded' && pool.health_status !== 'crashed'" class="h-2.5 w-2.5 animate-spin" />
-                  <template v-else-if="pool.health_status === 'degraded' || pool.health_status === 'crashed'">!</template>
+                  <PuqLoader v-if="pool.active_job?.busy && pool.health_status !== 'crashed' && (pool.health_status !== 'degraded' || isPoolFullyRepairing(pool))" variant="spinner" class="h-2.5 w-2.5" />
+                  <template v-else-if="pool.health_status === 'crashed' || (pool.health_status === 'degraded' && !isPoolFullyRepairing(pool))">!</template>
                   <template v-else>&#10003;</template>
                 </span>
               </div>
               <div>
                 <div class="font-semibold text-sm text-slate-100">{{ pool.name }}</div>
                 <div
-                  v-if="pool.health_status === 'degraded' || pool.health_status === 'crashed'"
+                  v-if="pool.health_status === 'crashed' || (pool.health_status === 'degraded' && !isPoolFullyRepairing(pool))"
                   class="text-[11px] font-semibold text-rose-400 flex items-center gap-1.5"
                 >
                   <span>{{ pool.health_status === 'crashed' ? 'Crashed' : 'Degraded' }}</span>
-                  <span v-if="pool.insufficient_drives > 0" class="font-normal text-rose-300/90">
-                    (Insufficient number of drives: {{ pool.insufficient_drives }})
+                  <span v-if="(pool.unassigned_missing_drives ?? pool.insufficient_drives) > 0" class="font-normal text-rose-300/90">
+                    (Missing drives: {{ pool.unassigned_missing_drives ?? pool.insufficient_drives }})
                   </span>
                 </div>
                 <div v-if="pool.active_job?.busy" class="mt-0.5 space-y-1">
                   <div class="text-[11px] font-medium text-[#0077e6] flex items-center gap-2">
-                    <Loader2 class="h-3 w-3 animate-spin shrink-0" />
+                    <PuqLoader variant="wave" class="h-4 w-4 shrink-0" />
                     <span>
                       {{ pool.active_job.label }}... {{ pool.active_job.percent.toFixed(1) }}%
                       <template v-if="pool.active_job.total_steps && pool.active_job.total_steps > 1">
@@ -3405,6 +3445,15 @@ onBeforeUnmount(() => {
                   >
                     Change RAID Type
                   </button>
+                  <button
+                    v-if="pool.can_expand_capacity && (pool.expandable_bytes ?? 0) > 0"
+                    type="button"
+                    :disabled="Boolean(pool.active_job?.busy) || pool.health_status !== 'healthy'"
+                    class="w-full rounded-lg px-3 py-1.5 text-left font-semibold text-emerald-300 hover:bg-emerald-500/15 disabled:opacity-45 cursor-pointer"
+                    @click="expandPoolCapacity(pool)"
+                  >
+                    Expand Capacity (+{{ formatSize(pool.expandable_bytes ?? 0) }})
+                  </button>
                   <button type="button" class="w-full rounded-lg px-3 py-1.5 text-left hover:bg-slate-800 cursor-pointer" @click="openCreateVolumeModal(pool)">Create Volume</button>
                   <button
                     type="button"
@@ -3443,7 +3492,7 @@ onBeforeUnmount(() => {
               </div>
               <div v-if="cache.active_job?.busy" class="rounded-lg border border-sky-500/30 bg-sky-500/5 p-2 space-y-1">
                 <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-sky-300">
-                  <span class="inline-flex items-center gap-1.5"><Loader2 class="h-3 w-3 animate-spin" /> {{ cache.active_job.label }}... {{ cache.active_job.percent.toFixed(1) }}%</span>
+                  <span class="inline-flex items-center gap-1.5"><PuqLoader variant="spinner" class="h-3 w-3" /> {{ cache.active_job.label }}... {{ cache.active_job.percent.toFixed(1) }}%</span>
                   <span v-if="cache.active_job.eta_text" class="font-mono text-[10px]">{{ cache.active_job.eta_text }}</span>
                 </div>
                 <div class="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
@@ -3500,32 +3549,62 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
+            <!-- Expandable Pool Capacity Banner -->
+            <div
+              v-if="pool.can_expand_capacity && (pool.expandable_bytes ?? 0) > 0 && pool.health_status === 'healthy' && !pool.active_job?.busy"
+              class="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 text-xs flex flex-wrap items-center justify-between gap-3"
+            >
+              <div class="space-y-0.5">
+                <div class="font-semibold text-emerald-300">Unallocated Pool Capacity Available (+{{ formatSize(pool.expandable_bytes ?? 0) }})</div>
+                <div class="text-slate-300 text-[11px]">
+                  Member drives have additional space available for online RAID expansion without downtime.
+                </div>
+              </div>
+              <ActionButton
+                variant="emerald"
+                size="xs"
+                :loading="busyAction === `expand-pool-${pool.id}`"
+                @click.stop="expandPoolCapacity(pool)"
+              >
+                Expand Pool (+{{ formatSize(pool.expandable_bytes ?? 0) }})
+              </ActionButton>
+            </div>
             <!-- Suggestion Box for Degraded / Crashed Pool (#143-#150) -->
             <div
               v-if="pool.health_status === 'degraded' || pool.health_status === 'crashed'"
-              class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-1.5"
+              class="rounded-xl border p-3.5 text-xs space-y-1.5"
+              :class="isPoolFullyRepairing(pool) ? 'border-sky-500/35 bg-sky-500/10' : 'border-amber-500/40 bg-amber-500/10'"
             >
-              <div class="font-semibold text-amber-300 flex items-center gap-2">
-                <AlertTriangle class="h-4 w-4 text-rose-400 shrink-0" />
-                <span>Suggestion</span>
+              <div
+                class="font-semibold flex items-center gap-2"
+                :class="isPoolFullyRepairing(pool) ? 'text-sky-300' : 'text-amber-300'"
+              >
+                <PuqLoader v-if="isPoolFullyRepairing(pool)" variant="spinner" class="h-4 w-4 shrink-0" />
+                <AlertTriangle v-else class="h-4 w-4 text-rose-400 shrink-0" />
+                <span>{{ isPoolFullyRepairing(pool) ? 'Automatic Recovery in Progress' : 'Suggestion' }}</span>
               </div>
               <div class="text-slate-200 leading-relaxed">
-                <span>{{ pool.health_summary }} </span>
-                <template v-if="pool.can_repair && !pool.active_job?.busy">
-                  To resolve the issue,
-                  <button
-                    type="button"
-                    class="text-sky-300 underline font-semibold hover:text-sky-200 cursor-pointer"
-                    @click.stop="openRepairModal(pool)"
-                  >repair</button>
-                  this storage pool now.
+                <template v-if="isPoolFullyRepairing(pool)">
+                  <span>Automatic / background RAID recovery is rebuilding redundancy across all replaced slots; volumes and services remain fully online.</span>
                 </template>
-                <span v-else-if="pool.active_job?.busy" class="text-sky-300 font-medium">
-                  Recovery is currently running in the background; health will remain Degraded until 100% completion.
-                </span>
-                <span v-else-if="pool.min_repair_disk_bytes" class="text-amber-200/90">
-                  Insert or activate an initialized replacement drive (&ge; {{ formatSize(pool.min_repair_disk_bytes) }}) to enable repair.
-                </span>
+                <template v-else>
+                  <span>{{ pool.health_summary }} </span>
+                  <template v-if="pool.can_repair && !pool.active_job?.busy">
+                    To resolve the issue,
+                    <button
+                      type="button"
+                      class="text-sky-300 underline font-semibold hover:text-sky-200 cursor-pointer"
+                      @click.stop="openRepairModal(pool)"
+                    >repair</button>
+                    this storage pool now.
+                  </template>
+                  <span v-else-if="pool.active_job?.busy" class="text-sky-300 font-medium">
+                    Recovery is currently running in the background; health will remain Degraded until 100% completion.
+                  </span>
+                  <span v-else-if="pool.min_repair_disk_bytes" class="text-amber-200/90">
+                    Insert or activate an initialized replacement drive (&ge; {{ formatSize(pool.min_repair_disk_bytes) }}) to enable repair.
+                  </span>
+                </template>
               </div>
             </div>
 
@@ -3598,13 +3677,22 @@ onBeforeUnmount(() => {
                           :class="
                             d.status === 'Deactivated' || (pool.degraded_drives || []).includes(d.dev_path)
                               ? 'text-rose-400'
-                              : 'text-emerald-400'
+                              : isPoolDriveRebuilding(pool, d.dev_path)
+                                ? 'text-sky-300'
+                                : 'text-emerald-400'
                           "
                         >
-                          {{ (pool.degraded_drives || []).includes(d.dev_path) && d.status !== 'Deactivated' ? 'Degraded / Missing' : d.status }}
+                          <template v-if="d.status === 'Deactivated' || (pool.degraded_drives || []).includes(d.dev_path)">
+                            {{ d.status !== 'Deactivated' ? 'Degraded / Missing' : d.status }}
+                          </template>
+                          <span v-else-if="isPoolDriveRebuilding(pool, d.dev_path)" class="inline-flex items-center gap-1.5">
+                            <PuqLoader variant="spinner" class="h-3 w-3 shrink-0" />
+                            <span>Rebuilding</span>
+                          </span>
+                          <template v-else>{{ d.status }}</template>
                         </td>
                       </tr>
-                      <tr v-for="dev in pool.disconnected_disks || []" :key="`missing-${dev}`" class="bg-rose-500/5">
+                      <tr v-for="dev in poolDisconnectedSlots(pool)" :key="`missing-${dev}`" class="bg-rose-500/5">
                         <td class="px-3 py-2 font-mono text-rose-300">{{ missingDriveLabel(dev) }}</td>
                         <td class="px-3 py-2 text-slate-500">Empty drive slot</td>
                         <td class="px-3 py-2 font-mono text-slate-500">—</td>
@@ -3659,7 +3747,7 @@ onBeforeUnmount(() => {
                       <span
                         class="absolute -bottom-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full text-[9px] font-bold text-white"
                         :class="
-                          vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'
+                          vol.pool_health_status === 'crashed' || vol.state === 'critical'
                             ? 'bg-rose-500'
                             : vol.expanding || vol.active_job?.busy
                               ? 'bg-[#0077e6]'
@@ -3668,8 +3756,8 @@ onBeforeUnmount(() => {
                                 : 'bg-amber-500'
                         "
                       >
-                        <Loader2 v-if="(vol.expanding || vol.active_job?.busy) && vol.pool_health_status !== 'degraded' && vol.pool_health_status !== 'crashed'" class="h-2.5 w-2.5 animate-spin" />
-                        <template v-else-if="vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'">!</template>
+                        <PuqLoader v-if="(vol.expanding || vol.active_job?.busy) && vol.pool_health_status !== 'crashed' && vol.state !== 'critical'" variant="spinner" class="h-2.5 w-2.5" />
+                        <template v-else-if="vol.pool_health_status === 'crashed' || vol.state === 'critical'">!</template>
                         <template v-else>&#10003;</template>
                       </span>
                     </div>
@@ -3682,7 +3770,7 @@ onBeforeUnmount(() => {
                       <div class="flex flex-wrap items-center gap-2 text-[11px] font-medium">
                         <span
                           :class="
-                            vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'
+                            vol.pool_health_status === 'crashed' || vol.state === 'critical'
                               ? 'text-rose-400'
                               : vol.mounted
                                 ? 'text-emerald-400'
@@ -3691,11 +3779,11 @@ onBeforeUnmount(() => {
                         >
                           {{ volumeStateLabel(vol) }}
                         </span>
-                        <span v-if="vol.expanding" class="text-[#0077e6] inline-flex items-center gap-1">
-                          <Loader2 class="h-3 w-3 animate-spin" /> Expanding file system...
+                        <span v-if="vol.expanding" class="text-[#0077e6] inline-flex items-center gap-1.5">
+                          <PuqLoader variant="wave" class="h-4 w-4" /> Expanding file system...
                         </span>
-                        <span v-else-if="vol.active_job?.busy" class="text-[#0077e6] inline-flex items-center gap-1">
-                          <Loader2 class="h-3 w-3 animate-spin" /> {{ vol.active_job.label }}... {{ vol.active_job.percent.toFixed(1) }}%
+                        <span v-else-if="vol.active_job?.busy" class="text-[#0077e6] inline-flex items-center gap-1.5">
+                          <PuqLoader variant="wave" class="h-4 w-4" /> {{ vol.active_job.label }}... {{ vol.active_job.percent.toFixed(1) }}%
                         </span>
                       </div>
                     </div>
@@ -3733,7 +3821,7 @@ onBeforeUnmount(() => {
                         <button type="button" class="w-full rounded-lg px-3 py-1.5 text-left hover:bg-slate-800" @click="expandVolumeMax(vol)">Expand Max Capacity</button>
                         <button
                           type="button"
-                          :disabled="vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'"
+                          :disabled="vol.pool_health_status === 'crashed' || vol.state === 'critical' || Boolean(vol.active_job?.busy)"
                           class="w-full rounded-lg px-3 py-1.5 text-left hover:bg-slate-800 disabled:opacity-45"
                           @click="triggerVolumeScrub(vol)"
                         >Data Scrubbing</button>
@@ -3785,7 +3873,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300 font-medium hover:bg-emerald-500/30 cursor-pointer"
                         @click="openVolumeDedupModal(vol)"
                       >
-                        <Loader2 class="h-3 w-3 animate-spin" /> {{ (vol.dedup_note || 'Deduplicating...').replace(/\.{4,}/g, '...') }}
+                        <PuqLoader variant="spinner" class="h-3 w-3" /> {{ (vol.dedup_note || 'Deduplicating...').replace(/\.{4,}/g, '...') }}
                       </button>
                       <button
                         v-if="vol.defrag_state === 'running'"
@@ -3793,7 +3881,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 rounded bg-sky-500/20 px-2 py-0.5 text-sky-300 font-medium hover:bg-sky-500/30 cursor-pointer"
                         @click="openVolumeOpsHistory(vol)"
                       >
-                        <Loader2 class="h-3 w-3 animate-spin" /> Analyzing...
+                        <PuqLoader variant="spinner" class="h-3 w-3" /> Analyzing...
                       </button>
                       <button
                         v-if="vol.balance_state === 'running'"
@@ -3801,7 +3889,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 rounded bg-sky-500/20 px-2 py-0.5 text-sky-300 font-medium hover:bg-sky-500/30 cursor-pointer"
                         @click="openVolumeOpsHistory(vol)"
                       >
-                        <Loader2 class="h-3 w-3 animate-spin" /> Balancing...
+                        <PuqLoader variant="spinner" class="h-3 w-3" /> Balancing...
                       </button>
                       <button
                         v-if="vol.scrub_state === 'running'"
@@ -3809,7 +3897,7 @@ onBeforeUnmount(() => {
                         class="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2 py-0.5 text-amber-300 font-medium hover:bg-amber-500/30 cursor-pointer"
                         @click="openVolumeOpsHistory(vol)"
                       >
-                        <Loader2 class="h-3 w-3 animate-spin" /> Scrubbing...
+                        <PuqLoader variant="spinner" class="h-3 w-3" /> Scrubbing...
                       </button>
                       <ActionButton size="xs" @click="openVolumeOpsHistory(vol)">
                         <History class="h-3 w-3 text-slate-300" /> Operations / History
@@ -3825,7 +3913,7 @@ onBeforeUnmount(() => {
                       </ActionButton>
                       <ActionButton
                         size="xs"
-                        :disabled="!vol.mounted || vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed'"
+                        :disabled="!vol.mounted || vol.pool_health_status === 'crashed' || vol.state === 'critical'"
                         :loading="vol.dedup_state === 'running'"
                         @click="openVolumeDedupModal(vol)"
                       >
@@ -3836,7 +3924,7 @@ onBeforeUnmount(() => {
                       </ActionButton>
                       <ActionButton
                         size="xs"
-                        :disabled="!vol.mounted || vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed' || (Boolean(vol.active_job?.busy) && vol.defrag_state !== 'running')"
+                        :disabled="!vol.mounted || vol.pool_health_status === 'crashed' || vol.state === 'critical' || (Boolean(vol.active_job?.busy) && vol.defrag_state !== 'running')"
                         :loading="busyAction === `defrag-vol-${vol.id}` || vol.defrag_state === 'running'"
                         @click="vol.defrag_state === 'running' ? openVolumeOpsHistory(vol) : (confirmDefragVolume = vol)"
                       >
@@ -3844,7 +3932,7 @@ onBeforeUnmount(() => {
                       </ActionButton>
                       <ActionButton
                         size="xs"
-                        :disabled="!vol.mounted || vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed' || (Boolean(vol.active_job?.busy) && vol.balance_state !== 'running')"
+                        :disabled="!vol.mounted || vol.pool_health_status === 'crashed' || vol.state === 'critical' || (Boolean(vol.active_job?.busy) && vol.balance_state !== 'running')"
                         :loading="busyAction === `balance-vol-${vol.id}` || vol.balance_state === 'running'"
                         @click="vol.balance_state === 'running' ? openVolumeOpsHistory(vol) : runBalanceVolume(vol)"
                       >
@@ -3852,7 +3940,7 @@ onBeforeUnmount(() => {
                       </ActionButton>
                       <ActionButton
                         size="xs"
-                        :disabled="vol.pool_health_status === 'degraded' || vol.pool_health_status === 'crashed' || (Boolean(vol.active_job?.busy) && vol.scrub_state !== 'running')"
+                        :disabled="!vol.mounted || vol.pool_health_status === 'crashed' || vol.state === 'critical' || (Boolean(vol.active_job?.busy) && vol.scrub_state !== 'running')"
                         :loading="busyAction === `scrub-vol-${vol.id}` || vol.scrub_state === 'running'"
                         @click="vol.scrub_state === 'running' ? openVolumeOpsHistory(vol) : triggerVolumeScrub(vol)"
                       >
@@ -3868,7 +3956,7 @@ onBeforeUnmount(() => {
                     <div v-if="cacheForVolume(vol.id)" class="space-y-1 text-[11px]">
                       <div class="flex justify-between"><span class="text-slate-400">Status</span><span class="font-mono" :class="cacheForVolume(vol.id)?.status === 'Healthy' ? 'text-emerald-300' : 'text-amber-300'">{{ cacheForVolume(vol.id)?.status }}<span v-if="cacheForVolume(vol.id)?.state && cacheForVolume(vol.id)?.state !== 'healthy'"> · {{ storageStateLabel(cacheForVolume(vol.id)!.state || '') }}</span></span></div>
                       <div v-if="cacheForVolume(vol.id)?.active_job?.busy" class="rounded-lg border border-sky-500/30 bg-sky-500/5 p-2 space-y-1">
-                        <div class="flex justify-between gap-2 text-sky-300"><span class="inline-flex items-center gap-1"><Loader2 class="h-3 w-3 animate-spin" /> {{ String(cacheForVolume(vol.id)?.active_job?.label || '').replace(/\.+$/, '') }}... {{ (cacheForVolume(vol.id)?.active_job?.percent || 0).toFixed(1) }}%</span></div>
+                        <div class="flex justify-between gap-2 text-sky-300"><span class="inline-flex items-center gap-1"><PuqLoader variant="spinner" class="h-3 w-3" /> {{ String(cacheForVolume(vol.id)?.active_job?.label || '').replace(/\.+$/, '') }}... {{ (cacheForVolume(vol.id)?.active_job?.percent || 0).toFixed(1) }}%</span></div>
                         <div class="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden"><div class="h-full bg-[#0077e6] transition-all" :style="{ width: `${Math.max(3, cacheForVolume(vol.id)?.active_job?.percent || 0)}%` }" /></div>
                       </div>
                       <div v-if="cacheForVolume(vol.id)?.message" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">{{ cacheForVolume(vol.id)?.message }}</div>
@@ -4473,7 +4561,7 @@ onBeforeUnmount(() => {
                     class="text-[11px] font-medium flex items-center gap-1.5"
                     :class="d.status === 'Healthy' || d.status === 'Initialized' ? 'text-emerald-500' : d.status === 'Deactivated' ? 'text-rose-500' : d.status === 'Initializing' ? 'text-[#0077e6]' : d.status === 'Not Initialized' || d.status === 'Hot Spare' ? 'text-amber-500' : 'text-sky-400'"
                   >
-                    <Loader2 v-if="d.status === 'Initializing'" class="h-3 w-3 animate-spin" />
+                    <PuqLoader variant="spinner" v-if="d.status === 'Initializing'" class="h-3 w-3" />
                     <span>{{ d.status }}</span>
                   </div>
                 </div>
@@ -5176,7 +5264,7 @@ onBeforeUnmount(() => {
           <div v-if="volumeDedupModal.report" class="space-y-3">
             <div v-if="volumeDedupModal.report.state === 'running'" class="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3.5 space-y-2">
               <div class="flex items-center justify-between font-medium text-sky-200">
-                <span class="inline-flex items-center gap-1.5"><Loader2 class="h-3.5 w-3.5 animate-spin" /> {{ volumeDedupModal.report.phase || 'Deduplicating...' }}</span>
+                <span class="inline-flex items-center gap-1.5"><PuqLoader variant="spinner" class="h-3.5 w-3.5" /> {{ volumeDedupModal.report.phase || 'Deduplicating...' }}</span>
                 <span class="font-mono">{{ volumeDedupModal.report.percent }}%</span>
               </div>
               <div class="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
@@ -5560,7 +5648,7 @@ onBeforeUnmount(() => {
 
         <InlineErrorAlert :message="driveToolErr" />
         <div v-if="benchmarkModal.state?.job" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200 flex items-center gap-2">
-          <Loader2 v-if="benchmarkModal.state.job.status === 'running'" class="h-4 w-4 animate-spin shrink-0" />
+          <PuqLoader variant="spinner" v-if="benchmarkModal.state.job.status === 'running'" class="h-4 w-4 shrink-0" />
           <div>
             <template v-if="benchmarkModal.state.job.status === 'queued'">Queued — position {{ benchmarkModal.state.job.queue_position || benchmarkModal.state.queue_position }} in the global benchmark queue.</template>
             <template v-else-if="benchmarkModal.state.job.status === 'running'">Running <span class="font-mono">{{ benchmarkModal.state.job.current_test || 'read' }}</span> ({{ benchmarkModal.state.job.completed_tests }}/{{ benchmarkModal.state.job.total_tests }}) — {{ benchmarkModal.state.job.size_gib || benchmarkModal.sizeGiB }} GiB.</template>
@@ -5653,7 +5741,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="volumeBenchmarkModal.state?.job" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-200 flex items-center gap-2">
-          <Loader2 v-if="volumeBenchmarkModal.state.job.status === 'running'" class="h-4 w-4 animate-spin shrink-0" />
+          <PuqLoader variant="spinner" v-if="volumeBenchmarkModal.state.job.status === 'running'" class="h-4 w-4 shrink-0" />
           <div>
             <template v-if="volumeBenchmarkModal.state.job.status === 'queued'">Queued — position {{ volumeBenchmarkModal.state.job.queue_position || volumeBenchmarkModal.state.queue_position }} in the volume benchmark queue.</template>
             <template v-else-if="volumeBenchmarkModal.state.job.status === 'running'">Running <span class="font-mono">{{ volumeBenchmarkModal.state.job.current_test || 'read' }}</span> ({{ volumeBenchmarkModal.state.job.completed_tests }}/{{ volumeBenchmarkModal.state.job.total_tests }}) — {{ volumeBenchmarkModal.state.job.size_gib || volumeBenchmarkModal.sizeGiB }} GiB.</template>

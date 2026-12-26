@@ -245,10 +245,10 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 		}
 	}
 
-	spinnerHTML := ""
+	spinnerHTML := `<img src="/branding/puq-cube-64.webp" alt="" width="28" height="28" style="object-fit:contain;flex-shrink:0;" />`
 	reloadScript := ""
 	if autoReloadMs > 0 {
-		spinnerHTML = `<div class="spinner" aria-hidden="true"></div>`
+		spinnerHTML = `<img src="/branding/loaders/puq-loader-float.webp" alt="" width="44" height="44" style="object-fit:contain;flex-shrink:0;" />`
 		reloadScript = fmt.Sprintf(`<script>setTimeout(function(){window.location.reload();},%d);</script>`, autoReloadMs)
 	}
 
@@ -262,6 +262,7 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <title>%s</title>
   <style>
     :root { color-scheme: %s; }

@@ -21,7 +21,13 @@ from datetime import datetime, timezone
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
-from puqnas_logo import PUQNAS_LOGO_LINES, PUQNAS_SUBTITLE
+from puqnas_logo import (
+    PUQNAS_COLOR_ASCII_LINES,
+    PUQNAS_LOGO_LINES,
+    PUQNAS_SUBTITLE,
+    PUQNAS_VT_PALETTE_INIT,
+)
+import patch_ovmf_logo
 
 
 def load_usb_builder_module(repo_root):
@@ -47,6 +53,9 @@ def copy_pkg_libs(extracted, lib_pkgs, tool_pkg_set, target_root):
         "openssh-server", "openssh-sftp-server", "openssh-client", "acl",
         "iptables", "i965-va-driver", "intel-media-va-driver", "intel-gpu-tools",
         "ocl-icd-libopencl1",
+        "qemu-system-x86", "qemu-system-common", "qemu-utils", "swtpm", "swtpm-libs", "swtpm-tools",
+        "gnutls-bin", "virtiofsd", "zstd", "lzop",
+        "lm-sensors", "ipmitool",
     }
     lib_subs = [
         "lib/x86_64-linux-gnu",
@@ -54,6 +63,7 @@ def copy_pkg_libs(extracted, lib_pkgs, tool_pkg_set, target_root):
         "usr/lib/x86_64-linux-gnu/ceph",
         "usr/lib/x86_64-linux-gnu/samba",
         "usr/lib/x86_64-linux-gnu/ldb",
+        "usr/lib/x86_64-linux-gnu/swtpm",
         "lib64",
         "usr/lib64",
     ]
@@ -89,6 +99,7 @@ def copy_pkg_libs(extracted, lib_pkgs, tool_pkg_set, target_root):
             "usr/lib/x86_64-linux-gnu/xtables",
             "lib/x86_64-linux-gnu/xtables",
             "usr/lib/x86_64-linux-gnu/dri",
+            "usr/lib/x86_64-linux-gnu/qemu",
             "etc/OpenCL/vendors",
         ]:
             src_mod = os.path.join(ext, mod_sub)
@@ -258,6 +269,7 @@ def main():
     puqnas_jobs_bin = os.path.join(repo_root, "bin", "puqnas-jobs")
     puqnas_monitor_bin = os.path.join(repo_root, "bin", "puqnas-monitor")
     puqnas_apps_bin = os.path.join(repo_root, "bin", "puqnas-apps")
+    puqnas_vm_bin = os.path.join(repo_root, "bin", "puqnas-vm")
     puqnas_hello_app_bin = os.path.join(repo_root, "bin", "puqnas-hello-app")
     puqnas_usb_bin = os.path.join(repo_root, "bin", "puqnas-usb")
     puqctl_bin = os.path.join(repo_root, "bin", "puqctl")
@@ -269,6 +281,7 @@ def main():
         puqnas_jobs_bin,
         puqnas_monitor_bin,
         puqnas_apps_bin,
+        puqnas_vm_bin,
         puqnas_hello_app_bin,
         puqnas_usb_bin,
         puqctl_bin,
@@ -296,11 +309,15 @@ def main():
         "iproute2", "ethtool", "nftables", "snmpd", "sudo", "bash", "ncurses-base", "libpam-modules", "libpam-modules-bin",
         "htop", "nano", "atop", "mc", "mc-data", "screen",
         "pci.ids", "usb.ids", "pciutils", "usbutils", "ca-certificates", "tzdata",
+        "lm-sensors", "ipmitool",
         "vainfo", "clinfo", "ocl-icd-libopencl1", "i965-va-driver", "intel-media-va-driver", "intel-gpu-tools",
         "containerd", "runc", "tini", "docker.io", "docker-cli", "docker-compose", "iptables",
+        "qemu-system-x86", "qemu-system-common", "qemu-system-data", "qemu-utils",
+        "ovmf", "seabios", "ipxe-qemu", "swtpm", "swtpm-libs", "swtpm-tools", "gnutls-bin",
+        "virtiofsd", "zstd", "lzop",
     ]
     lib_pkgs = ub.resolve_lib_packages(pkgs, tool_pkgs)
-    for extra_pkg in ["libtirpc-common", "netbase", "ncurses-base", "mc-data", "pci.ids", "usb.ids", "ca-certificates", "tzdata"]:
+    for extra_pkg in ["libtirpc-common", "netbase", "ncurses-base", "mc-data", "pci.ids", "usb.ids", "ca-certificates", "tzdata", "libsensors-config", "freeipmi-common"]:
         if extra_pkg in pkgs and extra_pkg not in lib_pkgs:
             lib_pkgs.append(extra_pkg)
     needed_pkgs = [kernel_pkg_name, "busybox-static"] + [
@@ -376,9 +393,7 @@ echo "[PUQ-NAS OS Initrd] Mounting slot=$SLOT uuid=$SYS_UUID..."
 sleep 2
 
 assemble_md0_resilient() {{
-  if mdadm --assemble /dev/md0 --uuid="$SYS_UUID" --run >/dev/null 2>&1; then
-    return 0
-  fi
+  ALLOW_DEGRADED="${{1:-0}}"
 
   BEST_EV=""
   BEST_RD=""
@@ -402,31 +417,56 @@ assemble_md0_resilient() {{
     fi
   done
 
-  [ -n "$BEST_EV" ] || return 1
-  BEST_PARTS=""
-  for entry in $CANDS; do
-    p="${{entry%%:*}}"
-    rest="${{entry#*:}}"
-    rd="${{rest%%:*}}"
-    ev="${{rest#*:}}"
-    if [ "$rd" = "$BEST_RD" ] && [ "$ev" = "$BEST_EV" ]; then
-      BEST_PARTS="$BEST_PARTS $p"
-    fi
-  done
+  if [ -n "$BEST_EV" ]; then
+    BEST_PARTS=""
+    BEST_COUNT=0
+    for entry in $CANDS; do
+      p="${{entry%%:*}}"
+      rest="${{entry#*:}}"
+      rd="${{rest%%:*}}"
+      ev="${{rest#*:}}"
+      if [ "$rd" = "$BEST_RD" ] && [ "$ev" = "$BEST_EV" ]; then
+        BEST_PARTS="$BEST_PARTS $p"
+        BEST_COUNT=$((BEST_COUNT + 1))
+      fi
+    done
 
-  [ -n "$BEST_PARTS" ] || return 1
-  echo "[PUQ-NAS OS Initrd] Resilient md0 assembly from:$BEST_PARTS (events=$BEST_EV raid_devices=$BEST_RD)"
-  mdadm --stop /dev/md0 >/dev/null 2>&1 || true
-  if mdadm --assemble /dev/md0 --run $BEST_PARTS >/dev/null 2>&1; then
+    if [ -n "$BEST_PARTS" ]; then
+      if [ "$ALLOW_DEGRADED" != "1" ] && [ "$BEST_COUNT" -lt "$BEST_RD" ]; then
+        echo "[PUQ-NAS OS Initrd] Waiting for md0 RAID members ($BEST_COUNT/$BEST_RD)..."
+        return 1
+      fi
+      echo "[PUQ-NAS OS Initrd] Assembling md0 from:$BEST_PARTS ($BEST_COUNT/$BEST_RD, events=$BEST_EV)"
+      mdadm --stop /dev/md0 >/dev/null 2>&1 || true
+      if mdadm --assemble /dev/md0 --run $BEST_PARTS >/dev/null 2>&1; then
+        return 0
+      fi
+      if [ "$ALLOW_DEGRADED" = "1" ]; then
+        mdadm --assemble /dev/md0 --force --run $BEST_PARTS
+        return $?
+      fi
+      return 1
+    fi
+  fi
+
+  if [ "$ALLOW_DEGRADED" = "1" ]; then
+    mdadm --assemble /dev/md0 --uuid="$SYS_UUID" --run >/dev/null 2>&1
+    return $?
+  fi
+
+  if mdadm --assemble /dev/md0 --uuid="$SYS_UUID" >/dev/null 2>&1; then
     return 0
   fi
-  mdadm --assemble /dev/md0 --force --run $BEST_PARTS
+  mdadm --stop /dev/md0 >/dev/null 2>&1 || true
+  return 1
 }}
 
 ASSEMBLED=0
-for _try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+for _try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if [ -n "$SYS_UUID" ]; then
-    assemble_md0_resilient && ASSEMBLED=1 && break
+    ALLOW_DEGRADED=0
+    [ "$_try" -eq 20 ] && ALLOW_DEGRADED=1
+    assemble_md0_resilient "$ALLOW_DEGRADED" && ASSEMBLED=1 && break
   fi
   sleep 1
 done
@@ -515,8 +555,10 @@ exec switch_root /newroot /sbin/init
             "usr/share/puqnas/seed-apps/puq-cloud-workspace/locales", "usr/share/puqnas/seed-apps/puq-cloud-workspace/assets",
             "usr/share/puqnas/seed-apps/puq-notes-stack/locales", "usr/share/puqnas/seed-apps/puq-notes-stack/assets",
             "usr/share/puqnas/seed-apps/puq-port-probe/locales", "usr/share/puqnas/seed-apps/puq-port-probe/assets",
+            "usr/share/puqnas/vm-boot", "usr/share/puqnas/ovmf", "usr/share/OVMF",
+            "usr/share/qemu", "usr/share/seabios", "usr/share/ipxe", "usr/libexec/qemu",
             "etc", "etc/lvm", "etc/samba", "etc/security", "etc/sudoers.d", "etc/pam.d", "etc/puqnas/services.d", "etc/bash_completion.d", "export",
-            "proc", "sys", "dev", "run", "run/sshd", "run/rpcbind", "run/puqnas/sockets", "run/puqnas/ssh", "run/puqnas/snmp", "run/puqnas/apps", "run/puqnas/docker", "tmp", "var/log", "var/log/puqnas", "var/log/puqnas/apps", "var/lib/snmp",
+            "proc", "sys", "dev", "run", "run/sshd", "run/rpcbind", "run/puqnas/sockets", "run/puqnas/ssh", "run/puqnas/snmp", "run/puqnas/apps", "run/puqnas/docker", "run/puqnas/vm", "tmp", "var/log", "var/log/puqnas", "var/log/puqnas/apps", "var/lib/snmp",
             "var/lib/nfs/v4recovery", "var/lib/nfs/sm", "var/lib/nfs/sm.bak",
             "mnt/md0", "mnt/vault", "mnt/volumes", "mnt/foreign", "mnt/external",
             "lib", "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu/security", "usr/share", "lib64", "usr/lib64",
@@ -526,7 +568,7 @@ exec switch_root /newroot /sbin/init
 
         install_busybox(bb_src, root_dir, [
             "sh", "ash", "mkdir", "rmdir", "cat", "cp", "ls", "grep", "egrep", "fgrep", "awk",
-            "sed", "sleep", "echo", "udhcpc", "poweroff", "reboot", "uname",
+            "sed", "sleep", "echo", "udhcpc", "uname",
             "dmesg", "insmod", "lsmod", "ps", "df", "du", "head", "tail", "tr", "cut",
             "sort", "uniq", "wc", "printf", "test", "[", "chmod", "chown", "chgrp", "ln", "rm", "mv", "touch", "hostname",
             "clear", "whoami", "who", "id", "groups", "env", "top", "free", "vi", "less", "more", "which", "find", "xargs",
@@ -545,6 +587,7 @@ exec switch_root /newroot /sbin/init
             ("puqnas-jobs", puqnas_jobs_bin),
             ("puqnas-monitor", puqnas_monitor_bin),
             ("puqnas-apps", puqnas_apps_bin),
+            ("puqnas-vm", puqnas_vm_bin),
         ]:
             dst = os.path.join(root_dir, "usr/libexec/puqnas", name)
             shutil.copy2(src, dst)
@@ -568,6 +611,10 @@ exec switch_root /newroot /sbin/init
                     shutil.copy2(src_f, os.path.join(seed_dst_dir, rel_seed))
         shutil.copy2(puqnas_usb_bin, os.path.join(root_dir, "usr/local/bin/puqnas-usb"))
         os.chmod(os.path.join(root_dir, "usr/local/bin/puqnas-usb"), 0o755)
+        for pwr_cmd in ("reboot", "poweroff", "halt", "shutdown"):
+            os.symlink("/usr/libexec/puqnas/puqnas-system", os.path.join(root_dir, "sbin", pwr_cmd))
+        for pwr_cmd in ("reboot", "poweroff"):
+            os.symlink("/usr/libexec/puqnas/puqnas-system", os.path.join(root_dir, "bin", pwr_cmd))
 
         service_manifests = [
             (
@@ -735,9 +782,9 @@ exec switch_root /newroot /sbin/init
                     "health_url": "http://unix/healthz",
                     "restart_policy": "always",
                     "enabled": True,
-                    "nice": 5,
+                    "nice": 0,
                     "io_class": "best-effort",
-                    "io_priority": 5,
+                    "io_priority": 2,
                     "oom_score_adj": 200,
                 },
             ),
@@ -761,6 +808,28 @@ exec switch_root /newroot /sbin/init
                     "io_class": "idle",
                     "io_priority": 7,
                     "oom_score_adj": 500,
+                },
+            ),
+            (
+                "10-vm.json",
+                {
+                    "id": "vm",
+                    "name": "Virtual Machine Manager",
+                    "description": "Stage 2 KVM/QEMU hypervisor, virtual switches, snapshots, backups, Cloud-Init, and VM firewall",
+                    "binary": "/usr/libexec/puqnas/puqnas-vm",
+                    "stage": 2,
+                    "startup_priority": 50,
+                    "critical": False,
+                    "depends_on": ["system", "gateway", "storage", "jobs"],
+                    "socket_path": "/run/puqnas/sockets/vm.sock",
+                    "health_url": "http://unix/healthz",
+                    "restart_policy": "always",
+                    "enabled": True,
+                    "memlock_unlimited": True,
+                    "nice": -2,
+                    "io_class": "best-effort",
+                    "io_priority": 2,
+                    "oom_score_adj": -300,
                 },
             ),
         ]
@@ -803,6 +872,8 @@ exec switch_root /newroot /sbin/init
             ("nfs-common", ["showmount"], "showmount"),
             ("rpcbind", ["rpcbind"], "rpcbind"),
             ("iproute2", ["ip"], "ip"),
+            ("iproute2", ["bridge"], "bridge"),
+            ("iproute2", ["tc"], "tc"),
             ("nftables", ["nft"], "nft"),
         ]
         for pkg_key, cands, dst_name in runtime_tools:
@@ -870,6 +941,19 @@ exec switch_root /newroot /sbin/init
             ("docker.io", ["docker-proxy"], "usr/bin/docker-proxy"),
             ("docker-cli", ["docker"], "usr/bin/docker"),
             ("iptables", ["xtables-nft-multi"], "usr/sbin/xtables-nft-multi"),
+            ("qemu-system-x86", ["qemu-system-x86_64"], "usr/bin/qemu-system-x86_64"),
+            ("qemu-utils", ["qemu-img"], "usr/bin/qemu-img"),
+            ("qemu-utils", ["qemu-nbd"], "usr/bin/qemu-nbd"),
+            ("qemu-utils", ["qemu-io"], "usr/bin/qemu-io"),
+            ("swtpm", ["swtpm"], "usr/bin/swtpm"),
+            ("swtpm-tools", ["swtpm_setup"], "usr/bin/swtpm_setup"),
+            ("swtpm-tools", ["swtpm_ioctl"], "usr/bin/swtpm_ioctl"),
+            ("swtpm-tools", ["swtpm_cert"], "usr/bin/swtpm_cert"),
+            ("gnutls-bin", ["certtool"], "usr/bin/certtool"),
+            ("zstd", ["zstd"], "usr/bin/zstd"),
+            ("lzop", ["lzop"], "usr/bin/lzop"),
+            ("lm-sensors", ["sensors"], "usr/bin/sensors"),
+            ("ipmitool", ["ipmitool"], "usr/bin/ipmitool"),
         ]
         for pkg_key, cands, dst_rel in usr_runtime_tools:
             src_bin = ub.find_pkg_binary(extracted[pkg_key], cands)
@@ -894,6 +978,53 @@ exec switch_root /newroot /sbin/init
             sbin_link = os.path.join(root_dir, "sbin", ipt_name)
             if not os.path.exists(sbin_link) and not os.path.islink(sbin_link):
                 os.symlink("/usr/sbin/xtables-nft-multi", sbin_link)
+        for vfs_cand in (
+            os.path.join(extracted["virtiofsd"], "usr/libexec/virtiofsd"),
+            os.path.join(extracted["virtiofsd"], "usr/lib/qemu/virtiofsd"),
+        ):
+            if os.path.isfile(vfs_cand):
+                os.makedirs(os.path.join(root_dir, "usr/libexec"), exist_ok=True)
+                shutil.copy2(vfs_cand, os.path.join(root_dir, "usr/libexec/virtiofsd"))
+                os.chmod(os.path.join(root_dir, "usr/libexec/virtiofsd"), 0o755)
+                break
+        for share_pkg, share_rel in (
+            ("qemu-system-data", "usr/share/qemu"),
+            ("qemu-system-common", "usr/share/qemu"),
+            ("qemu-system-common", "usr/lib/x86_64-linux-gnu/qemu"),
+            ("seabios", "usr/share/seabios"),
+            ("ipxe-qemu", "usr/share/ipxe"),
+            ("ipxe-qemu", "usr/share/qemu"),
+            ("ovmf", "usr/share/qemu"),
+        ):
+            src_sh = os.path.join(extracted[share_pkg], share_rel)
+            if os.path.isdir(src_sh):
+                shutil.copytree(src_sh, os.path.join(root_dir, share_rel), symlinks=True, dirs_exist_ok=True)
+        for etc_cfg in ("etc/swtpm_setup.conf", "etc/swtpm-localca.conf", "etc/swtpm-localca.options"):
+            src_cfg = os.path.join(extracted["swtpm-tools"], etc_cfg)
+            if os.path.isfile(src_cfg):
+                shutil.copy2(src_cfg, os.path.join(root_dir, etc_cfg))
+        for fd_path in glob.glob(os.path.join(extracted["ovmf"], "**", "OVMF_*.fd"), recursive=True):
+            shutil.copy2(fd_path, os.path.join(root_dir, "usr/share/OVMF", os.path.basename(fd_path)))
+        boot_assets_dir = os.path.join(repo_root, "docs", "branding-logo-pack", "05-kvm-hypervisor-boot")
+        if os.path.isdir(boot_assets_dir):
+            for fn in sorted(os.listdir(boot_assets_dir)):
+                src_a = os.path.join(boot_assets_dir, fn)
+                if os.path.isfile(src_a):
+                    shutil.copy2(src_a, os.path.join(root_dir, "usr/share/puqnas/vm-boot", fn))
+        ovmf_std = os.path.join(root_dir, "usr/share/OVMF/OVMF_CODE_4M.fd")
+        ovmf_sec = os.path.join(root_dir, "usr/share/OVMF/OVMF_CODE_4M.secboot.fd")
+        bmp_lockup = os.path.join(root_dir, "usr/share/puqnas/vm-boot/puq-nas-ovmf-1024x768.bmp")
+        bmp_cube = os.path.join(root_dir, "usr/share/puqnas/vm-boot/puq-cube-boot-1024x768.bmp")
+        for src_fd, bmp, out_name in (
+            (ovmf_std, bmp_lockup, "OVMF_CODE_PUQ_4M.fd"),
+            (ovmf_sec, bmp_lockup, "OVMF_CODE_PUQ_4M.secboot.fd"),
+            (ovmf_std, bmp_cube, "OVMF_CODE_PUQ_CUBE_4M.fd"),
+            (ovmf_sec, bmp_cube, "OVMF_CODE_PUQ_CUBE_4M.secboot.fd"),
+        ):
+            if os.path.isfile(src_fd) and os.path.isfile(bmp):
+                out_fd = os.path.join(root_dir, "usr/share/puqnas/ovmf", out_name)
+                patch_ovmf_logo.patch_ovmf_fd(src_fd, bmp, out_fd)
+                patch_ovmf_logo.verify_ovmf_fd(out_fd)
         for mc_pkg in ("mc-data", "mc"):
             for sub_rel in ("usr/share/mc", "etc/mc", "usr/lib/mc"):
                 src_mc = os.path.join(extracted[mc_pkg], sub_rel)
@@ -987,6 +1118,12 @@ exec switch_root /newroot /sbin/init
                         os.chmod(dst_p, 0o755)
         os.symlink("mke2fs", os.path.join(root_dir, "sbin", "mkfs.ext4"))
 
+        sensors_conf = os.path.join(extracted.get("libsensors-config", ""), "etc", "sensors3.conf")
+        if os.path.isfile(sensors_conf):
+            shutil.copy2(sensors_conf, os.path.join(root_dir, "etc", "sensors3.conf"))
+        sensors_d = os.path.join(extracted.get("libsensors-config", ""), "etc", "sensors.d")
+        if os.path.isdir(sensors_d):
+            shutil.copytree(sensors_d, os.path.join(root_dir, "etc", "sensors.d"), symlinks=True, dirs_exist_ok=True)
         for pkg_key, etc_rel in [
             ("libtirpc-common", "etc/netconfig"),
             ("netbase", "etc/services"),
@@ -1066,14 +1203,21 @@ exec switch_root /newroot /sbin/init
             kernel_ext, root_dir, extra_modules=[
                 "nfsd", "nfsv4", "nfsv3", "nfs", "lockd", "sunrpc", "bonding", "bridge", "8021q",
                 "nf_tables", "nft_ct", "nft_fib", "nft_fib_ipv4", "nft_fib_ipv6", "nft_fib_inet",
+                "nf_conntrack_bridge", "nft_meta_bridge", "nft_reject_bridge",
                 "nft_reject", "nft_reject_ipv4", "nft_reject_ipv6", "nft_reject_inet",
                 "nft_limit", "nft_log", "nf_conntrack", "nfnetlink", "nf_conntrack_netlink",
                 "overlay", "veth", "br_netfilter", "nf_nat", "nft_nat", "nft_chain_nat", "nft_masq", "nft_compat",
                 "x_tables", "ip_tables", "iptable_nat", "iptable_filter", "ip6_tables", "ip6table_nat", "ip6table_filter",
                 "xt_nat", "xt_MASQUERADE", "xt_conntrack", "xt_addrtype", "xt_tcpudp", "xt_mark", "vxlan",
-                "tcp_bbr", "sch_fq", "bfq", "kyber_iosched", "zram", "lz4", "zstd", "tun", "drivetemp",
+                "tcp_bbr", "sch_fq", "sch_tbf", "sch_ingress", "cls_u32", "cls_basic", "act_police",
+                "bfq", "kyber_iosched", "zram", "lz4", "zstd", "tun", "nbd", "drivetemp",
                 "blake2b_generic", "xxhash_generic", "crc32_pclmul", "ghash_clmulni_intel",
                 "chacha_x86_64", "poly1305_x86_64", "aegis128_aesni",
+                "coretemp", "k10temp", "jc42", "acpi_power_meter", "intel_rapl_common", "intel_rapl_msr",
+                "nct6775_core", "nct6775", "nct6683", "it87", "w83627ehf", "w83627hf", "f71882fg",
+                "lm75", "lm78", "lm85", "asus_ec_sensors", "asus_wmi_sensors", "dell_smm_hwmon",
+                "thinkpad_acpi", "hp_wmi", "leds_gpio",
+                "ipmi_msghandler", "ipmi_devintf", "ipmi_si", "ipmi_ssif", "acpi_ipmi",
             ]
         )
         stage_optional_modules(kernel_ext, root_dir, rootfs_mods)
@@ -1112,6 +1256,7 @@ exec switch_root /newroot /sbin/init
         udhcpc_path = os.path.join(root_dir, "etc/udhcpc.script")
         with open(udhcpc_path, "w", encoding="utf-8") as f:
             f.write("""#!/bin/sh
+[ -r /run/puqnas/net-policy.env ] && . /run/puqnas/net-policy.env
 case "$1" in
   deconfig)
     ip addr flush dev "$interface"
@@ -1121,15 +1266,21 @@ case "$1" in
     ip addr add "${ip}/${subnet}" dev "$interface"
     if [ -n "$router" ]; then
       for r in $router; do
-        ip route replace default via "$r" dev "$interface"
+        if [ -z "${DEFAULT_GW_IFACE:-}" ] || [ "$interface" = "$DEFAULT_GW_IFACE" ]; then
+          ip route replace default via "$r" dev "$interface"
+        else
+          ip route replace default via "$r" dev "$interface" metric 600 2>/dev/null || true
+        fi
         break
       done
     fi
-    if [ -n "$dns" ]; then
-      : > /etc/resolv.conf
-      for d in $dns; do
-        echo "nameserver $d" >> /etc/resolv.conf
-      done
+    if [ -n "$dns" ] && [ "${MANUAL_DNS:-0}" != "1" ]; then
+      if [ -z "${DEFAULT_GW_IFACE:-}" ] || [ "$interface" = "$DEFAULT_GW_IFACE" ]; then
+        : > /etc/resolv.conf
+        for d in $dns; do
+          echo "nameserver $d" >> /etc/resolv.conf
+        done
+      fi
     fi
     if [ -n "${tzdbstr:-}" ]; then
       printf '%s\n' "$tzdbstr" > /run/dhcp_timezone
@@ -1243,7 +1394,7 @@ build_screen() {
   if [ "$WATCH" = "1" ] && [ -f "$SIG_FILE" ] && [ "$(cat "$SIG_FILE" 2>/dev/null)" = "$SIG" ]; then
     return 1
   fi
-  if [ "$WATCH" = "1" ]; then
+  if [ "$PLAIN" != "1" ]; then
     printf '%s' "$SIG" > "$SIG_FILE" 2>/dev/null || true
   fi
 
@@ -1252,21 +1403,34 @@ build_screen() {
   else
     ESC=$(printf '\033')
   fi
-  BLUE="${ESC}[1;38;2;0;119;230m"
+  PURPLE="${ESC}[1;95m"
+  WHITE="${ESC}[1;97m"
   SKY="${ESC}[0;96m"
   GREEN="${ESC}[0;92m"
   AMBER="${ESC}[0;93m"
-  DIM="${ESC}[0;90m"
+  DIM="${ESC}[0;37m"
   BOLD="${ESC}[1m"
   NC="${ESC}[0m"
 
-  printf '%s' "${ESC}[2J${ESC}[H"
-  printf '%s\n' "${BLUE}  ____    _   _    ___             _   _      _      ____  ${NC}"
-  printf '%s\n' "${BLUE} |  _ \\  | | | |  / _ \\    ____   | \\ | |    / \\    / ___| ${NC}"
-  printf '%s\n' "${BLUE} | |_) | | | | | | | | |  |____|  |  \\| |   / _ \\   \\___ \\ ${NC}"
-  printf '%s\n' "${BLUE} |  __/  | |_| | | |_| |          | |\\  |  / ___ \\   ___) |${NC}"
-  printf '%s\n' "${BLUE} |_|      \\___/   \\__\\_\\          |_| \\_| /_/   \\_\\ |____/ ${NC}"
-  printf '%s\n' "${DIM}                      PUQ-NAS Appliance${NC}"
+  if [ "$PLAIN" = "1" ]; then
+    printf '%s' "${ESC}[2J${ESC}[H"
+    if [ -f /etc/puqnas-logo.txt ]; then
+      cat /etc/puqnas-logo.txt
+    else
+      printf '%s\n' "  PUQ-NAS Appliance"
+    fi
+  else
+    printf '%s' "@VT_PALETTE_INIT@"
+    printf '%s' "${ESC}[2J${ESC}[H${ESC}[?25l"
+    if [ -c /dev/fb0 ] && [ -x /usr/local/bin/puqnas-usb ]; then
+      printf '\n\n\n\n\n\n\n\n\n\n'
+    elif [ -f /etc/puqnas-logo-color.ans ]; then
+      cat /etc/puqnas-logo-color.ans
+    elif [ -f /etc/puqnas-logo.txt ]; then
+      cat /etc/puqnas-logo.txt
+    fi
+    printf '  %sPUQ-NAS Appliance%s  ·  %sMandatory LUKS2 Storage Operating System%s\n' "$PURPLE" "$NC" "$DIM" "$NC"
+  fi
   printf '\n'
   printf '  %sVersion:%s %s (%s)   %sBoot USB:%s %s   %sHost:%s %s\n' "$BOLD" "$NC" "$OS_VER" "$SLOT_VAL" "$BOLD" "$NC" "$BOOT_VER" "$BOLD" "$NC" "$HOST_VAL"
   if [ "$STAGE_STATE" = "Stage 2 Ready" ]; then
@@ -1300,52 +1464,59 @@ build_screen() {
   else
     printf '%sStorage pools start automatically after Stage 1 unlock in the Web UI.%s\n' "$DIM" "$NC"
   fi
-  printf '%sPUQ Software - https://puqsoftware.com/%s\n' "$DIM" "$NC"
+  printf '%sPUQ Software - https://puqsoftware.com/%s' "$DIM" "$NC"
+}
+
+render_vga() {
+  VGA_TTY=""
+  if [ -c /dev/tty1 ]; then
+    VGA_TTY="/dev/tty1"
+  elif [ -c /dev/tty0 ]; then
+    VGA_TTY="/dev/tty0"
+  else
+    return 0
+  fi
+  if build_screen <"$VGA_TTY" >"$VGA_TTY" 2>/dev/null || build_screen >"$VGA_TTY" 2>/dev/null; then
+    if [ -c /dev/fb0 ] && [ -x /usr/local/bin/puqnas-usb ]; then
+      /usr/local/bin/puqnas-usb fb-splash >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 if [ "$WATCH" = "1" ]; then
   while true; do
-    build_screen || true
+    render_vga
     sleep 5
   done
 fi
 
 if [ "$MODE_ARG" = "vga-only" ]; then
-  if [ -c /dev/tty0 ]; then
-    build_screen >/dev/tty0 2>/dev/null || true
-  elif [ -c /dev/tty1 ]; then
-    build_screen >/dev/tty1 2>/dev/null || true
-  fi
+  render_vga
 else
-  if [ -c /dev/tty0 ]; then
-    build_screen >/dev/tty0 2>/dev/null || true
-  elif [ -c /dev/tty1 ]; then
-    build_screen >/dev/tty1 2>/dev/null || true
-  fi
+  render_vga
   if [ -c /dev/ttyS0 ]; then
     PLAIN=1 build_screen >/dev/ttyS0 2>/dev/null || true
   fi
 fi
 """
-        extracted_logo = []
-        for raw_ln in banner_script.splitlines():
-            if "${BLUE}" in raw_ln and "printf '%s\\n'" in raw_ln:
-                part = raw_ln.split("${BLUE}", 1)[1].split("${NC}", 1)[0].replace("\\\\", "\\").rstrip()
-                if part.strip():
-                    extracted_logo.append(part)
-        expected_logo = [ln.rstrip() for ln in PUQNAS_LOGO_LINES]
-        if extracted_logo != expected_logo:
-            raise RuntimeError(f"banner_script logo out of sync with puqnas_logo.py: {extracted_logo!r} != {expected_logo!r}")
+        if len(PUQNAS_LOGO_LINES) < 5 or len(PUQNAS_COLOR_ASCII_LINES) < 5:
+            raise RuntimeError("puqnas_logo.py logo assets are incomplete")
         with open(os.path.join(root_dir, "etc/puqnas-logo.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(PUQNAS_LOGO_LINES) + f"\n                      {PUQNAS_SUBTITLE}\n")
+        with open(os.path.join(root_dir, "etc/puqnas-logo-color.ans"), "w", encoding="utf-8") as f:
+            for left_part, right_part in PUQNAS_COLOR_ASCII_LINES:
+                f.write(f"\x1b[1;95m{left_part}\x1b[1;97m{right_part}\x1b[0m\n")
         with open(banner_path, "w", encoding="utf-8") as f:
-            f.write(banner_script.replace("@VERSION@", args.version))
+            f.write(banner_script.replace("@VERSION@", args.version).replace("@VT_PALETTE_INIT@", PUQNAS_VT_PALETTE_INIT))
         os.chmod(banner_path, 0o755)
 
         sbin_init = os.path.join(root_dir, "sbin/init")
         with open(sbin_init, "w", encoding="utf-8") as f:
             f.write(f"""#!/bin/sh
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin
+
+trap '/usr/libexec/puqnas/puqnas-system -power-exec=reboot' INT
+trap '/usr/libexec/puqnas/puqnas-system -power-exec=poweroff' USR1 USR2 TERM
 
 mkdir -p /dev/pts /dev/shm /dev/mapper /run /tmp /var/log /mnt/vault /tmp/puqnas-update
 mount -t devpts -o gid=5,mode=620,ptmxmode=0666 devpts /dev/pts || mount -t devpts devpts /dev/pts
@@ -1408,11 +1579,7 @@ sleep 1
 : > /run/puqnasd.ready
 /etc/show-stage1-banner.sh
 if [ -x /etc/show-stage1-banner.sh ]; then
-  if [ -c /dev/tty0 ]; then
-    /etc/show-stage1-banner.sh --watch >/dev/tty0 2>&1 &
-  elif [ -c /dev/tty1 ]; then
-    /etc/show-stage1-banner.sh --watch >/dev/tty1 2>&1 &
-  fi
+  /etc/show-stage1-banner.sh --watch >/dev/null 2>&1 &
 fi
 
 # Keep tty1 dedicated to the ANSI splash screen; diagnostics login shell lives on tty2 / console.

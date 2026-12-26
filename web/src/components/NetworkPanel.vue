@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   ChevronDown,
@@ -15,6 +16,13 @@ import {
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
+import {
+  areNormalizedInterfacesEqual,
+  buildEnslavedMap,
+  buildNormalizedNetworkBaseline,
+  cloneNormalizedNetworkConfig,
+  diffNetworkConfigs,
+} from '../desktop/networkUtils'
 import type {
   LiveInterfaceInfo,
   NetworkApplyResult,
@@ -33,6 +41,12 @@ const loading = ref(false)
 const saving = ref(false)
 const errMsg = ref<string | null>(null)
 const okMsg = ref<string | null>(null)
+watch(okMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Network')
+    okMsg.value = null
+  }
+})
 
 const overview = ref<NetworkOverview | null>(null)
 const draftConfig = ref<NetworkConfig>({
@@ -70,7 +84,9 @@ const createVirtualModal = ref<{
   name: string
   bond_mode: string
   slaves: string[]
-  ipv4_mode: 'dhcp' | 'manual'
+  vlan_filtering: boolean
+  move_ip_from_slave: boolean
+  ipv4_mode: 'dhcp' | 'manual' | 'none'
   ipv4_address: string
   ipv4_netmask: string
   ipv4_gateway: string
@@ -83,8 +99,11 @@ const routeModal = ref<StaticRouteConfig | null>(null)
 const pendingModal = ref<{
   pending_id: string
   remaining_sec: number
-  probing: boolean
+  deadline_ms: number
+  status: 'checking' | 'reachable' | 'reconnecting'
 } | null>(null)
+const confirmingPending = ref(false)
+const revertingPending = ref(false)
 let countdownTimer: number | null = null
 let probeTimer: number | null = null
 
@@ -99,43 +118,116 @@ const BOND_MODES = [
 ]
 
 const selectedLiveIface = computed(() =>
-  overview.value?.interfaces.find((i) => i.name === selectedIfaceName.value) || null,
+  displayInterfaces.value.find((i) => i.name === selectedIfaceName.value) || null,
 )
 
 const physicalMemberCandidates = computed(() =>
-  (overview.value?.interfaces || []).filter((i) => i.kind === 'physical' || i.kind === 'bond'),
+  displayInterfaces.value.filter((i) => i.kind === 'physical' || i.kind === 'bond'),
 )
 
-function cloneConfig(c: NetworkConfig): NetworkConfig {
-  return {
-    ...c,
-    interfaces: (c.interfaces || []).map((i) => ({ ...i, slaves: [...(i.slaves || [])] })),
-    static_routes: (c.static_routes || []).map((r) => ({ ...r })),
+const baselineConfig = ref<NetworkConfig | null>(null)
+
+const stagedSummary = computed(() => diffNetworkConfigs(baselineConfig.value, draftConfig.value))
+
+const displayInterfaces = computed<LiveInterfaceInfo[]>(() => {
+  const liveList = overview.value?.interfaces || []
+  const liveMap = new Map(liveList.map((i) => [i.name, i]))
+  const baseNames = new Set((overview.value?.config.interfaces || []).map((i) => i.name))
+  const draftMap = new Map((draftConfig.value.interfaces || []).map((i) => [i.name, i]))
+
+  const out: LiveInterfaceInfo[] = []
+  for (const live of liveList) {
+    const dCfg = draftMap.get(live.name)
+    if ((live.kind === 'bridge' || live.kind === 'bond') && !dCfg) {
+      // Staged deletion: hide from active list
+      continue
+    }
+    if (dCfg) {
+      out.push({
+        ...live,
+        config: dCfg,
+        mtu: dCfg.manual_mtu && dCfg.mtu ? dCfg.mtu : live.mtu,
+        is_default_gw: draftConfig.value.default_gateway_interface
+          ? draftConfig.value.default_gateway_interface === live.name
+          : live.is_default_gw,
+      })
+    } else {
+      out.push(live)
+    }
   }
+  for (const dCfg of draftConfig.value.interfaces || []) {
+    if (!liveMap.has(dCfg.name)) {
+      out.push({
+        name: dCfg.name,
+        index: 999,
+        mac: '',
+        state: 'down',
+        mtu: dCfg.mtu || 1500,
+        speed_mbps: 0,
+        kind: dCfg.kind,
+        ipv4: dCfg.ipv4_mode === 'manual' && dCfg.ipv4_address ? [`${dCfg.ipv4_address}`] : [],
+        ipv6: [],
+        is_default_gw: Boolean(dCfg.set_default_gateway),
+        configured: true,
+        config: dCfg,
+      })
+    }
+  }
+  void baseNames
+  return out
+})
+
+function ifaceStageStatus(name: string): '' | 'new' | 'modified' {
+  const baseIfaces = baselineConfig.value?.interfaces || []
+  const draftIfaces = draftConfig.value.interfaces || []
+  const base = baseIfaces.find((i) => i.name === name)
+  const draft = draftIfaces.find((i) => i.name === name)
+  if (!base && draft) return 'new'
+  if (base && draft) {
+    const baseEnslaved = buildEnslavedMap(baseIfaces)
+    const draftEnslaved = buildEnslavedMap(draftIfaces)
+    if (!areNormalizedInterfacesEqual(base, draft, baseEnslaved, draftEnslaved)) return 'modified'
+  }
+  return ''
 }
 
-async function loadNetwork() {
-  loading.value = true
+function slaveParentName(name: string): string {
+  for (const iface of draftConfig.value.interfaces || []) {
+    if ((iface.kind === 'bridge' || iface.kind === 'bond') && (iface.slaves || []).includes(name)) {
+      return iface.name
+    }
+  }
+  return ''
+}
+
+function cloneConfig(c: NetworkConfig): NetworkConfig {
+  return cloneNormalizedNetworkConfig(c)
+}
+
+async function loadNetwork(silent = false) {
+  if (!silent) loading.value = true
   errMsg.value = null
   try {
     const res = await fetch('/api/v1/system/network', { cache: 'no-store' })
     const body = (await res.json()) as NetworkOverview & { error?: string }
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
     overview.value = body
-    draftConfig.value = cloneConfig(body.config)
+    const base = buildNormalizedNetworkBaseline(body)
+    baselineConfig.value = base
+    draftConfig.value = cloneNormalizedNetworkConfig(base)
     if (body.pending_confirm && body.pending_id) {
       startRollbackCountdown(body.pending_id, body.rollback_seconds || 30)
     }
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Failed to load network configuration'
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
 function resetDraft() {
-  if (overview.value) {
-    draftConfig.value = cloneConfig(overview.value.config)
+  if (baselineConfig.value) {
+    draftConfig.value = cloneNormalizedNetworkConfig(baselineConfig.value)
     errMsg.value = null
     okMsg.value = null
   }
@@ -154,39 +246,53 @@ function stopRollbackTimers() {
 
 function startRollbackCountdown(pendingId: string, seconds: number) {
   stopRollbackTimers()
+  const sec = Math.max(1, seconds)
   pendingModal.value = {
     pending_id: pendingId,
-    remaining_sec: Math.max(1, seconds),
-    probing: false,
+    remaining_sec: sec,
+    deadline_ms: Date.now() + sec * 1000,
+    status: 'checking',
   }
   countdownTimer = window.setInterval(() => {
     if (!pendingModal.value) {
       stopRollbackTimers()
       return
     }
-    pendingModal.value.remaining_sec -= 1
-    if (pendingModal.value.remaining_sec <= 0) {
+    const rem = Math.max(0, Math.ceil((pendingModal.value.deadline_ms - Date.now()) / 1000))
+    pendingModal.value.remaining_sec = rem
+    if (rem <= 0) {
       stopRollbackTimers()
       pendingModal.value = null
       errMsg.value = 'Network confirmation timed out (30s). Settings were automatically rolled back to keep the appliance reachable.'
-      void loadNetwork()
+      void loadNetwork(true)
     }
-  }, 1000)
+  }, 250)
 
   probeTimer = window.setInterval(async () => {
-    if (!pendingModal.value) return
-    pendingModal.value.probing = true
+    if (!pendingModal.value || confirmingPending.value || revertingPending.value) return
     try {
-      const ping = await fetch('/api/v1/system/network', { cache: 'no-store' })
-      if (ping.ok && pendingModal.value) {
-        await confirmPendingChange()
+      const res = await fetch('/api/v1/system/network', { cache: 'no-store' })
+      if (!res.ok) {
+        if (pendingModal.value) pendingModal.value.status = 'reconnecting'
+        return
+      }
+      const body = (await res.json()) as NetworkOverview
+      if (!pendingModal.value) return
+      if (!body.pending_confirm) {
+        stopRollbackTimers()
+        pendingModal.value = null
+        await loadNetwork(true)
+        emit('refresh')
+        return
+      }
+      pendingModal.value.status = 'reachable'
+      if (body.pending_id === pendingModal.value.pending_id && body.rollback_seconds && body.rollback_seconds > 0) {
+        pendingModal.value.deadline_ms = Date.now() + body.rollback_seconds * 1000
       }
     } catch {
-      // Wait for host/switch or user switch to new IP/VLAN
-    } finally {
-      if (pendingModal.value) pendingModal.value.probing = false
+      if (pendingModal.value) pendingModal.value.status = 'reconnecting'
     }
-  }, 4000)
+  }, 2000)
 }
 
 async function applyNetworkConfig(cfg: NetworkConfig, requireConfirm: boolean) {
@@ -194,19 +300,41 @@ async function applyNetworkConfig(cfg: NetworkConfig, requireConfirm: boolean) {
   errMsg.value = null
   okMsg.value = null
   try {
-    const res = await fetch('/api/v1/system/network', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ config: cfg, require_confirm: requireConfirm }),
-    })
-    const body = (await res.json()) as NetworkApplyResult & { error?: string }
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    let body: (NetworkApplyResult & { error?: string }) | null = null
+    try {
+      const res = await fetch('/api/v1/system/network', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: cfg, require_confirm: requireConfirm }),
+      })
+      body = (await res.json()) as NetworkApplyResult & { error?: string }
+      if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    } catch (netErr) {
+      if (requireConfirm && netErr instanceof TypeError) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await new Promise((r) => window.setTimeout(r, 1000))
+          try {
+            const ovRes = await fetch('/api/v1/system/network', { cache: 'no-store' })
+            if (ovRes.ok) {
+              const ov = (await ovRes.json()) as NetworkOverview
+              if (ov.pending_confirm && ov.pending_id) {
+                startRollbackCountdown(ov.pending_id, ov.rollback_seconds || 30)
+                return
+              }
+            }
+          } catch {
+            // keep polling during bridge/DHCP switchover
+          }
+        }
+      }
+      throw netErr
+    }
 
-    if (body.pending_confirm && body.pending_id) {
+    if (body?.pending_confirm && body.pending_id) {
       startRollbackCountdown(body.pending_id, body.rollback_seconds || 30)
     } else {
-      okMsg.value = body.message || 'Network settings saved and applied.'
-      await loadNetwork()
+      okMsg.value = body?.message || 'Network settings saved and applied.'
+      await loadNetwork(true)
       emit('refresh')
     }
   } catch (err) {
@@ -217,10 +345,9 @@ async function applyNetworkConfig(cfg: NetworkConfig, requireConfirm: boolean) {
 }
 
 async function confirmPendingChange() {
-  if (!pendingModal.value) return
+  if (!pendingModal.value || confirmingPending.value || revertingPending.value) return
   const pid = pendingModal.value.pending_id
-  stopRollbackTimers()
-  saving.value = true
+  confirmingPending.value = true
   try {
     const res = await fetch('/api/v1/system/network/confirm', {
       method: 'POST',
@@ -229,22 +356,22 @@ async function confirmPendingChange() {
     })
     const body = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    stopRollbackTimers()
     pendingModal.value = null
     okMsg.value = 'Network reachability verified and configuration permanently saved.'
-    await loadNetwork()
+    await loadNetwork(true)
     emit('refresh')
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Failed to confirm network changes'
   } finally {
-    saving.value = false
+    confirmingPending.value = false
   }
 }
 
 async function rollbackPendingChange() {
-  if (!pendingModal.value) return
+  if (!pendingModal.value || confirmingPending.value || revertingPending.value) return
   const pid = pendingModal.value.pending_id
-  stopRollbackTimers()
-  saving.value = true
+  revertingPending.value = true
   try {
     const res = await fetch('/api/v1/system/network/rollback', {
       method: 'POST',
@@ -253,13 +380,14 @@ async function rollbackPendingChange() {
     })
     const body = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
+    stopRollbackTimers()
     pendingModal.value = null
     okMsg.value = 'Network configuration reverted to previous working state.'
-    await loadNetwork()
+    await loadNetwork(true)
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Failed to roll back network settings'
   } finally {
-    saving.value = false
+    revertingPending.value = false
   }
 }
 
@@ -267,9 +395,17 @@ function toggleExpandIface(name: string) {
   expandedIfaces.value[name] = !expandedIfaces.value[name]
 }
 
+function cidrToNetmask(cidr?: string): string {
+  if (!cidr || !cidr.includes('/')) return ''
+  const bits = Number(cidr.split('/')[1])
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return ''
+  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0
+  return [(mask >>> 24) & 255, (mask >>> 16) & 255, (mask >>> 8) & 255, mask & 255].join('.')
+}
+
 function openEditIfaceModal(live: LiveInterfaceInfo) {
   const existing = draftConfig.value.interfaces.find((i) => i.name === live.name)
-  const cfg: NetworkInterfaceConfig = existing
+  const base: NetworkInterfaceConfig = existing
     ? { ...existing, slaves: [...(existing.slaves || [])] }
     : {
         ...live.config,
@@ -277,15 +413,28 @@ function openEditIfaceModal(live: LiveInterfaceInfo) {
         kind: live.kind === 'virtual' ? 'physical' : live.kind,
         bond_mode: live.config.bond_mode || (live.kind === 'bond' ? '802.3ad' : undefined),
         ipv4_mode: live.config.ipv4_mode || 'dhcp',
-        ipv4_address: live.config.ipv4_address || (live.ipv4[0]?.split('/')[0] || ''),
-        ipv4_netmask: live.config.ipv4_netmask || live.netmask || '255.255.255.0',
-        ipv4_gateway: live.config.ipv4_gateway || live.gateway || '',
+        ipv4_address: live.config.ipv4_address || '',
+        ipv4_netmask: live.config.ipv4_netmask || '',
+        ipv4_gateway: live.config.ipv4_gateway || '',
         mtu: live.mtu || 1500,
         ipv6_mode: live.config.ipv6_mode || 'off',
         dot1x_auth: live.config.dot1x_auth || 'auto',
         slaves: [...(live.config.slaves || [])],
       }
-  editIfaceModal.value = { tab: 'ipv4', iface: cfg }
+  if (!base.ipv4_address && live.ipv4?.[0]) {
+    base.ipv4_address = live.ipv4[0].split('/')[0] || ''
+  }
+  if (!base.ipv4_netmask) {
+    base.ipv4_netmask = live.netmask || cidrToNetmask(live.ipv4?.[0]) || '255.255.255.0'
+  }
+  if (!base.ipv4_gateway) {
+    base.ipv4_gateway = live.gateway || (live.is_default_gw ? overview.value?.default_gateway || '' : '')
+  }
+  base.set_default_gateway =
+    Boolean(base.set_default_gateway) ||
+    draftConfig.value.default_gateway_interface === live.name ||
+    (!draftConfig.value.default_gateway_interface && Boolean(live.is_default_gw))
+  editIfaceModal.value = { tab: 'ipv4', iface: base }
 }
 
 function toggleEditIfaceSlave(name: string) {
@@ -300,24 +449,48 @@ function toggleEditIfaceSlave(name: string) {
 async function saveEditIfaceModal() {
   if (!editIfaceModal.value) return
   const next = cloneConfig(draftConfig.value)
-  const edited = editIfaceModal.value.iface
+  const edited = { ...editIfaceModal.value.iface, slaves: [...(editIfaceModal.value.iface.slaves || [])] }
   const idx = next.interfaces.findIndex((i) => i.name === edited.name)
   if (idx >= 0) {
     next.interfaces[idx] = edited
   } else {
     next.interfaces.push(edited)
   }
-  if (edited.set_default_gateway) {
+  const currentGW = next.default_gateway_interface
+  const currentGWIsEnslaved = currentGW
+    ? next.interfaces.some((p) => (p.kind === 'bridge' || p.kind === 'bond') && (p.slaves || []).includes(currentGW))
+    : false
+  if (
+    edited.set_default_gateway ||
+    (edited.ipv4_mode === 'manual' && edited.ipv4_gateway?.trim() && (!currentGW || currentGWIsEnslaved))
+  ) {
+    edited.set_default_gateway = true
     next.default_gateway_interface = edited.name
   }
+  if ((edited.kind === 'bridge' || edited.kind === 'bond') && edited.slaves.length > 0) {
+    for (const sName of edited.slaves) {
+      const sIface = next.interfaces.find((i) => i.name === sName)
+      if (sIface) {
+        if (sIface.set_default_gateway || next.default_gateway_interface === sName) {
+          edited.set_default_gateway = true
+          next.default_gateway_interface = edited.name
+          sIface.set_default_gateway = false
+        }
+        sIface.ipv4_mode = 'none'
+        sIface.ipv4_address = ''
+        sIface.ipv4_netmask = ''
+        sIface.ipv4_gateway = ''
+      }
+    }
+  }
+  draftConfig.value = next
   editIfaceModal.value = null
-  await applyNetworkConfig(next, true)
 }
 
 function openCreateVirtual(kind: 'bond' | 'bridge') {
   showCreateMenu.value = false
-  const prefix = kind === 'bond' ? 'bond' : 'br'
-  const existingNames = new Set((overview.value?.interfaces || []).map((i) => i.name))
+  const prefix = kind === 'bond' ? 'bond' : 'vmbr'
+  const existingNames = new Set(displayInterfaces.value.map((i) => i.name))
   let num = 0
   while (existingNames.has(`${prefix}${num}`)) num += 1
   createVirtualModal.value = {
@@ -325,7 +498,9 @@ function openCreateVirtual(kind: 'bond' | 'bridge') {
     name: `${prefix}${num}`,
     bond_mode: '802.3ad',
     slaves: [],
-    ipv4_mode: 'dhcp',
+    vlan_filtering: true,
+    move_ip_from_slave: true,
+    ipv4_mode: kind === 'bridge' ? 'dhcp' : 'dhcp',
     ipv4_address: '',
     ipv4_netmask: '255.255.255.0',
     ipv4_gateway: '',
@@ -338,53 +513,97 @@ function toggleVirtualSlave(name: string) {
   const idx = arr.indexOf(name)
   if (idx >= 0) arr.splice(idx, 1)
   else arr.push(name)
-}
-
-async function saveCreateVirtual() {
-  const vm = createVirtualModal.value
-  if (!vm) return
-  const next = cloneConfig(draftConfig.value)
-  next.interfaces.push({
-    name: vm.name.trim(),
-    kind: vm.kind,
-    bond_mode: vm.kind === 'bond' ? vm.bond_mode : undefined,
-    slaves: [...vm.slaves],
-    ipv4_mode: vm.ipv4_mode,
-    ipv4_address: vm.ipv4_address.trim(),
-    ipv4_netmask: vm.ipv4_netmask.trim(),
-    ipv4_gateway: vm.ipv4_gateway.trim(),
-    mtu: 1500,
-    ipv6_mode: 'off',
-  })
-  createVirtualModal.value = null
-  await applyNetworkConfig(next, true)
-}
-
-async function deleteSelectedVirtualInterface() {
-  const live = selectedLiveIface.value
-  if (!live || (live.kind !== 'bond' && live.kind !== 'bridge')) return
-  saving.value = true
-  errMsg.value = null
-  okMsg.value = null
-  try {
-    const res = await fetch(`/api/v1/system/network/interfaces/${encodeURIComponent(live.name)}`, {
-      method: 'DELETE',
-    })
-    const body = (await res.json()) as { error?: string }
-    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`)
-    selectedIfaceName.value = ''
-    okMsg.value = `Deleted interface ${live.name}.`
-    await loadNetwork()
-    emit('refresh')
-  } catch (err) {
-    errMsg.value = err instanceof Error ? err.message : `Failed to delete ${live.name}`
-  } finally {
-    saving.value = false
+  if (createVirtualModal.value.move_ip_from_slave && createVirtualModal.value.slaves.length > 0) {
+    const primarySlave = displayInterfaces.value.find((i) => i.name === createVirtualModal.value!.slaves[0])
+    if (primarySlave) {
+      const liveAddr = primarySlave.ipv4?.[0]?.split('/')[0] || ''
+      const addr = primarySlave.config.ipv4_address || liveAddr
+      if ((primarySlave.config.ipv4_mode === 'manual' || Boolean(addr)) && addr) {
+        createVirtualModal.value.ipv4_mode = 'manual'
+        createVirtualModal.value.ipv4_address = addr
+        createVirtualModal.value.ipv4_netmask =
+          primarySlave.config.ipv4_netmask || primarySlave.netmask || cidrToNetmask(primarySlave.ipv4?.[0]) || '255.255.255.0'
+        createVirtualModal.value.ipv4_gateway =
+          primarySlave.config.ipv4_gateway || primarySlave.gateway || (primarySlave.is_default_gw ? overview.value?.default_gateway || '' : '')
+      } else {
+        createVirtualModal.value.ipv4_mode = 'dhcp'
+      }
+    }
   }
 }
 
+function saveCreateVirtual() {
+  const vm = createVirtualModal.value
+  if (!vm) return
+  const next = cloneConfig(draftConfig.value)
+  const newName = vm.name.trim()
+  let setDefaultGW = Boolean(vm.ipv4_mode === 'manual' && vm.ipv4_gateway.trim())
+  if (vm.slaves.length > 0) {
+    for (const sName of vm.slaves) {
+      const sIface = next.interfaces.find((i) => i.name === sName)
+      if (sIface) {
+        if (sIface.set_default_gateway || next.default_gateway_interface === sName) {
+          setDefaultGW = true
+          sIface.set_default_gateway = false
+        }
+        if (vm.move_ip_from_slave) {
+          sIface.ipv4_mode = 'none'
+          sIface.ipv4_address = ''
+          sIface.ipv4_netmask = ''
+          sIface.ipv4_gateway = ''
+        }
+      }
+    }
+    if (setDefaultGW) {
+      next.default_gateway_interface = newName
+    }
+  }
+  next.interfaces.push({
+    name: newName,
+    kind: vm.kind,
+    bond_mode: vm.kind === 'bond' ? vm.bond_mode : undefined,
+    slaves: [...vm.slaves],
+    vlan_filtering: vm.kind === 'bridge' ? vm.vlan_filtering : undefined,
+    ipv4_mode: vm.ipv4_mode,
+    ipv4_address: vm.ipv4_mode === 'manual' ? vm.ipv4_address.trim() : '',
+    ipv4_netmask: vm.ipv4_mode === 'manual' ? vm.ipv4_netmask.trim() : '',
+    ipv4_gateway: vm.ipv4_mode === 'manual' ? vm.ipv4_gateway.trim() : '',
+    set_default_gateway: setDefaultGW,
+    mtu: 1500,
+    ipv6_mode: 'off',
+  })
+  draftConfig.value = next
+  createVirtualModal.value = null
+}
+
+function deleteSelectedVirtualInterface() {
+  const live = selectedLiveIface.value
+  if (!live || (live.kind !== 'bond' && live.kind !== 'bridge')) return
+  const next = cloneConfig(draftConfig.value)
+  const target = next.interfaces.find((i) => i.name === live.name)
+  if (target && target.slaves?.length) {
+    const firstSlave = next.interfaces.find((i) => i.name === target.slaves![0])
+    if (firstSlave && (target.ipv4_mode === 'manual' || target.set_default_gateway)) {
+      firstSlave.ipv4_mode = target.ipv4_mode
+      firstSlave.ipv4_address = target.ipv4_address
+      firstSlave.ipv4_netmask = target.ipv4_netmask
+      firstSlave.ipv4_gateway = target.ipv4_gateway
+      firstSlave.set_default_gateway = target.set_default_gateway
+      if (next.default_gateway_interface === target.name) {
+        next.default_gateway_interface = firstSlave.name
+      }
+    }
+  }
+  next.interfaces = next.interfaces.filter((i) => i.name !== live.name)
+  if (next.default_gateway_interface === live.name) {
+    next.default_gateway_interface = ''
+  }
+  draftConfig.value = next
+  selectedIfaceName.value = ''
+}
+
 function openAddRouteModal() {
-  const defNic = overview.value?.default_gw_dev || overview.value?.interfaces[0]?.name || ''
+  const defNic = overview.value?.default_gw_dev || displayInterfaces.value[0]?.name || ''
   routeModal.value = {
     id: `route-${Date.now()}`,
     destination: '',
@@ -396,18 +615,18 @@ function openAddRouteModal() {
   }
 }
 
-async function saveRouteModal() {
+function saveRouteModal() {
   if (!routeModal.value) return
   const next = cloneConfig(draftConfig.value)
   next.static_routes.push({ ...routeModal.value })
+  draftConfig.value = next
   routeModal.value = null
-  await applyNetworkConfig(next, true)
 }
 
-async function removeStaticRoute(id: string) {
+function removeStaticRoute(id: string) {
   const next = cloneConfig(draftConfig.value)
   next.static_routes = next.static_routes.filter((r) => r.id !== id)
-  await applyNetworkConfig(next, false)
+  draftConfig.value = next
 }
 
 onMounted(() => {
@@ -448,8 +667,27 @@ onBeforeUnmount(() => {
     </div>
 
     <InlineErrorAlert :message="errMsg" />
-    <div v-if="okMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-      {{ okMsg }}
+
+    <!-- Staged Unapplied Network Changes Banner (visible across all tabs) -->
+    <div
+      v-if="stagedSummary.dirty"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs"
+    >
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
+        <AlertTriangle class="h-4 w-4 text-amber-400 shrink-0" />
+        <span class="font-semibold text-amber-200">Unapplied network changes ({{ stagedSummary.items.length }}):</span>
+        <span
+          v-for="item in stagedSummary.items"
+          :key="item"
+          class="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-mono text-amber-200"
+        >
+          {{ item }}
+        </span>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <ActionButton size="xs" :disabled="saving" @click="resetDraft">Revert Changes</ActionButton>
+        <ActionButton size="xs" variant="primary" :loading="saving" @click="applyNetworkConfig(draftConfig, true)">Apply Changes</ActionButton>
+      </div>
     </div>
 
     <!-- TAB 1: GENERAL (ref-058) -->
@@ -554,8 +792,8 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="flex justify-end gap-2 border-t border-slate-800 pt-3">
-        <ActionButton @click="resetDraft">Reset</ActionButton>
-        <ActionButton variant="primary" :loading="saving" @click="applyNetworkConfig(draftConfig, false)">Apply</ActionButton>
+        <ActionButton :disabled="!stagedSummary.dirty || saving" @click="resetDraft">Revert Changes</ActionButton>
+        <ActionButton variant="primary" :disabled="!stagedSummary.dirty" :loading="saving" @click="applyNetworkConfig(draftConfig, true)">Apply Changes</ActionButton>
       </div>
     </div>
 
@@ -602,11 +840,12 @@ onBeforeUnmount(() => {
 
       <div class="space-y-2">
         <div
-          v-for="nic in overview?.interfaces || []"
+          v-for="nic in displayInterfaces"
           :key="nic.name"
           class="rounded-xl border transition cursor-pointer overflow-hidden"
           :class="selectedIfaceName === nic.name ? 'border-[#0077e6] bg-sky-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'"
           @click="selectedIfaceName = nic.name"
+          @dblclick="openEditIfaceModal(nic)"
         >
           <div class="grid grid-cols-[minmax(220px,1.3fr)_minmax(180px,1fr)_auto] items-center gap-3 px-4 py-3">
             <div class="flex items-center gap-3 min-w-0">
@@ -621,12 +860,15 @@ onBeforeUnmount(() => {
                   <span class="font-semibold text-sm text-slate-100">{{ nic.name }}</span>
                   <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-400">{{ nic.kind }}</span>
                   <span v-if="nic.is_default_gw" class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">Default Gateway</span>
+                  <span v-if="ifaceStageStatus(nic.name) === 'new'" class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">STAGED NEW</span>
+                  <span v-else-if="ifaceStageStatus(nic.name) === 'modified'" class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">STAGED</span>
+                  <span v-if="slaveParentName(nic.name)" class="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">Port of {{ slaveParentName(nic.name) }}</span>
                 </div>
                 <div
                   class="text-[11px] font-medium"
                   :class="nic.state === 'up' ? 'text-emerald-400' : 'text-slate-500'"
                 >
-                  {{ nic.state === 'up' ? 'Connected' : 'Disconnected' }}
+                  {{ nic.state === 'up' ? 'Connected' : ifaceStageStatus(nic.name) === 'new' ? 'Pending Apply' : 'Disconnected' }}
                   <span v-if="nic.config.slaves?.length" class="text-slate-400 font-normal ml-1">({{ nic.config.slaves.join(', ') }})</span>
                 </div>
               </div>
@@ -634,17 +876,30 @@ onBeforeUnmount(() => {
 
             <div class="hidden sm:block text-left min-w-0">
               <div class="text-[11px] text-slate-400 uppercase">{{ nic.config.ipv4_mode || 'DHCP' }}</div>
-              <div class="font-mono text-slate-100 truncate">{{ nic.ipv4?.length ? nic.ipv4.join(', ') : '--' }}</div>
+              <div class="font-mono text-slate-100 truncate">
+                {{ nic.config.ipv4_mode === 'manual' && nic.config.ipv4_address ? nic.config.ipv4_address : nic.config.ipv4_mode === 'none' ? '-- (L2 Bridge)' : (nic.ipv4?.length ? nic.ipv4.join(', ') : '--') }}
+              </div>
             </div>
 
-            <button
-              type="button"
-              class="rounded p-1 hover:bg-black/15 text-slate-400 cursor-pointer justify-self-end"
-              @click.stop="toggleExpandIface(nic.name)"
-            >
-              <ChevronDown v-if="expandedIfaces[nic.name]" class="h-4 w-4" />
-              <ChevronRight v-else class="h-4 w-4" />
-            </button>
+            <div class="flex items-center gap-1.5 justify-self-end" @click.stop>
+              <ActionButton size="xs" @click="selectedIfaceName = nic.name; openEditIfaceModal(nic)">Edit</ActionButton>
+              <ActionButton
+                v-if="nic.kind === 'bond' || nic.kind === 'bridge'"
+                size="xs"
+                variant="danger"
+                @click="selectedIfaceName = nic.name; deleteSelectedVirtualInterface()"
+              >
+                Delete
+              </ActionButton>
+              <button
+                type="button"
+                class="rounded p-1 hover:bg-black/15 text-slate-400 cursor-pointer"
+                @click="toggleExpandIface(nic.name)"
+              >
+                <ChevronDown v-if="expandedIfaces[nic.name]" class="h-4 w-4" />
+                <ChevronRight v-else class="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           <div
@@ -757,12 +1012,12 @@ onBeforeUnmount(() => {
               <tr><th class="px-3 py-2">Default</th><th class="px-3 py-2">Network Interface</th><th class="px-3 py-2">Gateway</th></tr>
             </thead>
             <tbody class="divide-y divide-slate-800">
-              <tr v-for="nic in overview?.interfaces || []" :key="nic.name">
+              <tr v-for="nic in (displayInterfaces || []).filter((n) => !slaveParentName(n.name))" :key="nic.name">
                 <td class="px-3 py-2">
                   <input v-model="draftConfig.default_gateway_interface" type="radio" :value="nic.name" class="accent-[#0077e6]" />
                 </td>
                 <td class="px-3 py-2 font-medium">{{ nic.name }}</td>
-                <td class="px-3 py-2 font-mono text-sky-300">{{ nic.gateway || '--' }}</td>
+                <td class="px-3 py-2 font-mono text-sky-300">{{ nic.config.ipv4_gateway || nic.gateway || '--' }}</td>
               </tr>
             </tbody>
           </table>
@@ -802,13 +1057,23 @@ onBeforeUnmount(() => {
 
         <!-- IPv4 -->
         <div v-if="editIfaceModal.tab === 'ipv4'" class="space-y-3">
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input v-model="editIfaceModal.iface.ipv4_mode" type="radio" value="dhcp" class="accent-[#0077e6]" />
+          <div
+            v-if="slaveParentName(editIfaceModal.iface.name)"
+            class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-300"
+          >
+            This interface is enslaved as a port of <span class="font-mono font-semibold">{{ slaveParentName(editIfaceModal.iface.name) }}</span>. Configure IPv4/Gateway settings on <span class="font-mono font-semibold">{{ slaveParentName(editIfaceModal.iface.name) }}</span> (or enable 802.1Q VLAN below).
+          </div>
+          <label class="flex items-center gap-2 cursor-pointer" :class="slaveParentName(editIfaceModal.iface.name) && !editIfaceModal.iface.vlan_enabled ? 'opacity-50' : ''">
+            <input v-model="editIfaceModal.iface.ipv4_mode" :disabled="Boolean(slaveParentName(editIfaceModal.iface.name)) && !editIfaceModal.iface.vlan_enabled" type="radio" value="dhcp" class="accent-[#0077e6]" />
             <span>Get network configuration automatically (DHCP)</span>
           </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input v-model="editIfaceModal.iface.ipv4_mode" type="radio" value="manual" class="accent-[#0077e6]" />
+          <label class="flex items-center gap-2 cursor-pointer" :class="slaveParentName(editIfaceModal.iface.name) && !editIfaceModal.iface.vlan_enabled ? 'opacity-50' : ''">
+            <input v-model="editIfaceModal.iface.ipv4_mode" :disabled="Boolean(slaveParentName(editIfaceModal.iface.name)) && !editIfaceModal.iface.vlan_enabled" type="radio" value="manual" class="accent-[#0077e6]" />
             <span>Use manual configuration</span>
+          </label>
+          <label v-if="editIfaceModal.iface.kind === 'bridge' || Boolean(slaveParentName(editIfaceModal.iface.name))" class="flex items-center gap-2 cursor-pointer">
+            <input v-model="editIfaceModal.iface.ipv4_mode" type="radio" value="none" class="accent-[#0077e6]" />
+            <span>No IPv4 address (L2 Port / Bridge Only)</span>
           </label>
           <div class="grid sm:grid-cols-[140px_1fr] items-center gap-2 pl-5">
             <label class="text-slate-400">IP address:</label>
@@ -896,8 +1161,12 @@ onBeforeUnmount(() => {
               <option v-for="m in BOND_MODES" :key="m.id" :value="m.id">{{ m.label }}</option>
             </select>
           </label>
+          <label v-if="editIfaceModal.iface.kind === 'bridge'" class="flex items-center gap-2 cursor-pointer">
+            <input v-model="editIfaceModal.iface.vlan_filtering" type="checkbox" class="accent-[#0077e6]" />
+            <span>VLAN Aware (802.1Q bridge filtering)</span>
+          </label>
           <div class="space-y-1.5">
-            <div class="text-slate-300">Member Interfaces {{ editIfaceModal.iface.kind === 'bond' ? '(min 2)' : '(min 1)' }}</div>
+            <div class="text-slate-300">Member Interfaces {{ editIfaceModal.iface.kind === 'bond' ? '(min 2)' : '(optional for L2 internal bridge)' }}</div>
             <div class="rounded-xl border border-slate-800 divide-y divide-slate-800 max-h-44 overflow-y-auto">
               <label
                 v-for="cand in physicalMemberCandidates.filter((c) => c.name !== editIfaceModal?.iface.name)"
@@ -945,20 +1214,29 @@ onBeforeUnmount(() => {
             </select>
           </label>
           <div class="space-y-1.5">
-            <div class="text-slate-300">Select Member Interfaces {{ createVirtualModal.kind === 'bond' ? '(min 2)' : '(min 1)' }}</div>
+            <div class="text-slate-300">Select Member Interfaces {{ createVirtualModal.kind === 'bond' ? '(min 2)' : '(optional for internal bridge)' }}</div>
             <div class="rounded-xl border border-slate-800 divide-y divide-slate-800 max-h-40 overflow-y-auto">
               <label v-for="nic in physicalMemberCandidates" :key="nic.name" class="flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-black/15">
                 <span class="flex items-center gap-2">
                   <input type="checkbox" :checked="createVirtualModal.slaves.includes(nic.name)" @change="toggleVirtualSlave(nic.name)" class="accent-[#0077e6]" />
                   <span class="font-mono font-medium">{{ nic.name }}</span>
                 </span>
-                <span class="font-mono text-slate-400">{{ nic.mac }}</span>
+                <span class="font-mono text-slate-400">{{ nic.ipv4?.[0] || nic.mac }}</span>
               </label>
             </div>
           </div>
+          <label v-if="createVirtualModal.kind === 'bridge'" class="flex items-center gap-2 cursor-pointer">
+            <input v-model="createVirtualModal.vlan_filtering" type="checkbox" class="accent-[#0077e6]" />
+            <span>VLAN Aware (802.1Q bridge filtering)</span>
+          </label>
+          <label v-if="createVirtualModal.slaves.length > 0" class="flex items-center gap-2 cursor-pointer text-sky-300">
+            <input v-model="createVirtualModal.move_ip_from_slave" type="checkbox" class="accent-[#0077e6]" />
+            <span>Move IPv4 &amp; Default Gateway from {{ createVirtualModal.slaves[0] }} to {{ createVirtualModal.name || 'bridge' }}</span>
+          </label>
           <div class="flex items-center gap-4">
             <label class="flex items-center gap-1.5"><input v-model="createVirtualModal.ipv4_mode" type="radio" value="dhcp" class="accent-[#0077e6]" /> <span>DHCP</span></label>
             <label class="flex items-center gap-1.5"><input v-model="createVirtualModal.ipv4_mode" type="radio" value="manual" class="accent-[#0077e6]" /> <span>Manual IP</span></label>
+            <label v-if="createVirtualModal.kind === 'bridge'" class="flex items-center gap-1.5"><input v-model="createVirtualModal.ipv4_mode" type="radio" value="none" class="accent-[#0077e6]" /> <span>None (L2 Only)</span></label>
           </div>
           <div v-if="createVirtualModal.ipv4_mode === 'manual'" class="grid sm:grid-cols-3 gap-2">
             <input v-model="createVirtualModal.ipv4_address" placeholder="IP address" class="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono" />
@@ -1017,28 +1295,52 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 30-SECOND SAFE ROLLBACK CONFIRMATION MODAL -->
-    <div v-if="pendingModal" class="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/80 p-4">
-      <div class="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 space-y-4 text-xs shadow-2xl">
-        <div class="flex items-start gap-3">
-          <AlertTriangle class="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
-          <div class="space-y-1">
-            <h4 class="text-sm font-semibold text-amber-200">Confirm Network Connectivity</h4>
-            <p class="text-slate-300 leading-relaxed">
-              Network changes were applied. Confirm reachability within
-              <span class="font-mono font-bold text-amber-300">{{ pendingModal.remaining_sec }}s</span>
-              or PUQ-NAS will automatically revert to the previous working network configuration.
-            </p>
+    <Teleport to="body">
+      <div v-if="pendingModal" class="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/80 backdrop-blur-[1px] p-4">
+        <div :inert="confirmingPending || revertingPending" class="w-full max-w-md rounded-2xl border border-amber-500/50 bg-slate-900 p-5 space-y-4 text-xs shadow-2xl">
+          <div class="flex items-start gap-3">
+            <AlertTriangle class="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+            <div class="space-y-1.5">
+              <h4 class="text-sm font-semibold text-amber-200">Confirm Network Connectivity</h4>
+              <p class="text-slate-300 leading-relaxed">
+                Network changes were applied. Confirm reachability within
+                <span class="font-mono font-bold text-amber-300">{{ pendingModal.remaining_sec }}s</span>
+                or PUQ-NAS will automatically revert to the previous working network configuration.
+              </p>
+              <div
+                class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                :class="pendingModal.status === 'reachable'
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : pendingModal.status === 'reconnecting'
+                    ? 'bg-amber-500/15 text-amber-300'
+                    : 'bg-slate-800 text-slate-300'"
+              >
+                <span
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="pendingModal.status === 'reachable' ? 'bg-emerald-400' : pendingModal.status === 'reconnecting' ? 'bg-amber-400 animate-pulse' : 'bg-slate-400 animate-pulse'"
+                />
+                <span>
+                  {{
+                    pendingModal.status === 'reachable'
+                      ? 'Host reachable — click Confirm & Keep Settings to save'
+                      : pendingModal.status === 'reconnecting'
+                        ? 'Reconnecting to host...'
+                        : 'Checking host reachability...'
+                  }}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2 border-t border-slate-800 pt-3">
+            <ActionButton :disabled="confirmingPending" :loading="revertingPending" @click="rollbackPendingChange">
+              <RotateCcw class="h-3.5 w-3.5" /> Revert Now
+            </ActionButton>
+            <ActionButton variant="primary" :disabled="revertingPending" :loading="confirmingPending" @click="confirmPendingChange">
+              Confirm &amp; Keep Settings
+            </ActionButton>
           </div>
         </div>
-        <div class="flex justify-end gap-2 border-t border-slate-800 pt-3">
-          <ActionButton @click="rollbackPendingChange">
-            <RotateCcw class="h-3.5 w-3.5" /> Revert Now
-          </ActionButton>
-          <ActionButton variant="primary" :loading="saving" @click="confirmPendingChange">
-            Confirm &amp; Keep Settings
-          </ActionButton>
-        </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>

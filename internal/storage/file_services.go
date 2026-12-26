@@ -1718,11 +1718,15 @@ func (m *Manager) reconcileSFTP(
 	}
 
 	conf := buildSFTPSSHDConfig(cfg, sftpHostKeyRun, allowedUsers)
+	prevConf, _ := os.ReadFile(sftpConfPath)
 	if err := writeFileAtomic(sftpConfPath, []byte(conf), 0o644); err != nil {
 		return err
 	}
+	if string(prevConf) == conf && fr.sftpProc.running() {
+		return nil
+	}
 
-	// Ensure stale process on same config is cleanly restarted so new AllowUsers/bind mounts take effect.
+	// Restart SFTP sshd only when configuration changed or process is not running.
 	fr.sftpProc.stop()
 	return fr.sftpProc.startOrReload("/usr/sbin/sshd", []string{"-D", "-e", "-f", sftpConfPath}, "/var/log/puqnas/sftp.log")
 }

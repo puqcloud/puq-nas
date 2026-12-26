@@ -2151,20 +2151,38 @@ func (m *Manager) UpdateCMSettings(st CMSettings, actor string) CMSettings {
 // StopAllUserProjects stops all user Compose stacks before storage quiesce.
 func (m *Manager) StopAllUserProjects(ctx context.Context) {
 	m.ensureCMLoaded()
+	if m.engine == nil {
+		return
+	}
 	m.cmMu.RLock()
 	projs := make([]CMProject, 0, len(m.cmProjects))
 	for _, p := range m.cmProjects {
 		projs = append(projs, *p)
 	}
 	m.cmMu.RUnlock()
-
-	for _, p := range projs {
-		if m.engine != nil {
-			if _, err := os.Stat(p.ComposeFile); err == nil {
-				_ = m.engine.ComposeStop(ctx, composeProjectName(p.Name), p.ComposeFile)
-			}
-		}
+	if len(projs) == 0 {
+		return
 	}
+
+	const workers = 4
+	ch := make(chan CMProject, len(projs))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range ch {
+				if _, err := os.Stat(p.ComposeFile); err == nil {
+					_ = m.engine.ComposeStop(ctx, composeProjectName(p.Name), p.ComposeFile)
+				}
+			}
+		}()
+	}
+	for _, p := range projs {
+		ch <- p
+	}
+	close(ch)
+	wg.Wait()
 }
 
 func validateVisualDevices(model CMVisualModel) error {

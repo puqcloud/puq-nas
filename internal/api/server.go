@@ -32,6 +32,7 @@ import (
 	"github.com/puqcloud/puq-nas/internal/supervisor"
 	"github.com/puqcloud/puq-nas/internal/svc"
 	"github.com/puqcloud/puq-nas/internal/system"
+	"github.com/puqcloud/puq-nas/internal/system/fancontrol"
 	"github.com/puqcloud/puq-nas/internal/update"
 	"github.com/puqcloud/puq-nas/internal/version"
 )
@@ -59,6 +60,9 @@ type Server struct {
 	sampler            *system.TelemetrySampler
 	deviceCollector    *system.DeviceCollector
 	deviceProbeOpts    system.DeviceProbeOptions
+	sensorCollector    *system.SensorCollector
+	sensorAlarms       *system.SensorAlarmEngine
+	fanController      *fancontrol.Controller
 	drivers            *drivers.Manager
 	updater            *update.Manager
 	recoveryMD0Dir     string
@@ -239,6 +243,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 		}
 
 		if mode == "all" || mode == "system" {
+			srv.initSensorsAndFans()
 			srv.initOnlineUpdater()
 			srv.runtime.SetOnUnlockHook(func(passphrase string) {
 				if srv.notifications != nil {
@@ -247,6 +252,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 				if srv.updater != nil {
 					_ = srv.updater.LoadFromVault()
 				}
+				srv.loadSensorsAndFansFromVault()
 				if srv.storage != nil {
 					srv.storage.AutoMountNativePools(passphrase)
 				}
@@ -294,6 +300,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/add-drive", srv.handleStorageAddDrivePool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/replace-drive", srv.handleStorageReplaceDrivePool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/change-raid", srv.handleStorageChangeRAIDPool)
+			mux.HandleFunc("POST /api/v1/storage/pools/{id}/expand", srv.handleStorageExpandPool)
 			mux.HandleFunc("POST /api/v1/storage/pools/{id}/repair", srv.handleStorageRepairPool)
 			mux.HandleFunc("POST /api/v1/storage/volumes", srv.handleStorageCreateVolume)
 			mux.HandleFunc("PATCH /api/v1/storage/volumes/{id}", srv.handleStorageUpdateVolume)
@@ -415,6 +422,8 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			srv.registerSecurityRoutes(mux)
 			srv.registerDeviceRoutes(mux)
 			srv.registerKernelTuningRoutes(mux)
+			srv.registerSensorAndFanRoutes(mux)
+			srv.registerHardwarePowerRoutes(mux)
 		}
 
 		if mode == "system" {
@@ -462,6 +471,10 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 
 func (s *Server) startBackgroundWorkers() {
 	s.startOnce.Do(func() {
+		if s.mode == "all" || s.mode == "system" {
+			s.loadSensorsAndFansFromVault()
+			s.startSensorAndFanLoop()
+		}
 		if s.storage != nil {
 			if s.mode == "all" || s.mode == "core" {
 				s.storage.StartWatcher(s.stopCh)
@@ -583,6 +596,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
+	}
+	if s.fanController != nil && (s.mode == "all" || s.mode == "system") {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		s.fanController.Stop(stopCtx)
+		stopCancel()
 	}
 	if s.storage != nil && (s.mode == "all" || s.mode == "core" || s.mode == "files") {
 		s.storage.ShutdownFileServices()
@@ -831,6 +849,13 @@ func (s *Server) handleInternalStorageJobRun(w http.ResponseWriter, r *http.Requ
 	case "log_rotation":
 		res, err := s.storage.RunLogSyncAndRotate()
 		if err != nil {
+			if errors.Is(err, storage.ErrLogStorageUnavailable) {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"summary": "Log sync & rotation skipped: persistent log storage (@puq-logs) is not assigned to an active volume yet.",
+					"skipped": true,
+				})
+				return
+			}
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1478,11 +1503,7 @@ func (s *Server) handleSystemReboot(w http.ResponseWriter, r *http.Request) {
 	}
 	s.events.Publish("system.power", map[string]string{"state": "rebooting"})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "rebooting"})
-	go func() {
-		s.triggerSchedulerShutdownTasks()
-		s.prepareAppsShutdown()
-		s.runtime.TriggerReboot()
-	}()
+	s.runtime.TriggerReboot()
 }
 
 func (s *Server) handleSystemPoweroff(w http.ResponseWriter, r *http.Request) {
@@ -1494,11 +1515,7 @@ func (s *Server) handleSystemPoweroff(w http.ResponseWriter, r *http.Request) {
 	}
 	s.events.Publish("system.power", map[string]string{"state": "powering_off"})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "powering_off"})
-	go func() {
-		s.triggerSchedulerShutdownTasks()
-		s.prepareAppsShutdown()
-		s.runtime.TriggerPoweroff()
-	}()
+	s.runtime.TriggerPoweroff()
 }
 
 func (s *Server) prepareAppsShutdown() {
@@ -1572,6 +1589,23 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	info := system.CollectSystemInfoCached(2 * time.Second)
 	info.SystemTime = time.Now().Format("2006-01-02 15:04:05 MST")
+	if s.sensorCollector != nil {
+		snap := s.currentSensorSnapshot(false)
+		switch snap.OverallStatus {
+		case "critical":
+			info.ThermalStatus = "Critical"
+		case "warning":
+			info.ThermalStatus = "Warning"
+		default:
+			info.ThermalStatus = "Normal"
+		}
+		if snap.Summary.CPUTempC != nil && *snap.Summary.CPUTempC > 0 {
+			info.CPUTempC = *snap.Summary.CPUTempC
+		}
+		if snap.Summary.FanMode != "" {
+			info.FanSpeedMode = snap.Summary.FanMode
+		}
+	}
 
 	ntpServerEnabled := false
 	sshEnabled := false
@@ -2227,6 +2261,28 @@ func (s *Server) handleStorageChangeRAIDPool(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, pool)
 }
 
+func (s *Server) handleStorageExpandPool(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
+		return
+	}
+	var req struct {
+		AutoExpandVolume bool `json:"auto_expand_volume"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+	}
+	pool, err := s.storage.ExpandPoolCapacity(r.PathValue("id"), req.AutoExpandVolume)
+	if err != nil {
+		writeError(w, storageMutationStatus(err), err.Error())
+		return
+	}
+	if s.notifications != nil {
+		s.notifications.Add("Storage", "expand-pool", "info", "Pool capacity expansion started", fmt.Sprintf("Expanding unallocated capacity on %s.", pool.Name), "Rebuilding/extending RAID layers in background.", "storage-manager", "storage")
+	}
+	s.events.Publish("storage.changed", map[string]string{"reason": "pool_capacity_expanded"})
+	writeJSON(w, http.StatusOK, pool)
+}
+
 func (s *Server) handleStorageRepairPool(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
@@ -2773,20 +2829,21 @@ func (s *Server) handleInternalStorageLocationAssign(w http.ResponseWriter, r *h
 
 func (s *Server) handleInternalNotificationAdd(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Category  string `json:"category"`
-		Event     string `json:"event"`
-		Severity  string `json:"severity"`
-		Title     string `json:"title"`
-		Detail    string `json:"detail"`
-		AppID     string `json:"app_id"`
-		TargetTab string `json:"target_tab"`
+		Category  string            `json:"category"`
+		Event     string            `json:"event"`
+		Severity  string            `json:"severity"`
+		Title     string            `json:"title"`
+		Detail    string            `json:"detail"`
+		AppID     string            `json:"app_id"`
+		TargetTab string            `json:"target_tab"`
+		Meta      map[string]string `json:"meta,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil || strings.TrimSpace(body.Title) == "" {
 		writeError(w, http.StatusBadRequest, "invalid notification payload")
 		return
 	}
 	if s.notifications != nil {
-		s.notifications.Add(body.Category, body.Event, body.Severity, body.Title, body.Detail, body.Detail, body.AppID, body.TargetTab)
+		s.notifications.AddWithMeta(body.Category, body.Event, body.Severity, body.Title, body.Detail, body.Detail, body.AppID, body.TargetTab, body.Meta)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"added": true})
 }

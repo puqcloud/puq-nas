@@ -12,6 +12,7 @@ const (
 	StateCritical      = "critical"
 	StateWarning       = "warning"
 	StateLocked        = "locked"
+	StateSyncing       = "syncing"
 	StateSynchronizing = "synchronizing"
 	StateScrubbing     = "scrubbing"
 	StateDefragmenting = "defragmenting"
@@ -77,6 +78,9 @@ func volumeDisplayState(v VolumeView) string {
 	if v.PoolHealthStatus == "crashed" {
 		return StateCritical
 	}
+	if !v.Mounted {
+		return StateLocked
+	}
 	if v.Expanding {
 		return StateExpanding
 	}
@@ -89,14 +93,8 @@ func volumeDisplayState(v VolumeView) string {
 	if st := jobDisplayState(v.ActiveJob); st != "" {
 		return st
 	}
-	switch v.PoolHealthStatus {
-	case "degraded":
-		return StateDegraded
-	case "warning":
+	if v.PoolHealthStatus == "warning" {
 		return StateWarning
-	}
-	if !v.Mounted {
-		return StateLocked
 	}
 	return StateHealthy
 }

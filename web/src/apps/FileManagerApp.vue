@@ -28,7 +28,6 @@ import {
   Info,
   LayoutGrid,
   List,
-  Loader2,
   Lock,
   MoreHorizontal,
   PackageOpen,
@@ -43,6 +42,7 @@ import {
   Users,
   X,
 } from 'lucide-vue-next'
+import PuqLoader from '../components/PuqLoader.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import ActionButton from '../components/ActionButton.vue'
@@ -1018,6 +1018,10 @@ watch(
   () => fileTaskStore.lastChange.seq,
   () => {
     const { affectedPaths, removedOrMovedPaths } = fileTaskStore.lastChange
+    if (removedOrMovedPaths.length > 0) {
+      const removedSet = new Set(removedOrMovedPaths)
+      entries.value = entries.value.filter((e) => !removedSet.has(e.path))
+    }
     const cur = currentPath.value
     if (cur) {
       const removedHere = removedOrMovedPaths.some(
@@ -1768,7 +1772,7 @@ onBeforeUnmount(() => {
           "
           @click="fileTaskStore.openMonitor()"
         >
-          <Loader2 v-if="activeCount > 0" class="h-3.5 w-3.5 animate-spin text-sky-400" />
+          <PuqLoader variant="spinner" v-if="activeCount> 0" class="h-3.5 w-3.5" />
           <Archive v-else class="h-3.5 w-3.5 text-slate-400" />
           <span>File Task Monitor</span>
           <span
@@ -1825,7 +1829,7 @@ onBeforeUnmount(() => {
                 class="flex h-4 w-4 shrink-0 items-center justify-center rounded text-slate-400 hover:text-slate-100"
                 @click.stop="toggleTreeNode(item.path, item.name)"
               >
-                <Loader2 v-if="treeNodes[item.path]?.loading" class="h-3 w-3 animate-spin" />
+                <PuqLoader variant="spinner" v-if="treeNodes[item.path]?.loading" class="h-3 w-3" />
                 <ChevronDown v-else-if="treeNodes[item.path]?.expanded" class="h-3 w-3" />
                 <ChevronRight v-else class="h-3 w-3" />
               </button>
@@ -2393,9 +2397,12 @@ onBeforeUnmount(() => {
     <!-- Create Folder Modal -->
     <div
       v-if="createFolderModal.open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop"
+      @click.self="!createFolderModal.busy && (createFolderModal.open = false)"
     >
-      <div class="w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="createFolderModal.busy" label="Creating folder..." />
+        <div :inert="createFolderModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Create Folder</h3>
         </div>
@@ -2415,10 +2422,11 @@ onBeforeUnmount(() => {
           <InlineErrorAlert v-if="createFolderModal.error" :message="createFolderModal.error" />
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <ActionButton variant="secondary" size="sm" @click="createFolderModal.open = false">Cancel</ActionButton>
+          <ActionButton variant="secondary" size="sm" :disabled="createFolderModal.busy" @click="createFolderModal.open = false">Cancel</ActionButton>
           <ActionButton variant="primary" size="sm" :loading="createFolderModal.busy" @click="submitCreateFolder">
             OK
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>
@@ -2426,9 +2434,12 @@ onBeforeUnmount(() => {
     <!-- Rename Modal -->
     <div
       v-if="renameModal.open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop"
+      @click.self="!renameModal.busy && (renameModal.open = false)"
     >
-      <div class="w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="renameModal.busy" label="Renaming..." />
+        <div :inert="renameModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Rename</h3>
         </div>
@@ -2446,10 +2457,11 @@ onBeforeUnmount(() => {
           <InlineErrorAlert v-if="renameModal.error" :message="renameModal.error" />
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <ActionButton variant="secondary" size="sm" @click="renameModal.open = false">Cancel</ActionButton>
+          <ActionButton variant="secondary" size="sm" :disabled="renameModal.busy" @click="renameModal.open = false">Cancel</ActionButton>
           <ActionButton variant="primary" size="sm" :loading="renameModal.busy" @click="submitRename">
             OK
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>
@@ -2457,9 +2469,12 @@ onBeforeUnmount(() => {
     <!-- Copy / Move Destination Picker Modal -->
     <div
       v-if="destModal.open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop"
+      @click.self="!destModal.busy && (destModal.open = false)"
     >
-      <div class="w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="destModal.busy" label="Transferring..." />
+        <div :inert="destModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">
             {{ destModal.mode === 'copy' ? 'Copy to...' : 'Move to...' }}
@@ -2525,10 +2540,11 @@ onBeforeUnmount(() => {
           <InlineErrorAlert v-if="destModal.error" :message="destModal.error" />
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <ActionButton variant="secondary" size="sm" @click="destModal.open = false">Cancel</ActionButton>
+          <ActionButton variant="secondary" size="sm" :disabled="destModal.busy" @click="destModal.open = false">Cancel</ActionButton>
           <ActionButton variant="primary" size="sm" :loading="destModal.busy" @click="submitDestModal">
             OK
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>
@@ -2538,7 +2554,9 @@ onBeforeUnmount(() => {
       v-if="conflictModal.open"
       class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[1px]"
     >
-      <div class="w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="conflictModal.busy" label="Resolving conflict..." />
+        <div :inert="conflictModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">
             {{ conflictModal.conflicts.length }} item(s) already exist in destination
@@ -2601,15 +2619,19 @@ onBeforeUnmount(() => {
             Cancel
           </ActionButton>
         </div>
+        </div>
       </div>
     </div>
 
     <!-- Add to Archive Modal -->
     <div
       v-if="archiveModal.open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop"
+      @click.self="!archiveModal.busy && (archiveModal.open = false)"
     >
-      <div class="w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="archiveModal.busy" label="Starting archive..." />
+        <div :inert="archiveModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Add to Archive</h3>
           <p class="mt-0.5 text-xs text-slate-400">Compress {{ archiveModal.sources.length }} selected item(s) in background.</p>
@@ -2636,10 +2658,11 @@ onBeforeUnmount(() => {
           <InlineErrorAlert v-if="archiveModal.error" :message="archiveModal.error" />
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <ActionButton variant="secondary" size="sm" @click="archiveModal.open = false">Cancel</ActionButton>
+          <ActionButton variant="secondary" size="sm" :disabled="archiveModal.busy" @click="archiveModal.open = false">Cancel</ActionButton>
           <ActionButton variant="primary" size="sm" :loading="archiveModal.busy" @click="submitArchiveModal">
             OK
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>
@@ -2647,9 +2670,12 @@ onBeforeUnmount(() => {
     <!-- Extract Archive Modal -->
     <div
       v-if="extractModal.open"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop"
+      @click.self="!extractModal.busy && (extractModal.open = false)"
     >
-      <div class="w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+      <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <WindowLoaderOverlay :loading="extractModal.busy" label="Extracting archive..." />
+        <div :inert="extractModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Extract Archive</h3>
           <p class="mt-0.5 truncate text-xs text-slate-400">Source: {{ extractModal.source }}</p>
@@ -2706,10 +2732,11 @@ onBeforeUnmount(() => {
           <InlineErrorAlert v-if="extractModal.error" :message="extractModal.error" />
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <ActionButton variant="secondary" size="sm" @click="extractModal.open = false">Cancel</ActionButton>
+          <ActionButton variant="secondary" size="sm" :disabled="extractModal.busy" @click="extractModal.open = false">Cancel</ActionButton>
           <ActionButton variant="primary" size="sm" :loading="extractModal.busy" @click="submitExtractModal">
             Extract
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>

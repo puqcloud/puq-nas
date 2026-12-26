@@ -3,6 +3,8 @@
 package runtime
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -247,5 +249,204 @@ func TestBuildUDHCPCArgsAndPIDPath(t *testing.T) {
 	fallbackArgs := buildUDHCPCArgs("eth1", "  ")
 	if !strings.Contains(strings.Join(fallbackArgs, " "), "-x hostname:PUQ-NAS") {
 		t.Fatalf("expected fallback hostname PUQ-NAS in %v", fallbackArgs)
+	}
+}
+
+func TestStagedNetworkBridgeCreationDeletionAndRollback(t *testing.T) {
+	mgr, _ := newUnlockedIdentityTestManager(t)
+
+	var mu sync.Mutex
+	var deleted []string
+	mgr.mu.Lock()
+	mgr.networkRollbackDelay = 120 * time.Millisecond
+	mgr.applyNetworkHook = func(cfg NetworkConfig) error { return nil }
+	mgr.deleteIfaceHook = func(name string) error {
+		mu.Lock()
+		deleted = append(deleted, name)
+		mu.Unlock()
+		return nil
+	}
+	mgr.mu.Unlock()
+
+	baseCfg := NetworkConfig{
+		Hostname: "puqnas",
+		Interfaces: []NetworkInterfaceConfig{
+			{Name: "eth0", Kind: "physical", IPv4Mode: "manual", IPv4Address: "192.168.50.10", IPv4Netmask: "255.255.255.0"},
+		},
+	}
+	if _, err := mgr.ApplyNetworkConfig(baseCfg, false); err != nil {
+		t.Fatalf("seed base config: %v", err)
+	}
+
+	stagedBridgeCfg := NetworkConfig{
+		Hostname: "puqnas",
+		Interfaces: []NetworkInterfaceConfig{
+			{Name: "eth0", Kind: "physical", IPv4Mode: "dhcp"},
+			{Name: "vmbr0", Kind: "bridge", Slaves: []string{"eth0"}, VLANFiltering: true, IPv4Mode: "manual", IPv4Address: "192.168.50.10", IPv4Netmask: "255.255.255.0"},
+		},
+	}
+	res, err := mgr.ApplyNetworkConfig(stagedBridgeCfg, true)
+	if err != nil || !res.PendingConfirm {
+		t.Fatalf("staged bridge apply failed: res=%+v err=%v", res, err)
+	}
+
+	time.Sleep(260 * time.Millisecond)
+
+	mu.Lock()
+	rolledBackDeleted := append([]string(nil), deleted...)
+	deleted = nil
+	mu.Unlock()
+	if !slices.Contains(rolledBackDeleted, "vmbr0") {
+		t.Fatalf("expected auto-rollback to delete vmbr0, got deleted=%v", rolledBackDeleted)
+	}
+	ov, err := mgr.GetNetworkOverview()
+	if err != nil || ov.PendingConfirm || len(ov.Config.Interfaces) != 1 || ov.Config.Interfaces[0].Name != "eth0" || ov.Config.Interfaces[0].IPv4Mode != "manual" {
+		t.Fatalf("expected config reverted to baseline eth0, got %+v err=%v", ov, err)
+	}
+
+	res2, err := mgr.ApplyNetworkConfig(stagedBridgeCfg, true)
+	if err != nil || !res2.PendingConfirm {
+		t.Fatalf("staged bridge apply #2 failed: res=%+v err=%v", res2, err)
+	}
+	if err := mgr.ConfirmNetworkConfig(res2.PendingID); err != nil {
+		t.Fatalf("ConfirmNetworkConfig: %v", err)
+	}
+	if _, err := mgr.ApplyNetworkConfig(baseCfg, false); err != nil {
+		t.Fatalf("staged delete vmbr0 failed: %v", err)
+	}
+	mu.Lock()
+	finalDeleted := append([]string(nil), deleted...)
+	mu.Unlock()
+	if !slices.Contains(finalDeleted, "vmbr0") {
+		t.Fatalf("expected staged bridge removal to delete vmbr0, got deleted=%v", finalDeleted)
+	}
+}
+
+func TestNetworkDefaultGatewayHandoverToBridge(t *testing.T) {
+	raw := NetworkConfig{
+		Hostname:                "puqnas",
+		DefaultGatewayInterface: "eth0",
+		Interfaces: []NetworkInterfaceConfig{
+			{Name: "eth0", Kind: "physical", IPv4Mode: "dhcp"},
+			{
+				Name:          "br0",
+				Kind:          "bridge",
+				Slaves:        []string{"eth0"},
+				VLANFiltering: true,
+				IPv4Mode:      "manual",
+				IPv4Address:   "192.168.131.67",
+				IPv4Netmask:   "255.255.255.0",
+				IPv4Gateway:   "192.168.131.1",
+			},
+		},
+	}
+	validated, err := ValidateNetworkConfig(raw)
+	if err != nil {
+		t.Fatalf("ValidateNetworkConfig failed: %v", err)
+	}
+	if validated.DefaultGatewayInterface != "br0" {
+		t.Fatalf("expected DefaultGatewayInterface promoted to br0, got %q", validated.DefaultGatewayInterface)
+	}
+	if !validated.Interfaces[1].SetDefaultGateway {
+		t.Fatalf("expected br0 SetDefaultGateway=true")
+	}
+
+	// Also when DefaultGatewayInterface is empty, manual bridge with gateway should become default
+	raw2 := raw
+	raw2.DefaultGatewayInterface = ""
+	validated2, err := ValidateNetworkConfig(raw2)
+	if err != nil {
+		t.Fatalf("ValidateNetworkConfig (empty gw iface) failed: %v", err)
+	}
+	if validated2.DefaultGatewayInterface != "br0" {
+		t.Fatalf("expected DefaultGatewayInterface auto-selected as br0, got %q", validated2.DefaultGatewayInterface)
+	}
+}
+
+func TestEnslavedInterfaceIPv4NoneAndNormalization(t *testing.T) {
+	cfg := NetworkConfig{
+		DefaultGatewayInterface: "br0",
+		Interfaces: []NetworkInterfaceConfig{
+			{
+				Name:     "eth0",
+				Kind:     "physical",
+				IPv4Mode: "dhcp",
+			},
+			{
+				Name:     "eth1",
+				Kind:     "physical",
+				IPv4Mode: "none",
+			},
+			{
+				Name:        "br0",
+				Kind:        "bridge",
+				IPv4Mode:    "manual",
+				IPv4Address: "192.168.131.67",
+				IPv4Netmask: "255.255.255.0",
+				IPv4Gateway: "192.168.131.1",
+				Slaves:      []string{"eth0"},
+			},
+		},
+	}
+
+	validated, err := ValidateNetworkConfig(cfg)
+	if err != nil {
+		t.Fatalf("ValidateNetworkConfig failed: %v", err)
+	}
+	for _, iface := range validated.Interfaces {
+		if iface.Name == "eth0" && iface.IPv4Mode != "none" {
+			t.Fatalf("expected enslaved eth0 ipv4_mode normalized to 'none', got %q", iface.IPv4Mode)
+		}
+		if iface.Name == "eth1" && iface.IPv4Mode != "none" {
+			t.Fatalf("expected eth1 ipv4_mode 'none' preserved, got %q", iface.IPv4Mode)
+		}
+	}
+}
+
+func TestReadBridgeUplinkPortsIgnoresVMTapsAndVeths(t *testing.T) {
+	sysRoot := t.TempDir()
+	brifDir := filepath.Join(sysRoot, "class", "net", "br0", "brif")
+	if err := os.MkdirAll(brifDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"eth0", "bond0", "tapf983662ei0", "vnet0", "veth123abc"} {
+		if err := os.WriteFile(filepath.Join(brifDir, port), []byte{}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := readBridgeUplinkPorts("br0", sysRoot)
+	want := []string{"bond0", "eth0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("readBridgeUplinkPorts = %v, want %v", got, want)
+	}
+}
+
+func TestConfirmNetworkConfigIsIdempotent(t *testing.T) {
+	mgr, _ := newUnlockedIdentityTestManager(t)
+	mgr.mu.Lock()
+	mgr.networkRollbackDelay = 5 * time.Second
+	mgr.applyNetworkHook = func(cfg NetworkConfig) error { return nil }
+	mgr.mu.Unlock()
+
+	res, err := mgr.ApplyNetworkConfig(NetworkConfig{
+		Hostname: "puq-nas",
+		Interfaces: []NetworkInterfaceConfig{
+			{Name: "eth0", Kind: "physical", IPv4Mode: "dhcp"},
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("ApplyNetworkConfig failed: %v", err)
+	}
+	if !res.PendingConfirm || res.PendingID == "" {
+		t.Fatalf("expected pending_confirm=true with pending_id, got %+v", res)
+	}
+	if err := mgr.ConfirmNetworkConfig(res.PendingID); err != nil {
+		t.Fatalf("first ConfirmNetworkConfig failed: %v", err)
+	}
+	if err := mgr.ConfirmNetworkConfig(res.PendingID); err != nil {
+		t.Fatalf("second ConfirmNetworkConfig with same pendingID should be idempotent, got: %v", err)
+	}
+	if err := mgr.ConfirmNetworkConfig("other-id"); err == nil {
+		t.Fatal("expected error for unknown pendingID after confirmation")
 	}
 }

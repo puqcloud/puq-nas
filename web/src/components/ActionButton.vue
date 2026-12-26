@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Loader2 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -56,7 +56,7 @@ const sizeClasses = computed(() => {
     class="inline-flex items-center justify-center gap-1.5 border font-medium transition disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
     :class="[variantClasses, sizeClasses]"
   >
-    <Loader2 v-if="loading" class="h-3.5 w-3.5 animate-spin shrink-0" />
+    <PuqLoader v-if="loading" variant="spinner" size="xs" />
     <slot />
   </button>
 </template>

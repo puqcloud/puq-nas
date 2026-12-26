@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   Activity,
   Bell,
@@ -12,6 +13,8 @@ import {
   RefreshCw,
   Settings,
   SlidersHorizontal,
+  Star,
+  Thermometer,
   Trash2,
   Users,
   X,
@@ -19,10 +22,16 @@ import {
 import ActionButton from '../components/ActionButton.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import PuqModal from '../components/ui/PuqModal.vue'
+import { onServerEvent } from '../desktop/useEventStream'
 import type {
+  AppId,
   DiskIORate,
   MonitorSettings,
   ProcessInfo,
+  SensorAlarmSettings,
+  SensorReading,
+  SensorsSnapshot,
   SessionSummary,
   StorageDiskView,
   StorageOverview,
@@ -42,13 +51,24 @@ const props = defineProps<{
   telemetry: TelemetrySnapshot | null
   history: TelemetrySnapshot[]
   sessions: SessionSummary[]
+  initialSection?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'refresh'): void
+  (e: 'open-app', appId: AppId, section?: string): void
 }>()
 
-const activeSection = ref<'performance' | 'tasks' | 'connections' | 'speed_limit' | 'alarms' | 'settings'>('performance')
+const activeSection = ref<'performance' | 'sensors' | 'tasks' | 'connections' | 'speed_limit' | 'alarms' | 'settings'>(
+  props.initialSection === 'sensors' ? 'sensors' : 'performance',
+)
+
+watch(
+  () => props.initialSection,
+  (sec) => {
+    if (sec === 'sensors') activeSection.value = 'sensors'
+  },
+)
 const perfTab = ref<'overview' | 'cpu' | 'memory' | 'gpu' | 'network' | 'disk' | 'volume' | 'nfs' | 'lun' | 'wifi'>('overview')
 const selectedGPUId = ref<string>('')
 const taskTab = ref<'processes' | 'services'>('processes')
@@ -97,7 +117,125 @@ const newAlarmMetric = ref('cpu')
 const newAlarmThreshold = ref(85)
 const savingSettings = ref(false)
 const monitorMsg = ref<string | null>(null)
+watch(monitorMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Resource Monitor')
+    monitorMsg.value = null
+  }
+})
 const monitorErr = ref<string | null>(null)
+
+const sensorsSnap = ref<SensorsSnapshot | null>(null)
+const sensorsLoading = ref(false)
+const sensorAlarmCfg = ref<SensorAlarmSettings | null>(null)
+const savingSensorAlarms = ref(false)
+const selectedSensorId = ref<string>('')
+const editingSensorModal = ref<SensorReading | null>(null)
+const editSensorWarn = ref<string>('')
+const editSensorCrit = ref<string>('')
+const editSensorMinRPM = ref<string>('')
+const editSensorEnabled = ref<boolean>(true)
+let unsubSensorSSE: (() => void) | null = null
+
+async function loadSensorsAndSettings(refresh = false) {
+  sensorsLoading.value = true
+  try {
+    const [sRes, cfgRes] = await Promise.all([
+      fetch(`/api/v1/system/sensors?history=1${refresh ? '&refresh=1' : ''}`, { cache: 'no-store' }),
+      fetch('/api/v1/system/sensors/settings', { cache: 'no-store' }),
+    ])
+    if (sRes.ok) {
+      sensorsSnap.value = (await sRes.json()) as SensorsSnapshot
+      if (!selectedSensorId.value) {
+        const first = sensorsSnap.value.temperatures.find((t) => t.has_numeric && !t.standby) || sensorsSnap.value.fans[0]
+        if (first) selectedSensorId.value = first.id
+      }
+    }
+    if (cfgRes.ok) {
+      sensorAlarmCfg.value = (await cfgRes.json()) as SensorAlarmSettings
+    }
+  } catch {
+    // Non-fatal.
+  } finally {
+    sensorsLoading.value = false
+  }
+}
+
+async function saveSensorAlarmSettings(cfgToSave?: SensorAlarmSettings, successMsg = 'Sensor alarm thresholds saved.') {
+  const target = cfgToSave || sensorAlarmCfg.value
+  if (!target) return
+  savingSensorAlarms.value = true
+  monitorErr.value = null
+  try {
+    const res = await fetch('/api/v1/system/sensors/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(target),
+    })
+    const payload = (await res.json()) as SensorAlarmSettings & { error?: string }
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    sensorAlarmCfg.value = payload
+    monitorMsg.value = successMsg
+    await loadSensorsAndSettings(false)
+  } catch (e) {
+    monitorErr.value = e instanceof Error ? e.message : 'Failed to save sensor alarm settings'
+  } finally {
+    savingSensorAlarms.value = false
+  }
+}
+
+async function toggleSensorPin(sr: SensorReading) {
+  if (!sensorAlarmCfg.value) return
+  const next = JSON.parse(JSON.stringify(sensorAlarmCfg.value)) as SensorAlarmSettings
+  const cur = next.overrides[sr.id] || { pinned_to_widget: false }
+  cur.pinned_to_widget = !sr.pinned_to_widget
+  next.overrides[sr.id] = cur
+  await saveSensorAlarmSettings(next, cur.pinned_to_widget ? `Pinned ${sr.name} to Desktop Widget.` : `Unpinned ${sr.name} from Desktop Widget.`)
+}
+
+function openSensorThresholdModal(sr: SensorReading) {
+  editingSensorModal.value = sr
+  const ov = sensorAlarmCfg.value?.overrides?.[sr.id]
+  editSensorWarn.value = ov?.warning_c !== undefined ? String(ov.warning_c) : ''
+  editSensorCrit.value = ov?.critical_c !== undefined ? String(ov.critical_c) : ''
+  editSensorMinRPM.value = ov?.min_rpm !== undefined ? String(ov.min_rpm) : ''
+  editSensorEnabled.value = ov?.alarm_enabled ?? true
+}
+
+async function saveSensorThresholdModal() {
+  if (!editingSensorModal.value || !sensorAlarmCfg.value) return
+  const sr = editingSensorModal.value
+  const next = JSON.parse(JSON.stringify(sensorAlarmCfg.value)) as SensorAlarmSettings
+  const cur = next.overrides[sr.id] || { pinned_to_widget: sr.pinned_to_widget }
+  if (sr.unit === 'RPM') {
+    const mr = Number(editSensorMinRPM.value)
+    cur.min_rpm = editSensorMinRPM.value.trim() !== '' && Number.isFinite(mr) && mr >= 0 ? Math.round(mr) : undefined
+  } else {
+    const wv = Number(editSensorWarn.value)
+    const cv = Number(editSensorCrit.value)
+    cur.warning_c = editSensorWarn.value.trim() !== '' && Number.isFinite(wv) ? wv : undefined
+    cur.critical_c = editSensorCrit.value.trim() !== '' && Number.isFinite(cv) ? cv : undefined
+  }
+  cur.alarm_enabled = editSensorEnabled.value
+  next.overrides[sr.id] = cur
+  await saveSensorAlarmSettings(next, `Updated thresholds for ${sr.name}.`)
+  if (!monitorErr.value) {
+    editingSensorModal.value = null
+  }
+}
+
+const selectedSensorReading = computed(() => {
+  const s = sensorsSnap.value
+  if (!s) return null
+  return [...s.temperatures, ...s.fans, ...s.power, ...s.voltages].find((r) => r.id === selectedSensorId.value) || null
+})
+
+const selectedSensorSeries = computed(() => {
+  const pts = sensorsSnap.value?.history?.[selectedSensorId.value] || []
+  const vals = pts.map((p) => p.value)
+  const maxV = vals.length > 0 ? Math.max(10, ...vals) * 1.15 : 100
+  return buildSeries(vals, maxV)
+})
 
 let bgPollTimer: number | null = null
 
@@ -674,6 +812,7 @@ watch(activeSection, (sec) => {
   monitorErr.value = null
   monitorMsg.value = null
   if (sec === 'tasks') void loadTasksAndServices()
+  if (sec === 'sensors') void loadSensorsAndSettings()
   if (sec === 'performance' && (perfTab.value === 'disk' || perfTab.value === 'volume')) void loadStorageOverview()
 })
 
@@ -685,6 +824,21 @@ onMounted(() => {
   void loadMonitorSettings()
   void loadStorageOverview()
   void loadTasksAndServices(true)
+  if (activeSection.value === 'sensors') {
+    void loadSensorsAndSettings()
+  }
+  unsubSensorSSE = onServerEvent('system.sensors', (payload) => {
+    if (!payload || typeof payload !== 'object') return
+    const next = payload as SensorsSnapshot
+    const prevHist = sensorsSnap.value?.history ? { ...sensorsSnap.value.history } : {}
+    const ts = Math.floor(Date.now() / 1000)
+    for (const r of [...(next.temperatures || []), ...(next.fans || []), ...(next.power || [])]) {
+      if (!r.has_numeric || r.standby) continue
+      const arr = [...(prevHist[r.id] || []), { timestamp: ts, value: r.value }].slice(-180)
+      prevHist[r.id] = arr
+    }
+    sensorsSnap.value = { ...next, history: prevHist }
+  })
   bgPollTimer = window.setInterval(() => {
     if (activeSection.value === 'tasks') {
       void loadTasksAndServices(true)
@@ -693,6 +847,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(clearPollTimer)
+onBeforeUnmount(() => {
+  clearPollTimer()
+  unsubSensorSSE?.()
+  unsubSensorSSE = null
+})
 </script>
 
 <template>
@@ -702,6 +861,7 @@ onBeforeUnmount(clearPollTimer)
       <button
         v-for="item in [
           { id: 'performance', label: 'Performance', icon: Activity },
+          { id: 'sensors', label: 'Sensors & Thermal', icon: Thermometer },
           { id: 'tasks', label: 'Task Manager', icon: ListChecks },
           { id: 'connections', label: `Connections (${sessions.length})`, icon: Users },
           { id: 'speed_limit', label: 'Speed Limit', icon: Gauge },
@@ -730,9 +890,6 @@ onBeforeUnmount(clearPollTimer)
       />
       <div class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
       <InlineErrorAlert :message="monitorErr" />
-      <div v-if="monitorMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-        {{ monitorMsg }}
-      </div>
       <div v-if="triggeredAlarms.length > 0" class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
         Performance Alarm active: {{ triggeredAlarms.join(' · ') }}
       </div>
@@ -1315,6 +1472,223 @@ onBeforeUnmount(clearPollTimer)
         </div>
       </template>
 
+      <!-- 1B. SENSORS & THERMAL -->
+      <template v-else-if="activeSection === 'sensors'">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">Hardware Sensors &amp; Thermal Telemetry</h2>
+            <p class="text-[11px] text-slate-400">Live hwmon, GPU, non-waking drive temperatures, power meters, and IPMI/BMC sensors.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <ActionButton size="xs" @click="emit('open-app', 'control-panel', 'hardware-power')">
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              <span>Cooling &amp; Fan Control</span>
+            </ActionButton>
+            <ActionButton size="xs" :loading="sensorsLoading" @click="loadSensorsAndSettings(true)">
+              <RefreshCw class="h-3.5 w-3.5" />
+              <span>Refresh</span>
+            </ActionButton>
+          </div>
+        </div>
+
+        <!-- Summary Cards -->
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div class="text-slate-400">Overall Status</div>
+            <div
+              class="mt-1 text-base font-semibold uppercase"
+              :class="sensorsSnap?.overall_status === 'critical' ? 'text-rose-400' : sensorsSnap?.overall_status === 'warning' ? 'text-amber-400' : 'text-emerald-400'"
+            >
+              {{ sensorsSnap?.overall_status || 'normal' }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div class="text-slate-400">CPU Temp</div>
+            <div class="mt-1 text-base font-semibold font-mono tabular-nums">
+              {{ sensorsSnap?.summary.cpu_temp_c !== undefined ? `${sensorsSnap.summary.cpu_temp_c.toFixed(1)} °C` : '—' }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div class="text-slate-400">Max Drive Temp</div>
+            <div class="mt-1 text-base font-semibold font-mono tabular-nums">
+              {{ sensorsSnap?.summary.max_drive_temp_c !== undefined ? `${sensorsSnap.summary.max_drive_temp_c.toFixed(1)} °C` : '—' }}
+            </div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div class="text-slate-400">Power / Inlet</div>
+            <div class="mt-1 text-base font-semibold font-mono tabular-nums">
+              <template v-if="sensorsSnap?.summary.total_power_w !== undefined">{{ sensorsSnap.summary.total_power_w.toFixed(1) }} W</template>
+              <template v-else-if="sensorsSnap?.summary.inlet_temp_c !== undefined">{{ sensorsSnap.summary.inlet_temp_c.toFixed(1) }} °C</template>
+              <template v-else>—</template>
+            </div>
+          </div>
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div class="text-slate-400">Cooling Mode</div>
+            <div class="mt-1 text-sm font-semibold truncate">{{ sensorsSnap?.summary.fan_mode || 'Hardware Auto' }}</div>
+          </div>
+        </div>
+
+        <!-- Selected Sensor History Chart -->
+        <div v-if="selectedSensorReading" class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-2 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <span class="font-semibold">{{ selectedSensorReading.name }}</span>
+              <span class="ml-2 font-mono text-[11px] text-slate-400">{{ selectedSensorReading.id }}</span>
+            </div>
+            <div class="font-mono text-sm font-semibold text-sky-400">
+              {{ selectedSensorReading.standby ? 'Standby' : `${selectedSensorReading.value} ${selectedSensorReading.unit}` }}
+            </div>
+          </div>
+          <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="h-28 w-full rounded-lg border border-slate-800 bg-slate-900/70 block">
+            <line v-for="y in [25, 50, 75]" :key="y" x1="0" :y1="y" x2="100" :y2="y" stroke="rgba(148,163,184,0.2)" stroke-width="0.6" vector-effect="non-scaling-stroke" />
+            <polygon :points="selectedSensorSeries.area" fill="rgba(56,189,248,0.18)" />
+            <polyline :points="selectedSensorSeries.line" fill="none" stroke="#38bdf8" stroke-width="1.6" vector-effect="non-scaling-stroke" />
+          </svg>
+        </div>
+
+        <!-- Temperature Sensors Table -->
+        <div class="rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden text-xs">
+          <div class="px-4 py-2.5 border-b border-slate-800 font-semibold">Temperatures &amp; Drives</div>
+          <table class="w-full text-left">
+            <thead class="bg-slate-900/80 text-[11px] text-slate-400">
+              <tr>
+                <th class="px-3 py-2">Pin</th>
+                <th class="px-3 py-2">Sensor</th>
+                <th class="px-3 py-2">Source</th>
+                <th class="px-3 py-2">Value</th>
+                <th class="px-3 py-2">Thresholds (W / C)</th>
+                <th class="px-3 py-2">Status</th>
+                <th class="px-3 py-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/80">
+              <tr
+                v-for="sr in sensorsSnap?.temperatures || []"
+                :key="sr.id"
+                class="hover:bg-slate-900/60 cursor-pointer"
+                :class="selectedSensorId === sr.id ? 'bg-indigo-500/10' : ''"
+                @click="selectedSensorId = sr.id"
+              >
+                <td class="px-3 py-2">
+                  <button type="button" title="Pin to Desktop Widget" class="cursor-pointer" @click.stop="toggleSensorPin(sr)">
+                    <Star class="h-3.5 w-3.5" :class="sr.pinned_to_widget ? 'text-amber-400 fill-amber-400' : 'text-slate-600 hover:text-slate-300'" />
+                  </button>
+                </td>
+                <td class="px-3 py-2 font-medium">{{ sr.name }}</td>
+                <td class="px-3 py-2 font-mono text-[11px] text-slate-400">{{ sr.source }} / {{ sr.category }}</td>
+                <td class="px-3 py-2 font-mono tabular-nums font-semibold">
+                  {{ sr.standby ? 'Standby' : `${sr.value.toFixed(1)} °C` }}
+                </td>
+                <td class="px-3 py-2 font-mono text-[11px] text-slate-400">
+                  {{ sr.warning_threshold !== undefined ? `${sr.warning_threshold}° / ${sr.critical_threshold}°` : '—' }}
+                </td>
+                <td class="px-3 py-2">
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                    :class="sr.status === 'critical' ? 'bg-rose-500/20 text-rose-300' : sr.status === 'warning' ? 'bg-amber-500/20 text-amber-300' : sr.status === 'standby' ? 'bg-slate-700 text-slate-300' : 'bg-emerald-500/15 text-emerald-300'"
+                  >{{ sr.status }}</span>
+                </td>
+                <td class="px-3 py-2 text-right">
+                  <button type="button" class="text-sky-400 hover:underline text-[11px]" @click.stop="openSensorThresholdModal(sr)">Thresholds</button>
+                </td>
+              </tr>
+              <tr v-if="(sensorsSnap?.temperatures.length ?? 0) === 0">
+                <td colspan="7" class="px-3 py-4 text-center text-slate-500">No temperature sensors detected.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Fans & Power Tables -->
+        <div class="grid gap-4 lg:grid-cols-2 text-xs">
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 font-semibold">Cooling Fans</div>
+            <table class="w-full text-left">
+              <thead class="bg-slate-900/80 text-[11px] text-slate-400">
+                <tr>
+                  <th class="px-3 py-2">Pin</th>
+                  <th class="px-3 py-2">Fan</th>
+                  <th class="px-3 py-2">Speed</th>
+                  <th class="px-3 py-2">PWM</th>
+                  <th class="px-3 py-2 text-right">Limit</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800/80">
+                <tr v-for="f in sensorsSnap?.fans || []" :key="f.id" class="hover:bg-slate-900/60 cursor-pointer" @click="selectedSensorId = f.id">
+                  <td class="px-3 py-2"><button type="button" @click.stop="toggleSensorPin(f)"><Star class="h-3.5 w-3.5" :class="f.pinned_to_widget ? 'text-amber-400 fill-amber-400' : 'text-slate-600'" /></button></td>
+                  <td class="px-3 py-2 font-medium">{{ f.name }}</td>
+                  <td class="px-3 py-2 font-mono tabular-nums">{{ f.has_numeric ? `${f.value} ${f.unit}` : f.text_state || '—' }}</td>
+                  <td class="px-3 py-2 font-mono text-slate-400">{{ f.pwm_percent !== undefined ? `${f.pwm_percent}%` : '—' }}</td>
+                  <td class="px-3 py-2 text-right"><button type="button" class="text-sky-400 hover:underline text-[11px]" @click.stop="openSensorThresholdModal(f)">Min RPM</button></td>
+                </tr>
+                <tr v-if="(sensorsSnap?.fans.length ?? 0) === 0"><td colspan="5" class="px-3 py-4 text-center text-slate-500">No fan RPM sensors exposed.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="rounded-xl border border-slate-800 bg-slate-950/70 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 font-semibold">Power, Voltages &amp; PSUs</div>
+            <table class="w-full text-left">
+              <thead class="bg-slate-900/80 text-[11px] text-slate-400">
+                <tr>
+                  <th class="px-3 py-2">Pin</th>
+                  <th class="px-3 py-2">Sensor</th>
+                  <th class="px-3 py-2">Source</th>
+                  <th class="px-3 py-2 text-right">Reading</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800/80">
+                <tr v-for="p in [...(sensorsSnap?.power || []), ...(sensorsSnap?.voltages || []), ...(sensorsSnap?.psus || [])]" :key="p.id" class="hover:bg-slate-900/60 cursor-pointer" @click="selectedSensorId = p.id">
+                  <td class="px-3 py-2"><button type="button" @click.stop="toggleSensorPin(p)"><Star class="h-3.5 w-3.5" :class="p.pinned_to_widget ? 'text-amber-400 fill-amber-400' : 'text-slate-600'" /></button></td>
+                  <td class="px-3 py-2 font-medium">{{ p.name }}</td>
+                  <td class="px-3 py-2 font-mono text-[11px] text-slate-400">{{ p.source }}</td>
+                  <td class="px-3 py-2 text-right font-mono tabular-nums">{{ p.has_numeric ? `${p.value} ${p.unit}` : p.text_state || p.status }}</td>
+                </tr>
+                <tr v-if="(sensorsSnap?.power.length ?? 0) + (sensorsSnap?.voltages.length ?? 0) + (sensorsSnap?.psus.length ?? 0) === 0">
+                  <td colspan="4" class="px-3 py-4 text-center text-slate-500">No power/voltage sensors reported.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Global Category Thresholds & Cooldown -->
+        <div v-if="sensorAlarmCfg" class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 space-y-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-semibold">Thermal &amp; Fan Alarm Thresholds</div>
+              <div class="text-[11px] text-slate-400">Notifications route through Control Panel &rarr; Notification (UI, Email, Webhook).</div>
+            </div>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input v-model="sensorAlarmCfg.enabled" type="checkbox" />
+              <span>Enable Thermal &amp; Fan Alarms</span>
+            </label>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-5">
+            <div v-for="(th, cat) in sensorAlarmCfg.categories" :key="cat" class="rounded-lg border border-slate-800 p-2.5 space-y-1.5">
+              <div class="font-semibold uppercase text-[11px] text-slate-300">{{ cat }}</div>
+              <label class="flex items-center justify-between gap-1 text-[11px]">
+                <span class="text-amber-300">Warn °C</span>
+                <input v-model.number="th.warning_c" type="number" class="w-16 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-right" />
+              </label>
+              <label class="flex items-center justify-between gap-1 text-[11px]">
+                <span class="text-rose-300">Crit °C</span>
+                <input v-model.number="th.critical_c" type="number" class="w-16 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-right" />
+              </label>
+            </div>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="space-y-1"><span class="block text-slate-400">Default Fan Min RPM (0 = off)</span><input v-model.number="sensorAlarmCfg.default_fan_min_rpm" type="number" min="0" max="5000" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono" /></label>
+            <label class="space-y-1"><span class="block text-slate-400">Recovery Hysteresis (°C)</span><input v-model.number="sensorAlarmCfg.hysteresis_c" type="number" step="0.5" min="0.5" max="15" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono" /></label>
+            <label class="space-y-1"><span class="block text-slate-400">Alert Cooldown (sec)</span><input v-model.number="sensorAlarmCfg.cooldown_sec" type="number" min="30" max="86400" class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono" /></label>
+          </div>
+          <div class="flex justify-end gap-2">
+            <ActionButton size="xs" @click="loadSensorsAndSettings(false)">Reset</ActionButton>
+            <ActionButton size="xs" variant="primary" :loading="savingSensorAlarms" @click="saveSensorAlarmSettings()">Save Alarm Settings</ActionButton>
+          </div>
+        </div>
+      </template>
+
       <!-- 2. TASK MANAGER -->
       <template v-else-if="activeSection === 'tasks'">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
@@ -1568,6 +1942,45 @@ onBeforeUnmount(clearPollTimer)
         <div class="flex justify-end gap-2"><ActionButton size="xs" :disabled="endingTask" @click="confirmEndPID = null">Cancel</ActionButton><ActionButton size="xs" variant="danger" :loading="endingTask" @click="endProcess(confirmEndPID)">End Task</ActionButton></div>
       </div>
     </div>
+
+    <!-- Per-Sensor Threshold Override Modal -->
+    <PuqModal
+      v-if="editingSensorModal"
+      :open="Boolean(editingSensorModal)"
+      :title="`Thresholds: ${editingSensorModal.name}`"
+      :busy="savingSensorAlarms"
+      busy-label="Saving sensor thresholds..."
+      max-width="max-w-sm"
+      @close="editingSensorModal = null"
+    >
+      <div class="space-y-3 text-xs">
+        <div class="font-mono text-[11px]" style="color: var(--puq-text-muted);">{{ editingSensorModal.id }}</div>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="editSensorEnabled" type="checkbox" />
+          <span>Enable alarms for this sensor</span>
+        </label>
+        <div v-if="editingSensorModal.unit === 'RPM'" class="space-y-1">
+          <label class="block" style="color: var(--puq-text-muted);">Minimum Fan RPM Override (leave blank for category default)</label>
+          <input v-model="editSensorMinRPM" type="number" min="0" max="10000" class="puq-input w-full px-2.5 py-1.5 font-mono" />
+        </div>
+        <div v-else class="grid grid-cols-2 gap-3">
+          <div class="space-y-1">
+            <label class="block" style="color: var(--puq-text-muted);">Warning °C</label>
+            <input v-model="editSensorWarn" type="number" class="puq-input w-full px-2.5 py-1.5 font-mono" />
+          </div>
+          <div class="space-y-1">
+            <label class="block" style="color: var(--puq-text-muted);">Critical °C</label>
+            <input v-model="editSensorCrit" type="number" class="puq-input w-full px-2.5 py-1.5 font-mono" />
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <ActionButton size="xs" :disabled="savingSensorAlarms" @click="editingSensorModal = null">Cancel</ActionButton>
+          <ActionButton size="xs" variant="primary" :loading="savingSensorAlarms" @click="saveSensorThresholdModal">Save</ActionButton>
+        </div>
+      </template>
+    </PuqModal>
 
     <!-- Confirm Disconnect Session -->
     <div v-if="confirmKickSession" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4" @click.self="!kickingSession && (confirmKickSession = null)">

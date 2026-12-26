@@ -41,9 +41,10 @@ const (
 	RoleUserHome     = "user_home"
 	RoleSystemApps   = "system_apps"
 	RoleDefaultApps  = "default_apps"
-	RoleDockerEngine = "docker_engine"
-	RoleSystemLogs   = "system_logs"
-	RoleTempStorage  = "temp_storage"
+	RoleDockerEngine    = "docker_engine"
+	RoleSystemLogs      = "system_logs"
+	RoleTempStorage     = "temp_storage"
+	RoleVirtualMachines = "virtual_machines"
 
 	systemLogsSymlinkPath = "/var/log/puqnas-store"
 )
@@ -106,6 +107,12 @@ var storageRoleSpecs = []roleSpec{
 		Label:       "Temporary Storage",
 		Description: "Encrypted Btrfs subvolume for driver downloads, kernel module compilation, update staging, and temporary package extraction (@puq-temp).",
 		Subvolume:   "@puq-temp",
+	},
+	{
+		Role:        RoleVirtualMachines,
+		Label:       "Virtual Machines",
+		Description: "Encrypted Btrfs subvolume for KVM virtual machine configurations, disks, and snapshots (@puq-vms).",
+		Subvolume:   "@puq-vms",
 	},
 }
 
@@ -294,7 +301,7 @@ func (m *Manager) ResolveConfiguredRoleDir(role string) (string, error) {
 		return "", err
 	}
 	for _, v := range ov.Volumes {
-		if v.ID == vid && v.Mounted && v.MountPath != "" && v.PoolHealthStatus != "degraded" && v.PoolHealthStatus != "crashed" {
+		if v.ID == vid && v.Mounted && v.MountPath != "" && v.PoolHealthStatus != "crashed" {
 			if role == RoleUserHome && !cfg.UserHomeEnabled {
 				return "", os.ErrNotExist
 			}
@@ -435,6 +442,23 @@ func appendJobLog(job *LocationMigrationJob, line string) {
 	}
 }
 
+func evaluateVolumeLocationEligibility(vol VolumeView, caches []SSDCacheStatus) (hasCache bool, cacheMode string, blockedReason string) {
+	for i := range caches {
+		if caches[i].VolumeID == vol.ID {
+			hasCache = true
+			cacheMode = caches[i].Mode
+			break
+		}
+	}
+	if !vol.Mounted || strings.TrimSpace(vol.MountPath) == "" {
+		return hasCache, cacheMode, "Volume is locked (not mounted)."
+	}
+	if vol.PoolHealthStatus == "crashed" || vol.State == "crashed" || vol.State == "critical" {
+		return hasCache, cacheMode, "Volume or parent pool has crashed."
+	}
+	return hasCache, cacheMode, ""
+}
+
 func buildLocationOverviewFromStorage(cfg StorageLocationsConfig, ov StorageOverview, active *LocationMigrationJob) *StorageLocationsOverview {
 	poolNames := make(map[string]string, len(ov.Pools))
 	for _, p := range ov.Pools {
@@ -459,7 +483,7 @@ func buildLocationOverviewFromStorage(cfg StorageLocationsConfig, ov StorageOver
 	volViews := make([]StorageLocationVolumeView, 0, len(ov.Volumes))
 	for _, v := range ov.Volumes {
 		cache, hasCache := cacheByVol[v.ID]
-		_, _, blocked := evaluateVolumeBenchmarkEligibility(v, ov.SSDCaches)
+		_, _, blocked := evaluateVolumeLocationEligibility(v, ov.SSDCaches)
 		health := v.PoolHealthStatus
 		if health == "" {
 			health = "healthy"
@@ -532,8 +556,8 @@ func buildLocationOverviewFromStorage(cfg StorageLocationsConfig, ov StorageOver
 					rv.Status = "migrating"
 				} else if !v.Mounted {
 					rv.Status = "locked"
-				} else if v.PoolHealthStatus == "degraded" || v.PoolHealthStatus == "crashed" {
-					rv.Status = "degraded"
+				} else if v.PoolHealthStatus == "crashed" {
+					rv.Status = "crashed"
 				} else if spec.Role == RoleUserHome && !cfg.UserHomeEnabled {
 					rv.Status = "disabled"
 					rv.UsedBytes = roleDirUsageCached(rv.FullPath)
@@ -602,7 +626,7 @@ func (m *Manager) SetUserHomeEnabled(enabled bool) (*StorageLocationsOverview, e
 		if matched == nil {
 			return nil, errors.New("configured User Home volume was not found")
 		}
-		if _, _, blocked := evaluateVolumeBenchmarkEligibility(*matched, ov.SSDCaches); blocked != "" {
+		if _, _, blocked := evaluateVolumeLocationEligibility(*matched, ov.SSDCaches); blocked != "" {
 			return nil, fmt.Errorf("User Home volume is not ready: %s", blocked)
 		}
 		if _, err := ensureRoleDir(matched.MountPath, "@homes"); err != nil {
@@ -730,16 +754,16 @@ func (m *Manager) SystemLocationWarnings(volumes []VolumeView) []SystemLocationW
 			})
 			continue
 		}
-		if v.State == "degraded" || v.State == "crashed" || v.PoolHealthStatus == "degraded" || v.PoolHealthStatus == "crashed" {
+		if v.State == "crashed" || v.State == "critical" || v.PoolHealthStatus == "crashed" {
 			warnings = append(warnings, SystemLocationWarning{
 				Role:       spec.Role,
 				Label:      spec.Label,
 				Subvolume:  spec.Subvolume,
 				Severity:   "critical",
-				Status:     "degraded",
+				Status:     "crashed",
 				VolumeID:   vid,
 				VolumeName: v.Name,
-				Message:    fmt.Sprintf("%s (%s) is on degraded volume %q. Repair the storage pool or migrate to a healthy volume.", spec.Label, spec.Subvolume, v.Name),
+				Message:    fmt.Sprintf("%s (%s) is on crashed volume %q. Repair or recover the storage pool, or reassign in Storage Locations.", spec.Label, spec.Subvolume, v.Name),
 			})
 		}
 	}
@@ -1510,7 +1534,7 @@ func ensureSystemLogsLayout(baseDir string) {
 	if strings.TrimSpace(baseDir) == "" {
 		return
 	}
-	for _, sub := range []string{"services", "system", "audit", "apps", "docker"} {
+	for _, sub := range []string{"services", "system", "audit", "apps", "docker", "vms"} {
 		_ = os.MkdirAll(filepath.Join(baseDir, sub), 0o750)
 	}
 	if _, err := os.Lstat("/var/log"); err == nil {

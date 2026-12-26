@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import {
   AlertTriangle,
@@ -12,7 +13,6 @@ import {
   FileCheck2,
   HardDrive,
   Link2,
-  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -23,6 +23,7 @@ import {
   Upload,
   X,
 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
@@ -56,6 +57,12 @@ const loading = ref(true)
 const acting = ref<string | null>(null)
 const errMsg = ref<string | null>(null)
 const okMsg = ref<string | null>(null)
+watch(okMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Driver Manager')
+    okMsg.value = null
+  }
+})
 const activeTab = ref<'drivers' | 'cdi' | 'licenses'>('drivers')
 
 // Selected version per catalog driver (e.g. NVIDIA stable branches)
@@ -705,14 +712,6 @@ onBeforeUnmount(() => {
 
     <InlineErrorAlert :message="errMsg" />
 
-    <div
-      v-if="okMsg"
-      class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300 flex items-center justify-between"
-    >
-      <span>{{ okMsg }}</span>
-      <button type="button" class="cursor-pointer hover:opacity-75" @click="okMsg = null"><X class="w-3.5 h-3.5" /></button>
-    </div>
-
     <!-- Tabs -->
     <div class="flex items-center gap-1 border-b border-slate-800">
       <button
@@ -771,7 +770,7 @@ onBeforeUnmount(() => {
                 :title="isOnlineInstallBlockedReason(drv)"
                 @click="handleInstallClick(drv)"
               >
-                <Loader2 v-if="operations[drv.id]?.state === 'running'" class="w-3.5 h-3.5 animate-spin" />
+                <PuqLoader variant="spinner" v-if="operations[drv.id]?.state === 'running'" class="w-3.5 h-3.5" />
                 <Download v-else class="w-3.5 h-3.5" />
                 {{
                   operations[drv.id]?.state === 'running'
@@ -898,7 +897,7 @@ onBeforeUnmount(() => {
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
-              <Loader2 v-if="operations[drv.id].state === 'running'" class="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+              <PuqLoader variant="spinner" v-if="operations[drv.id].state === 'running'" class="w-4 h-4 shrink-0" />
               <AlertTriangle v-else class="w-4 h-4 text-rose-400 shrink-0" />
               <span class="font-semibold text-slate-100 truncate">
                 {{ operations[drv.id].message }}
@@ -1248,11 +1247,13 @@ ffmpeg -vaapi_device /dev/dri/renderD128 -i in.mp4 \
     </div>
 
     <!-- MODAL: UPLOAD .puqdrv -->
-    <div v-if="showUploadModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 text-xs">
-      <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-950 p-5 shadow-2xl space-y-3">
+    <div v-if="showUploadModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 text-xs puq-modal-backdrop" @click.self="!uploading && (showUploadModal = false)">
+      <div class="relative w-full max-w-md overflow-hidden rounded-2xl border border-slate-700 bg-slate-950 p-5 shadow-2xl space-y-3">
+        <WindowLoaderOverlay :loading="uploading" label="Installing offline driver..." />
+        <div :inert="uploading" class="space-y-3">
         <div class="flex items-center justify-between">
           <div class="font-bold text-sm text-slate-100">Upload Offline Driver Package (.puqdrv)</div>
-          <button type="button" class="cursor-pointer text-slate-400 hover:text-slate-200" @click="showUploadModal = false"><X class="w-4 h-4" /></button>
+          <button type="button" :disabled="uploading" class="cursor-pointer text-slate-400 hover:text-slate-200 disabled:opacity-40" @click="showUploadModal = false"><X class="w-4 h-4" /></button>
         </div>
         <p class="text-slate-400 leading-relaxed">
           Select a pre-built <span class="font-mono text-slate-200">.puqdrv</span> driver archive for offline installation onto
@@ -1261,18 +1262,20 @@ ffmpeg -vaapi_device /dev/dri/renderD128 -i in.mp4 \
         <input
           type="file"
           accept=".puqdrv,.tar.gz,.tgz"
+          :disabled="uploading"
           class="w-full rounded-lg border border-slate-700 bg-slate-900 p-2 text-xs text-slate-200"
           @change="(e) => { uploadFile = (e.target as HTMLInputElement).files?.[0] || null }"
         />
         <label class="flex items-center gap-2 cursor-pointer text-slate-200">
-          <input v-model="uploadAcceptEula" type="checkbox" class="accent-sky-500" />
+          <input v-model="uploadAcceptEula" type="checkbox" :disabled="uploading" class="accent-sky-500" />
           <span>Accept the bundled package EULA / LICENSE.txt and record in audit log</span>
         </label>
         <div class="flex justify-end gap-2 pt-1">
-          <ActionButton size="sm" @click="showUploadModal = false">Cancel</ActionButton>
-          <ActionButton variant="primary" size="sm" :disabled="!uploadFile || uploading" @click="submitUpload">
+          <ActionButton size="sm" :disabled="uploading" @click="showUploadModal = false">Cancel</ActionButton>
+          <ActionButton variant="primary" size="sm" :disabled="!uploadFile || uploading" :loading="uploading" @click="submitUpload">
             {{ uploading ? 'Installing...' : 'Upload & Install' }}
           </ActionButton>
+        </div>
         </div>
       </div>
     </div>

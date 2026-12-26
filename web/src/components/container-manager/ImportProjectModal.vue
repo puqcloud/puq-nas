@@ -2,9 +2,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
-  X, Upload, FileText, FolderClosed, ClipboardPaste, Loader2, CheckCircle2,
+  X, Upload, FileText, FolderClosed, ClipboardPaste, CheckCircle2,
   AlertTriangle, Eye, EyeOff, FolderInput, Activity, RefreshCw,
 } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
+import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import VolumePickerModal from './VolumePickerModal.vue'
 import InlineErrorAlert from '../InlineErrorAlert.vue'
 
@@ -268,8 +270,10 @@ watch(projectName, (value) => {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!importing && !inspecting && emit('close')">
-    <div class="w-full max-w-4xl max-h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!importing && !inspecting && emit('close')">
+    <div class="relative w-full max-w-4xl max-h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+      <WindowLoaderOverlay :loading="importing || inspecting" :label="inspecting ? 'Inspecting project...' : 'Importing project...'" />
+      <div :inert="importing || inspecting" class="flex flex-col flex-1 min-h-0">
       <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
         <div>
           <div class="font-semibold text-sm">Import Compose Project</div>
@@ -412,7 +416,7 @@ watch(projectName, (value) => {
             class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 font-medium cursor-pointer disabled:opacity-50"
             @click="inspectSource"
           >
-            <Loader2 v-if="inspecting" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="inspecting" class="w-3.5 h-3.5" />
             <RefreshCw v-else class="w-3.5 h-3.5" />
             <span>{{ inspecting ? 'Inspecting...' : 'Validate & Preview' }}</span>
           </button>
@@ -490,11 +494,12 @@ watch(projectName, (value) => {
             class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
             @click="importProject"
           >
-            <Loader2 v-if="importing" class="w-3.5 h-3.5 animate-spin" />
+            <PuqLoader variant="spinner" v-if="importing" class="w-3.5 h-3.5" />
             <Upload v-else class="w-3.5 h-3.5" />
             <span>{{ importing ? 'Importing...' : 'Import Project' }}</span>
           </button>
         </div>
+      </div>
       </div>
     </div>
 

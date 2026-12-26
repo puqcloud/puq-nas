@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +65,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/apps/seeds", s.handleSeedsList)
 	s.mux.HandleFunc("GET /api/v1/apps/catalog", s.handleCatalogList)
 	s.mux.HandleFunc("GET /api/v1/apps/catalog/{id}/icon", s.handleCatalogIcon)
+	s.mux.HandleFunc("GET /api/v1/apps/catalog/{id}/screenshot", s.handleCatalogScreenshot)
 	s.mux.HandleFunc("GET /api/v1/apps/catalog/{id}/eula", s.handleCatalogEULA)
 	s.mux.HandleFunc("GET /api/v1/apps/licenses", s.handleLicensesList)
 	s.mux.HandleFunc("POST /api/v1/apps/licenses/accept", s.handleLicenseAccept)
@@ -78,11 +81,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/apps/install", s.handleAppInstall)
 	s.mux.HandleFunc("POST /api/v1/apps/update-all", s.handleAppsUpdateAll)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/operation", s.handleAppOperationGet)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/cancel", s.handleAppCancel)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/icon", s.handleAppIcon)
+	s.mux.HandleFunc("GET /api/v1/apps/{id}/screenshot", s.handleAppScreenshot)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/tray-icon", s.handleAppTrayIcon)
 	s.mux.HandleFunc("GET /api/v1/desktop/tray", s.handleDesktopTrayGet)
 	s.mux.HandleFunc("POST /api/v1/desktop/tray/{id}/action", s.handleDesktopTrayAction)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/preferences", s.handleAppPreferences)
+	s.mux.HandleFunc("PUT /api/v1/apps/{id}/config", s.handleAppConfigPut)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/start", s.handleAppStart)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/stop", s.handleAppStop)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/restart", s.handleAppRestart)
@@ -187,6 +193,48 @@ func (s *Server) handleAppIcon(w http.ResponseWriter, r *http.Request) {
 	data, mediaType, err := s.mgr.GetAppIcon(r.PathValue("id"), r.URL.Query().Get("window"))
 	if err != nil {
 		writeAppError(w, http.StatusNotFound, "icon not found")
+		return
+	}
+	writeIconResponse(w, data, mediaType)
+}
+
+func (s *Server) handleCatalogScreenshot(w http.ResponseWriter, r *http.Request) {
+	if !requireAppCenterOrAdmin(w, r) {
+		return
+	}
+	rawIdx := strings.TrimSpace(r.URL.Query().Get("idx"))
+	if rawIdx == "" {
+		rawIdx = "0"
+	}
+	idx, err := strconv.Atoi(rawIdx)
+	if err != nil || idx < 0 {
+		writeAppError(w, http.StatusBadRequest, "invalid screenshot index")
+		return
+	}
+	data, mediaType, err := s.mgr.GetCatalogScreenshot(r.Context(), r.PathValue("id"), idx)
+	if err != nil {
+		writeAppError(w, http.StatusNotFound, "screenshot not found")
+		return
+	}
+	writeIconResponse(w, data, mediaType)
+}
+
+func (s *Server) handleAppScreenshot(w http.ResponseWriter, r *http.Request) {
+	if !requireAppCenterOrAdmin(w, r) {
+		return
+	}
+	rawIdx := strings.TrimSpace(r.URL.Query().Get("idx"))
+	if rawIdx == "" {
+		rawIdx = "0"
+	}
+	idx, err := strconv.Atoi(rawIdx)
+	if err != nil || idx < 0 {
+		writeAppError(w, http.StatusBadRequest, "invalid screenshot index")
+		return
+	}
+	data, mediaType, err := s.mgr.GetInstalledScreenshot(r.Context(), r.PathValue("id"), idx)
+	if err != nil {
+		writeAppError(w, http.StatusNotFound, "screenshot not found")
 		return
 	}
 	writeIconResponse(w, data, mediaType)
@@ -346,6 +394,37 @@ func (s *Server) handleAppPreferences(w http.ResponseWriter, r *http.Request) {
 	writeAppJSON(w, http.StatusOK, app)
 }
 
+func (s *Server) handleAppConfigPut(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body struct {
+		ConfigValues map[string]any `json:"config_values"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid configuration payload")
+		return
+	}
+	app, err := s.mgr.UpdateAppConfig(r.Context(), r.PathValue("id"), body.ConfigValues)
+	if err != nil {
+		writeAppServiceError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, app)
+}
+
+func (s *Server) handleAppCancel(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	op, err := s.mgr.CancelOperation(r.PathValue("id"))
+	if err != nil {
+		writeAppServiceError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, op)
+}
+
 func (s *Server) handleInternalEngineQuiesce(w http.ResponseWriter, r *http.Request) {
 	if err := s.mgr.QuiesceEngine(r.Context()); err != nil {
 		writeAppError(w, http.StatusInternalServerError, err.Error())
@@ -354,8 +433,8 @@ func (s *Server) handleInternalEngineQuiesce(w http.ResponseWriter, r *http.Requ
 	writeAppJSON(w, http.StatusOK, map[string]any{"quiesced": true})
 }
 
-func (s *Server) handleInternalEnginePrepareShutdown(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+func (s *Server) handleInternalEnginePrepareShutdown(w http.ResponseWriter, _ *http.Request) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	s.mgr.Shutdown(ctx)
 	writeAppJSON(w, http.StatusOK, map[string]any{"shutdown": true})
@@ -674,7 +753,7 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		req.ClientIP = strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
 		app, err := s.mgr.InstallArchive(r.Context(), archiveBytes, actor, req)
 		if err != nil {
-			writeAppError(w, http.StatusBadRequest, err.Error())
+			writeAppServiceError(w, err)
 			return
 		}
 		writeAppJSON(w, http.StatusCreated, app)
@@ -697,7 +776,7 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	app, err := s.mgr.InstallCatalogApp(r.Context(), targetID, actor, req)
 	if err != nil {
-		writeAppError(w, http.StatusBadRequest, err.Error())
+		writeAppServiceError(w, err)
 		return
 	}
 	writeAppJSON(w, http.StatusCreated, app)
@@ -881,6 +960,13 @@ func (s *Server) handleAppUninstall(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeAppServiceError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrOperationCancelled) {
+		writeAppJSON(w, http.StatusConflict, map[string]any{
+			"error":     err.Error(),
+			"cancelled": true,
+		})
+		return
+	}
 	status := http.StatusBadRequest
 	if errors.Is(err, ErrAppNotFound) {
 		status = http.StatusNotFound
@@ -991,11 +1077,32 @@ func (s *Server) SetStartupStatus(initializing bool, phase string) {
 	}
 }
 
-func (s *Server) handleInternalStartupStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleInternalStartupStatus(w http.ResponseWriter, r *http.Request) {
 	s.startupMu.Lock()
 	active := s.startupActive
 	phase := s.startupPhase
 	s.startupMu.Unlock()
+
+	st := s.mgr.EngineStatus(r.Context())
+	switch st.State {
+	case "starting":
+		active = true
+		p := strings.TrimSpace(st.Phase)
+		if p == "" {
+			p = "Initializing daemon..."
+		}
+		if st.StartingSeconds > 3 {
+			phase = fmt.Sprintf("Starting Docker Engine (%ds): %s", st.StartingSeconds, p)
+		} else {
+			phase = fmt.Sprintf("Starting Docker Engine: %s", p)
+		}
+	case "running":
+		if autoActive, done, total := s.mgr.AutostartProgress(); autoActive {
+			active = true
+			phase = fmt.Sprintf("Docker Engine ready — starting containers (%d/%d)...", done, total)
+		}
+	}
+
 	writeAppJSON(w, http.StatusOK, map[string]any{
 		"initializing": active,
 		"phase":        phase,

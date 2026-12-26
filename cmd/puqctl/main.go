@@ -95,6 +95,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		cmdErr = cmdSSH(client, out, subArgs)
 	case "app", "apps":
 		cmdErr = cmdApp(client, out, opts, subArgs)
+	case "vm", "vms":
+		cmdErr = cmdVM(client, out, opts, subArgs)
 	case "job", "jobs":
 		cmdErr = cmdJob(client, out, opts, subArgs)
 	case "logs", "log":
@@ -217,6 +219,7 @@ Commands:
   firewall              Manage firewall rules
   ssh                   Manage root SSH authorized keys
   app                   Manage PUQ Apps (list, catalog, install, update, start, stop, restart, repair, uninstall)
+  vm                    Manage KVM virtual machines (list, info, start, shutdown, stop, reboot)
   job                   Manage Task Scheduler & background jobs
   logs                  Tail Log Center entries
   update                Check & stage OS updates

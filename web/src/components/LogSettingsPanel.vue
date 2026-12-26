@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   Archive,
@@ -31,6 +32,12 @@ const syslogTesting = ref(false)
 const clearing = ref(false)
 const err = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Log Settings')
+    notice.value = null
+  }
+})
 const modalErr = ref<string | null>(null)
 
 const overview = ref<LogOverview | null>(null)
@@ -51,6 +58,7 @@ const form = reactive<LogSettings>({
     audit: true,
     apps: true,
     docker: true,
+    vms: true,
   },
   syslog: {
     enabled: false,
@@ -102,7 +110,7 @@ function applySettings(s: LogSettings) {
   form.docker_min_level = s.docker_min_level || 'INFO'
   form.rate_limit_per_min = s.rate_limit_per_min ?? 600
   form.muted_sources = Array.isArray(s.muted_sources) ? [...s.muted_sources] : []
-  form.categories = { ...s.categories }
+  form.categories = { ...s.categories, vms: s.categories?.vms ?? true }
   form.syslog = { ...s.syslog }
 }
 
@@ -256,10 +264,6 @@ onMounted(() => {
     </div>
 
     <InlineErrorAlert :message="err" />
-    <div v-if="notice" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-center gap-2">
-      <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-400" />
-      <span>{{ notice }}</span>
-    </div>
 
     <!-- Storage Location & Windows-style Quota Bar -->
     <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3 text-xs">
@@ -417,6 +421,7 @@ onMounted(() => {
           <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.audit" type="checkbox" class="rounded" /><span>Audit &amp; Security</span></label>
           <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.apps" type="checkbox" class="rounded" /><span>PUQ Applications</span></label>
           <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.docker" type="checkbox" class="rounded" /><span>Docker Containers</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.vms" type="checkbox" class="rounded" /><span>Virtual Machines</span></label>
         </div>
       </div>
     </div>
@@ -520,6 +525,7 @@ onMounted(() => {
             <option value="audit">Audit &amp; Security</option>
             <option value="apps">PUQ Applications</option>
             <option value="docker">Docker Containers</option>
+            <option value="vms">Virtual Machines</option>
           </select>
           <InlineErrorAlert v-if="modalErr" :message="modalErr" />
         </div>

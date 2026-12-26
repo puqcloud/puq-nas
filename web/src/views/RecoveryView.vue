@@ -2,6 +2,9 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { CheckCircle2, KeyRound, Power, ShieldAlert, Upload } from 'lucide-vue-next'
 import PowerStateOverlay from '../components/PowerStateOverlay.vue'
+import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 
 const passphrase = ref('')
 const keyFile = ref<File | null>(null)
@@ -140,7 +143,9 @@ async function submitReset() {
 
 <template>
   <main class="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-    <div class="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/80 p-8 space-y-6 shadow-2xl">
+    <div class="relative w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900/80 p-8 space-y-6 shadow-2xl overflow-hidden">
+      <WindowLoaderOverlay :loading="loading" label="Verifying Master Key & resetting admin password..." />
+      <PuqLogo variant="lockup" surface="dark" class="h-10" />
       <div class="flex items-center gap-3.5">
         <div class="rounded-xl bg-rose-500/15 p-3 text-rose-400">
           <ShieldAlert class="h-7 w-7" />
@@ -166,7 +171,8 @@ async function submitReset() {
           class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 font-semibold text-white hover:bg-emerald-500"
           @click="triggerReboot"
         >
-          <Power class="h-3.5 w-3.5" />
+          <PuqLoader v-if="rebooting" variant="spinner" class="h-3.5 w-3.5" />
+          <Power v-else class="h-3.5 w-3.5" />
           {{ rebooting ? 'Rebooting...' : 'Reboot into PUQ-NAS' }}
         </button>
       </div>
@@ -203,9 +209,10 @@ async function submitReset() {
         <button
           type="submit"
           :disabled="loading || (!passphrase.trim() && !keyFile)"
-          class="w-full rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+          class="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
         >
-          {{ loading ? 'Verifying Master Key & Resetting Admin...' : 'Reset Admin Password to Default' }}
+          <PuqLoader v-if="loading" variant="spinner" class="h-4 w-4" />
+          <span>{{ loading ? 'Verifying Master Key & Resetting Admin...' : 'Reset Admin Password to Default' }}</span>
         </button>
       </form>
     </div>

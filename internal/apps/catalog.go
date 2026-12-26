@@ -42,9 +42,10 @@ type RemoteCatalogEntry struct {
 	ID        string                       `json:"id"`
 	UpdatedAt string                       `json:"updated_at,omitempty"`
 	SourceURL string                       `json:"source_url,omitempty"`
-	EULAText  string                       `json:"eula_text,omitempty"`
-	Icons     map[string]string            `json:"icons,omitempty"`
-	Manifest  AppManifest                  `json:"manifest"`
+	EULAText    string                       `json:"eula_text,omitempty"`
+	Icons       map[string]string            `json:"icons,omitempty"`
+	Screenshots []string                     `json:"screenshots,omitempty"`
+	Manifest    AppManifest                  `json:"manifest"`
 	Compose   ComposeDefinition            `json:"compose"`
 	Locales   map[string]map[string]string `json:"locales,omitempty"`
 }
@@ -163,6 +164,14 @@ func (m *Manager) ListCatalogWithRefresh(ctx context.Context, force bool) []Cata
 		if hasIcon {
 			iconURL = "/api/v1/apps/catalog/" + mf.ID + "/icon"
 		}
+		scList := item.Entry.Screenshots
+		if len(scList) == 0 {
+			scList = mf.Screenshots
+		}
+		var screenshotURLs []string
+		for idx := range scList {
+			screenshotURLs = append(screenshotURLs, fmt.Sprintf("/api/v1/apps/catalog/%s/screenshot?idx=%d", mf.ID, idx))
+		}
 
 		out = append(out, CatalogAppInfo{
 			ID:                       mf.ID,
@@ -188,6 +197,7 @@ func (m *Manager) ListCatalogWithRefresh(ctx context.Context, force bool) []Cata
 			StorageSlots:             mf.StorageSlots,
 			Ports:                    mf.Ports,
 			ConfigSchema:             mf.ConfigSchema,
+			ScreenshotURLs:           screenshotURLs,
 			License:                  mf.License,
 			EULASHA256:               eulaHash,
 			LicenseAccepted:          licenseAccepted,
@@ -580,6 +590,106 @@ func (m *Manager) fetchAndValidateCatalogIcon(ctx context.Context, indexURL, rel
 	}
 }
 
+// GetCatalogScreenshot returns validated screenshot bytes and media type for a catalog app.
+func (m *Manager) GetCatalogScreenshot(ctx context.Context, appID string, idx int) ([]byte, string, error) {
+	if idx < 0 {
+		return nil, "", os.ErrNotExist
+	}
+	cacheKey := fmt.Sprintf("%s#screenshot#%d", appID, idx)
+	m.catalogMu.RLock()
+	if cached, ok := m.catalogScreenshotCache[cacheKey]; ok && len(cached.Data) > 0 {
+		m.catalogMu.RUnlock()
+		return cached.Data, cached.MediaType, nil
+	}
+	m.catalogMu.RUnlock()
+
+	entry, ok := m.findCatalogEntry(ctx, appID)
+	if !ok {
+		return nil, "", os.ErrNotExist
+	}
+	scList := entry.Entry.Screenshots
+	if len(scList) == 0 {
+		scList = entry.Entry.Manifest.Screenshots
+	}
+	if idx >= len(scList) {
+		return nil, "", os.ErrNotExist
+	}
+	data, mediaType, err := m.fetchAndValidateCatalogScreenshot(ctx, entry.IndexURL, scList[idx])
+	if err != nil {
+		return nil, "", err
+	}
+	m.catalogMu.Lock()
+	if m.catalogScreenshotCache == nil {
+		m.catalogScreenshotCache = make(map[string]AppIconAsset)
+	}
+	m.catalogScreenshotCache[cacheKey] = AppIconAsset{Data: append([]byte(nil), data...), MediaType: mediaType}
+	m.catalogMu.Unlock()
+	return data, mediaType, nil
+}
+
+func (m *Manager) fetchAndValidateCatalogScreenshot(ctx context.Context, indexURL, relPath string) ([]byte, string, error) {
+	const maxCatalogScreenshotBytes = 4 << 20
+	trimmed := strings.TrimSpace(relPath)
+	var resolvedURL *url.URL
+	if strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return nil, "", err
+		}
+		resolvedURL = u
+	} else {
+		base, err := url.Parse(indexURL)
+		if err != nil {
+			return nil, "", err
+		}
+		rel, err := url.Parse(strings.TrimPrefix(trimmed, "./"))
+		if err != nil || rel.IsAbs() {
+			return nil, "", fmt.Errorf("invalid relative screenshot path %q", relPath)
+		}
+		resolvedURL = base.ResolveReference(rel)
+	}
+	if strings.ToLower(resolvedURL.Scheme) != "https" && !m.allowInsecureCatalogURL(resolvedURL) {
+		return nil, "", fmt.Errorf("screenshot URL %q must use https://", resolvedURL.String())
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, resolvedURL.String(), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := m.catalogHTTPClient().Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("screenshot HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCatalogScreenshotBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) > maxCatalogScreenshotBytes {
+		return nil, "", fmt.Errorf("screenshot %s exceeds 4 MiB limit", relPath)
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasSuffix(lower, ".svg"):
+		if err := ValidateSafeSVG(data); err != nil {
+			return nil, "", fmt.Errorf("unsafe SVG screenshot %s: %w", relPath, err)
+		}
+		return data, "image/svg+xml", nil
+	case strings.HasSuffix(lower, ".png"):
+		return data, "image/png", nil
+	case strings.HasSuffix(lower, ".webp"):
+		return data, "image/webp", nil
+	case strings.HasSuffix(lower, ".jpg"), strings.HasSuffix(lower, ".jpeg"):
+		return data, "image/jpeg", nil
+	default:
+		return nil, "", fmt.Errorf("unsupported screenshot format %s", relPath)
+	}
+}
+
 // InstallCatalogApp installs an application directly from a configured remote index.json repository.
 func (m *Manager) InstallCatalogApp(ctx context.Context, catalogID, actorUsername string, req InstallRequest) (PublicAppView, error) {
 	catalogID = strings.TrimSpace(catalogID)
@@ -591,6 +701,9 @@ func (m *Manager) InstallCatalogApp(ctx context.Context, catalogID, actorUsernam
 	defer unlock()
 
 	m.startOpProgress(catalogID, catalogID, "install", 6, "validating", "Fetching and validating catalog manifest...")
+	opCtx, cancelOp := m.beginCancellableOp(ctx, catalogID)
+	defer cancelOp()
+	ctx = opCtx
 
 	resolved, ok := m.findCatalogEntry(ctx, catalogID)
 	if !ok {
@@ -674,6 +787,10 @@ func (m *Manager) InstallCatalogApp(ctx context.Context, catalogID, actorUsernam
 
 	m.updateOpProgress(mf.ID, "engine", "Preparing Docker Engine runtime (@puq-docker)...", 2, 6, 15, "", 0, 0, true)
 	if err := m.ensureDockerReady(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			m.cancelOpProgress(mf.ID, "Installation cancelled by administrator.")
+			return PublicAppView{}, ErrOperationCancelled
+		}
 		m.failOpProgress(mf.ID, err)
 		return PublicAppView{}, err
 	}

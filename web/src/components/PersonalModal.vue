@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   Check,
   CheckCircle2,
@@ -57,6 +58,12 @@ const loading = ref(false)
 const saving = ref(false)
 const errMsg = ref<string | null>(null)
 const okMsg = ref<string | null>(null)
+watch(okMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Personal')
+    okMsg.value = null
+  }
+})
 
 const personalData = ref<PersonalProfileResponse | null>(null)
 const quotaRows = ref<PersonalQuotaRow[]>([])
@@ -144,7 +151,7 @@ const draftEmail = ref('')
 const draftPrefs = ref<UserPreferences>({
   theme: 'light',
   desktop_shortcuts: [],
-  enabled_widgets: { users: true, storage: true, health: true, resources: true },
+  enabled_widgets: { users: true, storage: true, health: true, resources: true, thermal: true },
   show_widgets: true,
   display_language: 'system',
   date_format: 'system',
@@ -198,6 +205,7 @@ const bgInputRef = ref<HTMLInputElement | null>(null)
 
 const BG_PRESETS = [
   { id: 'default', label: 'PUQ-NAS Nebula (Default)', css: 'linear-gradient(135deg, #0b1426 0%, #172542 48%, #0d1b33 100%)' },
+  { id: 'puq', label: 'PUQ-NAS Brand Obsidian', css: 'radial-gradient(ellipse 65% 55% at 50% 48%, rgba(116, 38, 204, 0.28), transparent 68%), linear-gradient(135deg, #050814 0%, #0f172a 50%, #090d1f 100%)' },
   { id: 'ocean', label: 'Ocean Horizon', css: 'linear-gradient(135deg, #082f49 0%, #0369a1 52%, #0f172a 100%)' },
   { id: 'aurora', label: 'Northern Aurora', css: 'linear-gradient(135deg, #064e3b 0%, #0e7490 50%, #1e1b4b 100%)' },
   { id: 'slate', label: 'Minimal Slate', css: 'linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #334155 100%)' },
@@ -274,7 +282,13 @@ async function loadAll() {
       ...body.preferences,
       email_accounts: [...(body.preferences?.email_accounts || [])],
       desktop_shortcuts: [...(body.preferences?.desktop_shortcuts || [])],
-      enabled_widgets: { ...(body.preferences?.enabled_widgets || { users: true, storage: true, health: true, resources: true }) },
+      enabled_widgets: {
+        users: body.preferences?.enabled_widgets?.users ?? true,
+        storage: body.preferences?.enabled_widgets?.storage ?? true,
+        health: body.preferences?.enabled_widgets?.health ?? true,
+        resources: body.preferences?.enabled_widgets?.resources ?? true,
+        thermal: body.preferences?.enabled_widgets?.thermal ?? true,
+      },
     }
     if (activeTab.value === 'quota') {
       await loadQuota()
@@ -682,13 +696,6 @@ function removeEmailAccount(id: string) {
       <!-- Tab Content -->
       <div class="flex-1 min-h-0 overflow-y-auto p-6 space-y-4 text-xs">
         <InlineErrorAlert :message="errMsg" />
-        <div
-          v-if="okMsg"
-          class="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 font-medium"
-        >
-          <Check class="h-4 w-4 shrink-0" />
-          <span>{{ okMsg }}</span>
-        </div>
 
         <!-- TAB 1: ACCOUNT (ref-076) -->
         <div v-if="activeTab === 'account'" class="max-w-lg space-y-4">

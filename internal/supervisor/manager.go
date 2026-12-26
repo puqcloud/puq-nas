@@ -169,6 +169,9 @@ func (m *Manager) StartService(id string) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if isHostShuttingDown() {
+		return errors.New("host is shutting down")
+	}
 	ms = m.services[id]
 	if ms.active {
 		return nil
@@ -527,7 +530,22 @@ func (m *Manager) terminateProcess(cmd *exec.Cmd, waitCh <-chan error, timeout t
 	}
 }
 
+func isHostShuttingDown() bool {
+	_, err := os.Stat("/run/puqnas-shutting-down")
+	return err == nil
+}
+
 func (m *Manager) handleExitAndWait(ms *managedService, exitErr error, stopCh <-chan struct{}, window time.Duration, threshold int) bool {
+	if isHostShuttingDown() {
+		m.mu.Lock()
+		ms.active = false
+		ms.state = StateStopped
+		ms.pid = 0
+		ms.startedAt = time.Time{}
+		ms.updatedAt = time.Now().UTC()
+		m.mu.Unlock()
+		return false
+	}
 	policy := ms.manifest.RestartPolicy
 	if policy == RestartNever || (policy == RestartOnFailure && exitErr == nil) {
 		m.mu.Lock()

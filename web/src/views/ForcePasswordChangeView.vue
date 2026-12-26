@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { KeyRound, ShieldCheck } from 'lucide-vue-next'
+import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 
 const emit = defineEmits<{ (e: 'changed'): void }>()
 
@@ -56,7 +59,9 @@ async function submitChange() {
 
 <template>
   <main class="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-    <div class="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 space-y-6 shadow-2xl">
+    <div class="relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 space-y-6 shadow-2xl overflow-hidden">
+      <WindowLoaderOverlay :loading="loading" label="Saving password to encrypted vault..." />
+      <PuqLogo variant="lockup" surface="dark" class="h-10" />
       <div class="flex items-center gap-3.5">
         <div class="rounded-xl bg-amber-500/15 p-3 text-amber-400">
           <KeyRound class="h-7 w-7" />
@@ -118,7 +123,8 @@ async function submitChange() {
           :disabled="loading"
           class="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
         >
-          <ShieldCheck class="h-4 w-4" />
+          <PuqLoader v-if="loading" variant="spinner" class="h-4 w-4" />
+          <ShieldCheck v-else class="h-4 w-4" />
           {{ loading ? 'Saving to Encrypted Vault...' : 'Save New Password' }}
         </button>
       </form>

@@ -4,6 +4,26 @@ All notable changes to **PUQ-NAS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-26
+
+### Added
+- **KVM/QEMU Virtual Machine Manager (`puqnas-vm`):** Built-in single-node hypervisor supporting `Q35` and `i440fx` machine types, `OVMF` UEFI with branded `PUQ-NAS` boot splash and `swtpm` TPM 2.0, `SeaBIOS`, `UUID`-based portable VM configs, `noVNC` graphical and `xterm.js` serial consoles with pop-out mode, standalone draggable `VM Detail` windows, 4-tier binary RRD historical resource charts (`Hour`–`Year`), live QMP hotplug and disk/NIC bandwidth/IOPS throttling, unused/orphan disk management and cross-VM disk reassignment, live online `drive-mirror` disk and OVMF/TPM config storage relocation across `local_btrfs`, NAS `folder`, remote `NFS` (with export scanner and `NFSv4.2`/`4.1`/`4.0`/`3` protocol auto-negotiation), and on-demand backup repository datastores, full VM cloning, live RAM + Btrfs/reflink snapshots, pure-Go `.vma` / `.vma.zst` / `OVA` / disk import & backup with `.protected` locks and cron backup scheduler, pure-Go ISO9660+Joliet `Cloud-Init` generator, per-VM `nftables` bridge firewall, `Virtual Machines` category in `Log Center`, and `puqctl vm` CLI commands.
+- **Hardware Sensors, IPMI/BMC Telemetry & Zone-Based Acoustic Fan Controller:** Added `lm-sensors`, `ipmitool`, CPU/RAPL, motherboard Super-I/O, memory, power-meter, GPU, and zero-wake `drivetemp` / `smartctl -n standby` drive thermal collector; `Thermal & Sensors` desktop widget; `Resource Monitor -> Sensors & Thermal` historical charts and configurable warning/critical/RPM alarm thresholds with hysteresis and cooldown; `Control Panel -> Hardware & Power` featuring an interactive SVG fan curve editor, 4-stage acoustic smoother, `hwmon-pwm` and IPMI (`Dell`, `Supermicro`, `ASRock`, plus read-only platform detection) backends, Dry-Run simulator, cooling presets, fan `Identify`, and automatic `Fail-Safe` hardware `AUTO` restoration on critical temperatures or host shutdown; `Wake on LAN`, RAID-resync-aware `HDD Hibernation`, `Chassis LEDs`, and `IPMI / BMC` SDR & System Event Log inspector.
+- **Boot USB `0.3.0` & Enterprise SAS/RAID HBA Support:** Added enterprise SAS/RAID HBA drivers (`megaraid_sas`, `mpt3sas`, `smartpqi`, `hpsa`, `aacraid`) to Boot USB and OS `initrd.img`, embedded CA root bundle (`/etc/ssl/certs/ca-certificates.crt`) in Boot USB `initrd.img` for TLS verification of GitHub Release manifests, added 20-second complete-cohort `md0` settle wait for slow HBAs, and added HTTP clipboard fallback for copying the Master Recovery Key in the Network Installer.
+- **`App Center` Configuration, Cancellations & Galleries:** Added post-install `config_schema` form & API (`PUT /api/v1/apps/{id}/config`), active operation cancellation (`POST /api/v1/apps/{id}/cancel`), package `screenshots` gallery and `Recommended Packages`, plus email and desktop update notification toggles.
+
+### Changed
+- **System Branding, Unified Design System & Staged Networking:** Integrated official `PUQ-NAS` visual branding (favicons, `PuqLogo`, animated `PuqLoader`, UEFI `efi_gop` GRUB splash, pure-Go `/dev/fb0` framebuffer PNG splash), unified Light/Dark `--puq-*` theme tokens (`PuqModal` with `WindowLoaderOverlay` + `:inert`, `PuqConfirmModal`, bottom-right `DesktopToastHost` notifications, instant list removal at `100%`), and staged `Network` configuration with automatic default-gateway bridge handover (`eth0 -> br0`), teleported confirmation countdown modal, and live preservation of running VM `tap` ports.
+- **Deterministic Clean Host Shutdown & Resilient RAID Lifecycle:** Added `Flock`-serialized `ExecuteCleanHostShutdown` intercepting `/sbin/{reboot,poweroff,halt,shutdown}` (ordered teardown of VMs, Apps/Docker, File Services, Stage 2 daemons, Quota loop disks, Btrfs volumes, swap/`md1`, LUKS2, LVM, `mdadm --wait-clean`, `md0` read-only, and hardware `AUTO` fan restore), monotonic slice-weighted multi-layer RAID progress/ETA, online pool capacity expansion, and automatic pruning of resolved missing-disk records.
+
+### Fixed
+- Preserved backward and forward Ed25519 signature verification compatibility across `manifest.json` schema evolutions (`rawJSON` verification fallback and clean baseline `min_boot_version` omission).
+- Fixed non-root SSH `AuthorizedKeysFile` permissions (`0755` parent directory, `0644 root:root` per-user key files, `0600` for `root`) for `sshd` `StrictModes yes`.
+- Changed scheduled `Log Center Rotation & Prune` to return a clean `skipped` status when `@puq-logs` is not yet assigned to a volume, and switched default imported VM display adapter from `vmware` to `std` to prevent guest DRM boot hangs on Linux kernel 6.12+.
+
+### Security
+- Enforced gateway and service-level RBAC (`virtual_machine_manager`, `401`/`403`) across `Virtual Machine Manager` APIs and WebSockets, strict 802.1Q bridge port `PVID Egress Untagged` VLAN isolation for guest VM NICs, and full desktop session/SSE/toast/window state teardown on logout or session expiry.
+
 ## [0.14.0-beta] - 2026-12-24
 
 ### Added

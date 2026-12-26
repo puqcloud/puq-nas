@@ -53,8 +53,8 @@ func TestBuildLocationOverviewAndEligibility(t *testing.T) {
 	}
 
 	locOv := buildLocationOverviewFromStorage(cfg, ov, nil)
-	if len(locOv.Roles) != 6 {
-		t.Fatalf("expected 6 roles, got %d", len(locOv.Roles))
+	if len(locOv.Roles) != 7 {
+		t.Fatalf("expected 7 roles, got %d", len(locOv.Roles))
 	}
 	if locOv.Roles[0].Role != RoleUserHome || locOv.Roles[0].Status != "configured" || !locOv.Roles[0].UserHomeEnabled {
 		t.Fatalf("unexpected user_home role view: %+v", locOv.Roles[0])
@@ -71,8 +71,16 @@ func TestBuildLocationOverviewAndEligibility(t *testing.T) {
 	if locOv.Volumes[1].Eligible || !strings.Contains(strings.ToLower(locOv.Volumes[1].IneligibleReason), "locked") {
 		t.Fatalf("expected vol-2 locked ineligibility, got %+v", locOv.Volumes[1])
 	}
-	if locOv.Volumes[2].Eligible || !strings.Contains(strings.ToLower(locOv.Volumes[2].IneligibleReason), "degraded") {
-		t.Fatalf("expected vol-3 degraded ineligibility, got %+v", locOv.Volumes[2])
+	if !locOv.Volumes[2].Eligible {
+		t.Fatalf("expected mounted degraded vol-3 to remain eligible for storage locations, got %+v", locOv.Volumes[2])
+	}
+	// Crashed volume must remain ineligible.
+	crashedOv := ov
+	crashedOv.Volumes = append([]VolumeView(nil), ov.Volumes...)
+	crashedOv.Volumes[2].PoolHealthStatus = "crashed"
+	crashedLocOv := buildLocationOverviewFromStorage(cfg, crashedOv, nil)
+	if crashedLocOv.Volumes[2].Eligible || !strings.Contains(strings.ToLower(crashedLocOv.Volumes[2].IneligibleReason), "crashed") {
+		t.Fatalf("expected vol-3 crashed ineligibility, got %+v", crashedLocOv.Volumes[2])
 	}
 }
 
@@ -388,20 +396,21 @@ func TestVolumeAndPoolRemovalBlockedAndUnassign(t *testing.T) {
 func TestSystemLocationWarnings(t *testing.T) {
 	rt := newTestVaultRuntime(t, map[string][]byte{
 		"pools.json":             []byte(`{"pools":[],"volumes":[]}`),
-		"storage-locations.json": []byte(`{"roles":{"user_home":"v-ok","system_apps":"v-locked","default_apps":"v-missing"},"user_home_enabled":true}`),
+		"storage-locations.json": []byte(`{"roles":{"user_home":"v-deg","system_apps":"v-locked","default_apps":"v-missing","system_logs":"v-crashed"},"user_home_enabled":true}`),
 	})
 	m := NewManager(rt)
 
 	warnings := m.SystemLocationWarnings([]VolumeView{
-		{VolumeRecord: VolumeRecord{ID: "v-ok", Name: "Healthy"}, Mounted: true, PoolHealthStatus: "healthy", State: "healthy"},
+		{VolumeRecord: VolumeRecord{ID: "v-deg", Name: "DegradedMounted"}, Mounted: true, PoolHealthStatus: "degraded", State: "healthy"},
 		{VolumeRecord: VolumeRecord{ID: "v-locked", Name: "Locked"}, Mounted: false, PoolHealthStatus: "healthy", State: "locked"},
+		{VolumeRecord: VolumeRecord{ID: "v-crashed", Name: "Crashed"}, Mounted: true, PoolHealthStatus: "crashed", State: "critical"},
 	})
 	byRole := map[string]SystemLocationWarning{}
 	for _, w := range warnings {
 		byRole[w.Role] = w
 	}
 	if _, exists := byRole[RoleUserHome]; exists {
-		t.Fatalf("healthy mounted volume should not produce warning for user_home: %+v", byRole[RoleUserHome])
+		t.Fatalf("mounted degraded volume should not produce warning for user_home: %+v", byRole[RoleUserHome])
 	}
 	if w := byRole[RoleSystemApps]; w.Status != "locked" || w.Severity != "critical" {
 		t.Fatalf("expected locked critical warning for system_apps, got %+v", w)
@@ -409,8 +418,8 @@ func TestSystemLocationWarnings(t *testing.T) {
 	if w := byRole[RoleDefaultApps]; w.Status != "missing" || w.Severity != "critical" {
 		t.Fatalf("expected missing critical warning for default_apps, got %+v", w)
 	}
-	if w := byRole[RoleSystemLogs]; w.Status != "unassigned" || w.Severity != "warning" {
-		t.Fatalf("expected unassigned warning for system_logs, got %+v", w)
+	if w := byRole[RoleSystemLogs]; w.Status != "crashed" || w.Severity != "critical" {
+		t.Fatalf("expected crashed critical warning for system_logs, got %+v", w)
 	}
 	if w := byRole[RoleDockerEngine]; w.Status != "unassigned" || w.Severity != "warning" || w.Subvolume != "@puq-docker" {
 		t.Fatalf("expected unassigned warning for docker_engine, got %+v", w)

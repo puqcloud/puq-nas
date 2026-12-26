@@ -2,8 +2,8 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.14.0-beta
-BOOT_VERSION ?= 0.2.0
+VERSION ?= 0.15.0
+BOOT_VERSION ?= 0.3.0
 MIN_BOOT_VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -29,8 +29,8 @@ help:
 	@echo "  make build-web           - Typecheck, build Vue 3 SPA, and sync into internal/webui/dist"
 	@echo "  make build-go            - Build puqnasd, puqnas-installer, and puqnas-usb"
 	@echo "  make build-dev-bundle    - Build rootless dev .puqos OS bundle in dist/"
-	@echo "  make build-boot-usb      - Build rootless Read-Only Boot USB image (dist/boot-usb.img)"
-	@echo "  make build-boot-usb-full - Build Boot USB image with embedded .puqos bundle (dist/boot-usb-full.img)"
+	@echo "  make build-boot-usb      - Build rootless Read-Only Boot USB image (dist/puq-nas-boot-usb-<boot-version>-amd64.img + dist/boot-usb.img)"
+	@echo "  make build-boot-usb-full - Build Boot USB image with embedded .puqos bundle (dist/puq-nas-boot-usb-<boot-version>-os-<version>-amd64-full.img + dist/boot-usb-full.img)"
 	@echo "  make flash-usb           - Build and flash Boot USB + OS bundle to USB=<dev> (or list drives)"
 	@echo "  make deploy-proxmox      - Upload boot-usb.img to PROXMOX_HOST and restart PROXMOX_VMID"
 	@echo "  make build               - Run check, build-web, and build-go"
@@ -57,6 +57,7 @@ build-go:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-jobs ./cmd/puqnas-jobs
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-monitor ./cmd/puqnas-monitor
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-apps ./cmd/puqnas-apps
+	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-vm ./cmd/puqnas-vm
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-hello-app ./cmd/puqnas-hello-app
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-core ./cmd/puqnas-core
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/puqnas-installer ./cmd/puqnas-installer
@@ -69,11 +70,13 @@ build-dev-bundle: build-web build-go
 
 build-boot-usb: build-web
 	@mkdir -p $(DIST_DIR)
-	python3 ./build/boot-usb/build-boot-usb.py --output $(DIST_DIR)/boot-usb.img --version $(VERSION) --boot-version $(BOOT_VERSION)
+	python3 ./build/boot-usb/build-boot-usb.py --output $(DIST_DIR)/puq-nas-boot-usb-$(BOOT_VERSION)-amd64.img --version $(VERSION) --boot-version $(BOOT_VERSION)
+	ln -sf puq-nas-boot-usb-$(BOOT_VERSION)-amd64.img $(DIST_DIR)/boot-usb.img
 
 build-boot-usb-full: build-dev-bundle
 	@mkdir -p $(DIST_DIR)
-	python3 ./build/boot-usb/build-boot-usb.py --output $(DIST_DIR)/boot-usb-full.img --version $(VERSION) --boot-version $(BOOT_VERSION) --os-bundle $(DIST_DIR)/puqnas-$(VERSION)-amd64.puqos
+	python3 ./build/boot-usb/build-boot-usb.py --output $(DIST_DIR)/puq-nas-boot-usb-$(BOOT_VERSION)-os-$(VERSION)-amd64-full.img --version $(VERSION) --boot-version $(BOOT_VERSION) --os-bundle $(DIST_DIR)/puqnas-$(VERSION)-amd64.puqos
+	ln -sf puq-nas-boot-usb-$(BOOT_VERSION)-os-$(VERSION)-amd64-full.img $(DIST_DIR)/boot-usb-full.img
 
 flash-usb:
 	./scripts/flash-usb.sh $(if $(USB),--device $(USB),--list) --version $(VERSION) --boot-version $(BOOT_VERSION)

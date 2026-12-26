@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import {
   AlertTriangle,
@@ -12,12 +13,12 @@ import {
   FileText,
   HardDrive,
   Home,
-  Loader2,
   Package,
   RefreshCw,
   ShieldCheck,
   X,
 } from 'lucide-vue-next'
+import PuqLoader from './PuqLoader.vue'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
@@ -38,6 +39,12 @@ const loading = ref(true)
 const err = ref<string | null>(null)
 const modalErr = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Storage Locations')
+    notice.value = null
+  }
+})
 const showLogs = ref(false)
 const cancelling = ref(false)
 const assigningAll = ref(false)
@@ -97,6 +104,7 @@ function roleIcon(role: string) {
   if (role === 'user_home') return Home
   if (role === 'system_apps') return Cpu
   if (role === 'docker_engine') return Box
+  if (role === 'virtual_machines') return Cpu
   if (role === 'system_logs') return FileText
   if (role === 'temp_storage') return Download
   return Package
@@ -219,6 +227,8 @@ function detachImpactText(role: string): string {
       return 'System drivers and runtime packages storage (@puq-system) will be unavailable until a volume is re-assigned.'
     case 'docker_engine':
       return 'Docker Engine (@puq-docker) and all running PUQ Apps / containers will be stopped until a volume is re-assigned.'
+    case 'virtual_machines':
+      return 'Virtual Machine Manager (@puq-vms) and all running KVM virtual machines on this volume will be stopped until a volume is re-assigned.'
     case 'temp_storage':
       return 'Temporary downloads, online NVIDIA driver builds, and large package staging (@puq-temp) will be unavailable until a volume is re-assigned.'
     default:
@@ -369,10 +379,6 @@ onBeforeUnmount(() => {
     </div>
 
     <InlineErrorAlert :message="err" />
-    <div v-if="notice" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-center gap-2">
-      <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-400" />
-      <span>{{ notice }}</span>
-    </div>
 
     <!-- Unconfigured / Unhealthy Storage Locations Warning Banner -->
     <div
@@ -424,7 +430,7 @@ onBeforeUnmount(() => {
     <div v-if="activeMigration" class="rounded-2xl border border-sky-500/40 bg-slate-900/90 p-4 space-y-3 shadow-lg">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
-          <Loader2 v-if="activeMigration.status === 'running'" class="h-4 w-4 animate-spin text-sky-400" />
+          <PuqLoader variant="spinner" v-if="activeMigration.status === 'running'" class="h-4 w-4" />
           <CheckCircle2 v-else-if="activeMigration.status === 'completed'" class="h-4 w-4 text-emerald-400" />
           <AlertTriangle v-else class="h-4 w-4 text-amber-400" />
           <span class="text-xs font-semibold text-slate-100">

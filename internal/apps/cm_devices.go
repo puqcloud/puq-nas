@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/puqcloud/puq-nas/internal/drivers"
+	"github.com/puqcloud/puq-nas/internal/hwclaim"
 )
 
 // ListHostDevices discovers GPU, input, bluetooth, USB, serial, video, audio, optical, and virtual devices.
@@ -327,6 +328,15 @@ func (m *Manager) ListHostDevices(ctx context.Context) []CMDeviceItem {
 
 func (m *Manager) collectContainerDeviceUsage(ctx context.Context) map[string][]string {
 	out := make(map[string][]string)
+	for key, claim := range hwclaim.NewBroker("").List() {
+		if claim.OwnerService == "vm" {
+			label := "VM: " + claim.OwnerLabel
+			out[key] = append(out[key], label)
+			if strings.HasPrefix(key, "usb:") {
+				out[strings.TrimPrefix(key, "usb:")] = append(out[strings.TrimPrefix(key, "usb:")], label)
+			}
+		}
+	}
 	if m.engine == nil {
 		return out
 	}

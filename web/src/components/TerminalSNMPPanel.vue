@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { Download, Shield, Terminal, X } from 'lucide-vue-next'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
@@ -12,6 +13,12 @@ const loading = ref(false)
 const saving = ref(false)
 const errMsg = ref<string | null>(null)
 const okMsg = ref<string | null>(null)
+watch(okMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Terminal & SNMP')
+    okMsg.value = null
+  }
+})
 
 const status = ref<TerminalSNMPStatus | null>(null)
 const draft = ref<TerminalSNMPConfig>({
@@ -247,9 +254,6 @@ onMounted(() => {
       </div>
       <div v-if="status?.snmp_error" class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
         <strong>SNMP Daemon Error:</strong> {{ status.snmp_error }}
-      </div>
-      <div v-if="okMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-        {{ okMsg }}
       </div>
 
       <!-- TAB 1: TERMINAL (SSH only, strictly NO Telnet — ref-073) -->
@@ -494,11 +498,13 @@ onMounted(() => {
     </div>
 
       <!-- MODAL: ADD ROOT SSH KEY -->
-      <div v-if="showAddRootKeyModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4" @click.self="!addRootKeyBusy && (showAddRootKeyModal = false)">
-        <div class="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden text-xs">
+      <div v-if="showAddRootKeyModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!addRootKeyBusy && (showAddRootKeyModal = false)">
+        <div class="relative w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden text-xs">
+          <WindowLoaderOverlay :loading="addRootKeyBusy" label="Adding SSH key..." />
+          <div :inert="addRootKeyBusy">
           <header class="flex items-center justify-between border-b border-slate-800 px-5 py-3.5 bg-slate-950/70">
             <h3 class="text-sm font-semibold text-slate-100">Add Root SSH Public Key</h3>
-            <button type="button" class="text-slate-400 hover:text-white" @click="showAddRootKeyModal = false"><X class="h-4 w-4" /></button>
+            <button type="button" :disabled="addRootKeyBusy" class="text-slate-400 hover:text-white disabled:opacity-40" @click="showAddRootKeyModal = false"><X class="h-4 w-4" /></button>
           </header>
           <div class="p-5 space-y-3">
             <label class="block space-y-1">
@@ -515,9 +521,10 @@ onMounted(() => {
               <input v-model="addRootKeyPassword" type="password" autocomplete="off" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5" />
             </label>
             <div class="flex justify-end gap-2 pt-2">
-              <ActionButton @click="showAddRootKeyModal = false">Cancel</ActionButton>
+              <ActionButton :disabled="addRootKeyBusy" @click="showAddRootKeyModal = false">Cancel</ActionButton>
               <ActionButton variant="primary" :loading="addRootKeyBusy" :disabled="!addRootKeyText.trim() || !addRootKeyPassword" @click="addRootSSHKey()">Add Key</ActionButton>
             </div>
+          </div>
           </div>
         </div>
       </div>

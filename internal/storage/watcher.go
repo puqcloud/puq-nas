@@ -324,6 +324,28 @@ func (m *Manager) handleHotUnplug(oldDisk system.DiskInfo) {
 		return
 	}
 
+	if memberCache := cacheForDisk(cfg, oldDisk.DevPath, oldDisk.DiskUUID); memberCache != nil {
+		markMissingCacheSubLVsError(*memberCache, oldDisk.DevPath)
+		shrinkSystemMDAfterUnplug("/dev/md0", p1)
+		shrinkSystemMDAfterUnplug("/dev/md1", p2)
+		_ = m.updateConfig(func(latest *PoolsConfig) error {
+			latest.DeactivatedDisks[diskDeactivatedKey(oldDisk)] = "Disconnected from SSD Cache (" + memberCache.ID + ")"
+			return nil
+		})
+		m.InvalidateSSDCacheTelemetry()
+		m.InvalidateOverviewCache()
+		m.emitChange(
+			"cache_disk_unplugged",
+			"error",
+			fmt.Sprintf("SSD Cache drive %s disconnected", oldDisk.DevPath),
+			fmt.Sprintf("Physical drive %s (%s) was removed from SSD Cache %s.", oldDisk.DevPath, oldDisk.MediaType, memberCache.ID),
+		)
+		if !m.isExternalMonitor() {
+			go m.tryAutoReplace()
+		}
+		return
+	}
+
 	// Free, Hot Spare, or previously Deactivated drive unplugged: shrink system md0/md1 cleanly so no false Degraded remains.
 	oldCanonID := canonicalHotSpareDiskID(oldDisk.DiskUUID)
 	_ = m.updateConfig(func(latest *PoolsConfig) error {

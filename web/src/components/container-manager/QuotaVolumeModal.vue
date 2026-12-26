@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { HardDrive, X, AlertTriangle, FolderOpen, FileSearch, CheckCircle2, Loader2 } from 'lucide-vue-next'
+import { HardDrive, X, AlertTriangle, FolderOpen, FileSearch, CheckCircle2 } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
+import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import VolumePickerModal from './VolumePickerModal.vue'
 import InlineErrorAlert from '../InlineErrorAlert.vue'
 import { useDockerTaskStore } from '../../desktop/useDockerTaskStore'
@@ -285,11 +287,13 @@ async function submit() {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="!busy && emit('close')">
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!busy && emit('close')">
     <div
-      class="w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden"
+      class="relative w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden"
       style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
     >
+      <WindowLoaderOverlay :loading="busy" label="Applying quota volume..." />
+      <div :inert="busy">
       <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
         <div class="flex items-center gap-2 font-semibold text-sm">
           <HardDrive class="w-4 h-4 text-emerald-500" />
@@ -457,7 +461,7 @@ async function submit() {
                 style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);"
                 @click="runInspect(importImagePath)"
               >
-                <Loader2 v-if="inspectLoading" class="w-3.5 h-3.5 animate-spin text-sky-500" />
+                <PuqLoader variant="spinner" v-if="inspectLoading" class="w-3.5 h-3.5" />
                 <FileSearch v-else class="w-3.5 h-3.5 text-sky-500" />
                 <span>{{ inspectLoading ? 'Inspecting...' : 'Inspect' }}</span>
               </button>
@@ -548,7 +552,7 @@ async function submit() {
           class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
           @click="submit"
         >
-          <Loader2 v-if="busy" class="w-3.5 h-3.5 animate-spin" />
+          <PuqLoader variant="spinner" v-if="busy" class="w-3.5 h-3.5" />
           <span>{{
             busy
               ? 'Starting...'
@@ -563,6 +567,7 @@ async function submit() {
                       : 'Apply Resize'
           }}</span>
         </button>
+      </div>
       </div>
     </div>
 

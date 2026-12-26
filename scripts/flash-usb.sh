@@ -13,10 +13,10 @@ cd "$ROOT_DIR"
 VERSION="$(sed -nE 's/^VERSION \?= (.*)$/\1/p' "$ROOT_DIR/Makefile" | head -n1)"
 VERSION="${VERSION:-dev}"
 BOOT_VERSION="$(sed -nE 's/^BOOT_VERSION \?= (.*)$/\1/p' "$ROOT_DIR/Makefile" | head -n1)"
-BOOT_VERSION="${BOOT_VERSION:-0.2.0}"
+BOOT_VERSION="${BOOT_VERSION:-0.3.0}"
 DEVICE=""
 BUNDLE=""
-OUTPUT="dist/boot-usb-full.img"
+OUTPUT=""
 SKIP_BUILD=0
 BUILD_ONLY=0
 LIST_ONLY=0
@@ -37,7 +37,7 @@ Options:
   --version <ver>       OS bundle version (default: value from Makefile)
   --boot-version <ver>  Boot USB version (default: value from Makefile)
   --bundle <path>       Explicit .puqos bundle path (default: dist/puqnas-<version>-amd64.puqos)
-  --output <path>       Combined Boot USB image output (default: dist/boot-usb-full.img)
+  --output <path>       Combined Boot USB image output (default: dist/puq-nas-boot-usb-<boot-version>-os-<version>-amd64-full.img)
   --skip-build          Reuse existing .puqos bundle instead of running make build-dev-bundle
   --build-only          Build the combined Boot USB + .puqos image without flashing
   --list                List detected block/USB drives and exit
@@ -131,6 +131,10 @@ if [[ -z "$BUNDLE" ]]; then
   BUNDLE="dist/puqnas-${VERSION}-amd64.puqos"
 fi
 
+if [[ -z "$OUTPUT" ]]; then
+  OUTPUT="dist/puq-nas-boot-usb-${BOOT_VERSION}-os-${VERSION}-amd64-full.img"
+fi
+
 RUN_BUILD=()
 if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
   RUN_BUILD=(sudo -u "$SUDO_USER" -H env "PATH=$PATH")
@@ -157,6 +161,7 @@ echo "==> Building combined Boot USB image: $OUTPUT (embedding $(basename "$BUND
   --version "$VERSION" \
   --boot-version "$BOOT_VERSION" \
   --os-bundle "$BUNDLE"
+"${RUN_BUILD[@]}" ln -sf "$(basename "$OUTPUT")" "$(dirname "$OUTPUT")/boot-usb-full.img"
 
 # 3. Verify the generated GPT layout, PUQBOOT label, and /images/*.puqos payload.
 if [[ -x "bin/puqnas-usb" ]]; then

@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed } from 'vue'
-import { AlertTriangle, Loader2, PauseCircle, Play, RotateCw } from 'lucide-vue-next'
+import { AlertTriangle, PauseCircle, Play, RotateCw } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
 
 const props = defineProps<{
   container: Record<string, any>
@@ -64,9 +65,10 @@ const iconComponent = computed(() => {
     case 'restarting':
       return RotateCw
     case 'starting':
+      return null
     case 'running':
     case 'healthy':
-      return Loader2
+      return null
     case 'paused':
       return PauseCircle
     case 'exited':
@@ -115,13 +117,18 @@ const tooltip = computed(() => {
     :title="tooltip"
     :data-status="statusKey"
   >
+    <PuqLoader v-if="statusKey === 'starting'" variant="spinner" class="w-3 h-3 shrink-0" />
     <component
       :is="iconComponent"
-      v-if="iconComponent"
+      v-else-if="iconComponent"
       class="w-3 h-3 shrink-0"
-      :class="{ 'animate-spin': statusKey === 'starting' || statusKey === 'restarting', 'animate-pulse': statusKey === 'running' || statusKey === 'healthy' }"
+      :class="{ 'animate-spin': statusKey === 'restarting' }"
     />
-    <span v-else class="w-1.5 h-1.5 rounded-full bg-current" />
+    <span
+      v-else
+      class="w-1.5 h-1.5 rounded-full bg-current"
+      :class="{ 'animate-pulse': statusKey === 'running' || statusKey === 'healthy' }"
+    />
     <span>{{ label }}</span>
   </span>
 </template>

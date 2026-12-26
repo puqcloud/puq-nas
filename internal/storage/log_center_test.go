@@ -314,6 +314,23 @@ func TestLogCenterAppsAndDockerSync(t *testing.T) {
 	if err != nil || docQR.Total < 2 {
 		t.Fatalf("expected >=2 docker log entries, got total=%d err=%v", docQR.Total, err)
 	}
+
+	// 3. Verify VMs category sync (puqnas-vm.log + vms/vm-manager.log).
+	if err := os.WriteFile(filepath.Join(rawSrcDir, "puqnas-vm.log"), []byte("2026-12-25T10:00:00Z [INFO] puqnas-vm ready\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	vmsRawDir := filepath.Join(rawSrcDir, "vms")
+	if err := os.MkdirAll(vmsRawDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vmsRawDir, "vm-manager.log"), []byte("2026-12-25T10:01:00Z [INFO] [user:admin] Started VM 101\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncSystemLogs()
+	vmQR, err := m.QueryLogs(LogQueryRequest{Category: LogCategoryVMs, Limit: 20})
+	if err != nil || vmQR.Total < 2 {
+		t.Fatalf("expected >=2 vms log entries, got total=%d err=%v", vmQR.Total, err)
+	}
 }
 
 func TestLogCenterEmptyEntriesNonNullAndArchivedToggle(t *testing.T) {

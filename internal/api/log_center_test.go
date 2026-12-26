@@ -99,4 +99,18 @@ func TestLogCenterHTTPWorkflow(t *testing.T) {
 	if rr := doJSON(http.MethodPost, "/api/v1/logs/clear", map[string]any{"confirm": false}); rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when confirm=false, got %d", rr.Code)
 	}
+
+	// Manual rotate without an assigned @puq-logs volume still reports 409 Conflict.
+	if rr := doJSON(http.MethodPost, "/api/v1/logs/rotate", nil); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on manual POST /api/v1/logs/rotate without volume, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Scheduled internal log_rotation job skips cleanly with 200 OK when no volume is configured.
+	jobReq := httptest.NewRequest(http.MethodPost, "/internal/v1/storage/jobs/run", strings.NewReader(`{"job_id":"sys-log-rotation","type":"log_rotation"}`))
+	jobReq.Header.Set("Content-Type", "application/json")
+	jobRR := httptest.NewRecorder()
+	srv.handleInternalStorageJobRun(jobRR, jobReq)
+	if jobRR.Code != http.StatusOK || !strings.Contains(jobRR.Body.String(), `"skipped":true`) {
+		t.Fatalf("expected 200 skipped=true on scheduled log_rotation without volume, got %d: %s", jobRR.Code, jobRR.Body.String())
+	}
 }

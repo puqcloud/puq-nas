@@ -7,8 +7,12 @@
   --puq-bg-titlebar: #f8fafc;
   --puq-bg-sidebar: #f4f6f9;
   --puq-bg-card: #ffffff;
+  --puq-bg-elevated: #f8fafc;
+  --puq-bg-panel: #f8fafc;
   --puq-bg-input: #ffffff;
   --puq-bg-muted: #f1f5f9;
+  --puq-bg-hover: rgba(15, 23, 42, 0.04);
+  --puq-bg-selected: rgba(0, 119, 230, 0.08);
   --puq-border: #e2e8f0;
   --puq-border-strong: #cbd5e1;
   --puq-text: #0f172a;
@@ -29,8 +33,12 @@
   --puq-bg-titlebar: rgba(2, 6, 23, 0.92);
   --puq-bg-sidebar: #0f172a;
   --puq-bg-card: rgba(15, 23, 42, 0.85);
+  --puq-bg-elevated: rgba(30, 41, 59, 0.72);
+  --puq-bg-panel: rgba(15, 23, 42, 0.9);
   --puq-bg-input: #0f172a;
   --puq-bg-muted: #1e293b;
+  --puq-bg-hover: rgba(255, 255, 255, 0.04);
+  --puq-bg-selected: rgba(14, 165, 233, 0.14);
   --puq-border: #1e293b;
   --puq-border-strong: #334155;
   --puq-text: #f1f5f9;
@@ -46,12 +54,12 @@
 }
 
 .puq-wallpaper {
-  background-color: #0b162c;
+  background-color: #070b16;
   background-image:
-    radial-gradient(ellipse 75% 55% at 18% 22%, rgba(217, 119, 6, 0.34), transparent 62%),
-    radial-gradient(ellipse 65% 60% at 82% 28%, rgba(14, 116, 144, 0.42), transparent 65%),
-    radial-gradient(ellipse 80% 60% at 50% 88%, rgba(30, 64, 175, 0.38), transparent 65%),
-    linear-gradient(135deg, #0b1426 0%, #172542 48%, #0d1b33 100%);
+    radial-gradient(ellipse 65% 55% at 50% 45%, rgba(124, 58, 237, 0.22), transparent 65%),
+    radial-gradient(ellipse 60% 50% at 82% 22%, rgba(30, 64, 175, 0.22), transparent 65%),
+    radial-gradient(ellipse 70% 55% at 18% 82%, rgba(76, 29, 149, 0.20), transparent 65%),
+    linear-gradient(135deg, #070b16 0%, #0f172a 52%, #090d1f 100%);
 }
 
 @keyframes puqRebootWave {
@@ -67,19 +75,67 @@
 }
 
 .puq-reboot-wave {
-  background: linear-gradient(125deg, #0077e6 0%, #0097a7 35%, #0284c7 68%, #0f766e 100%);
+  background: linear-gradient(125deg, #030712 0%, #0f172a 38%, #1e1b4b 68%, #070b16 100%);
   background-size: 260% 260%;
   animation: puqRebootWave 9s ease-in-out infinite;
 }
 
 .puq-table-head {
-  background-color: #64748b;
-  color: #ffffff;
+  background-color: var(--puq-bg-muted);
+  color: var(--puq-text-muted);
+  border-bottom: 1px solid var(--puq-border);
 }
 
-[data-theme="dark"] .puq-table-head {
-  background-color: #1e293b;
-  color: #cbd5e1;
+.puq-table-row {
+  border-bottom: 1px solid var(--puq-border);
+  transition: background-color 120ms ease;
+}
+
+.puq-table-row:hover {
+  background-color: var(--puq-bg-hover);
+}
+
+.puq-card {
+  background-color: var(--puq-bg-card);
+  border: 1px solid var(--puq-border);
+  border-radius: 0.75rem;
+}
+
+.puq-panel {
+  background-color: var(--puq-bg-panel);
+  border: 1px solid var(--puq-border);
+  border-radius: 0.75rem;
+}
+
+.puq-input,
+.puq-select {
+  background-color: var(--puq-bg-input);
+  border: 1px solid var(--puq-border-strong);
+  color: var(--puq-text);
+  border-radius: 0.5rem;
+}
+
+.puq-modal-backdrop {
+  background-color: rgba(2, 6, 23, 0.65);
+  backdrop-filter: blur(2px);
+}
+
+.puq-modal-card {
+  background-color: var(--puq-bg-window);
+  border: 1px solid var(--puq-border-strong);
+  color: var(--puq-text);
+  border-radius: 1rem;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.45);
+}
+
+.puq-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border-radius: 9999px;
+  padding: 0.125rem 0.5rem;
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .puq-wizard-header {
@@ -218,15 +274,14 @@
   background-color: #fef2f2;
 }
 
-/* Preserve white foreground on solid colored buttons, badges, wizard headers, and table headers */
+/* Preserve white foreground on solid colored buttons, badges, and wizard headers */
 [data-theme="light"] .puq-themed-surface .puq-table-head {
-  background-color: #64748b;
-  color: #ffffff;
+  background-color: var(--puq-bg-muted);
+  color: var(--puq-text-muted);
 }
 
 [data-theme="light"] .puq-themed-surface .puq-wizard-header,
 [data-theme="light"] .puq-themed-surface .puq-wizard-header *,
-[data-theme="light"] .puq-themed-surface .puq-table-head *,
 [data-theme="light"] .puq-themed-surface :is(.bg-sky-600, .bg-emerald-600, .bg-rose-600, .bg-indigo-600, .bg-emerald-500, .bg-rose-500, .bg-amber-500) {
   color: #ffffff;
 }
@@ -241,4 +296,21 @@
 [data-puq-drag-active-handle="true"] {
   cursor: move;
   user-select: none;
+}
+
+input[type="file"]::file-selector-button {
+  border: 1px solid var(--puq-border-strong);
+  background-color: var(--puq-bg-muted);
+  color: var(--puq-text);
+  border-radius: 0.5rem;
+  padding: 0.35rem 0.75rem;
+  margin-right: 0.65rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+input[type="file"]::file-selector-button:hover {
+  background-color: var(--puq-bg-hover);
+  border-color: var(--puq-accent);
 }

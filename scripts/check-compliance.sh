@@ -42,7 +42,9 @@ for dirpath, dirnames, filenames in os.walk(root):
         full_path = os.path.join(dirpath, name)
         rel_path = os.path.relpath(full_path, root)
 
-        # Skip binary files.
+        # Skip binary files and image/document media formats.
+        if rel_path.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp")):
+            continue
         try:
             with open(full_path, "rb") as fb:
                 raw = fb.read()

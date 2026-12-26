@@ -21,10 +21,14 @@ func (s *Server) registerInternalSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/v1/vault/key", s.handleInternalVaultKey)
 	mux.HandleFunc("GET /internal/v1/vault/file", s.handleInternalVaultReadFile)
 	mux.HandleFunc("PUT /internal/v1/vault/file", s.handleInternalVaultWriteFile)
+	mux.HandleFunc("PUT /internal/v1/vault/files", s.handleInternalVaultWriteFiles)
 	mux.HandleFunc("POST /internal/v1/identity/purge-folder-perms", s.handleInternalPurgeFolderPerms)
 	mux.HandleFunc("POST /internal/v1/identity/seed-app-perms", s.handleInternalSeedAppPerms)
 	mux.HandleFunc("POST /internal/v1/identity/purge-app-perms", s.handleInternalPurgeAppPerms)
 	mux.HandleFunc("POST /internal/v1/system/update/check", s.handleInternalOnlineUpdateCheck)
+	mux.HandleFunc("GET /internal/v1/system/network", s.handleInternalNetworkGet)
+	mux.HandleFunc("POST /internal/v1/system/network/bridges", s.handleInternalNetworkBridgeUpsert)
+	mux.HandleFunc("DELETE /internal/v1/system/network/bridges/{name}", s.handleInternalNetworkBridgeDelete)
 }
 
 func (s *Server) handleInternalSessionValidate(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +111,23 @@ func (s *Server) handleInternalVaultWriteFile(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleInternalVaultWriteFiles(w http.ResponseWriter, r *http.Request) {
+	if s.runtime.IsLocked() {
+		writeError(w, http.StatusLocked, "system is locked")
+		return
+	}
+	var files map[string][]byte
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&files); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON batch payload")
+		return
+	}
+	if err := s.runtime.WriteVaultFiles(files); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleInternalPurgeFolderPerms(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DeletedID      string   `json:"deleted_id"`
@@ -121,6 +142,66 @@ func (s *Server) handleInternalPurgeFolderPerms(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"purged": true})
+}
+
+func (s *Server) handleInternalNetworkGet(w http.ResponseWriter, _ *http.Request) {
+	ov, err := s.runtime.GetNetworkOverview()
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleInternalNetworkBridgeUpsert(w http.ResponseWriter, r *http.Request) {
+	var req runtime.NetworkInterfaceConfig
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	ov, err := s.runtime.GetNetworkOverview()
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	req.Kind = "bridge"
+	if strings.TrimSpace(req.IPv4Mode) == "" {
+		req.IPv4Mode = "none"
+	}
+	if strings.TrimSpace(req.IPv6Mode) == "" {
+		req.IPv6Mode = "off"
+	}
+	cfg := ov.Config
+	replaced := false
+	for i := range cfg.Interfaces {
+		if cfg.Interfaces[i].Name == req.Name {
+			cfg.Interfaces[i] = req
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		cfg.Interfaces = append(cfg.Interfaces, req)
+	}
+	if _, err := s.runtime.ApplyNetworkConfig(cfg, false); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updatedOv, _ := s.runtime.GetNetworkOverview()
+	writeJSON(w, http.StatusOK, updatedOv)
+}
+
+func (s *Server) handleInternalNetworkBridgeDelete(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "bridge name is required")
+		return
+	}
+	if err := s.runtime.DeleteVirtualInterface(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 func (s *Server) handleInternalSeedAppPerms(w http.ResponseWriter, r *http.Request) {

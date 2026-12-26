@@ -42,9 +42,10 @@ const (
 	AppLogCenter        = "log_center"
 	AppStorageManager   = "storage_manager"
 	AppControlPanel     = "control_panel"
-	AppAppCenter        = "app_center"
-	AppContainerManager = "container_manager"
-	AppSMB              = "smb"
+	AppAppCenter             = "app_center"
+	AppContainerManager      = "container_manager"
+	AppVirtualMachineManager = "virtual_machine_manager"
+	AppSMB                   = "smb"
 	AppSFTP             = "sftp"
 	AppFTP              = "ftp"
 	AppRsync            = "rsync"
@@ -71,6 +72,7 @@ var SupportedAppIDs = []string{
 	AppControlPanel,
 	AppAppCenter,
 	AppContainerManager,
+	AppVirtualMachineManager,
 	AppSMB,
 	AppSFTP,
 	AppFTP,

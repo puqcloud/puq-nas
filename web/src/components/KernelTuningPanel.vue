@@ -44,10 +44,6 @@
         </span>
       </div>
     </div>
-    <div v-if="successMsg" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-center gap-2">
-      <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-400" />
-      <span>{{ successMsg }}</span>
-    </div>
 
     <div class="space-y-4 max-w-6xl w-full">
     <!-- Hardware Summary Strip -->
@@ -277,7 +273,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { CheckCircle2, RefreshCw } from 'lucide-vue-next'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
@@ -419,6 +416,12 @@ const reapplying = ref(false)
 const showParams = ref(false)
 const errorMsg = ref<string | null>(null)
 const successMsg = ref<string | null>(null)
+watch(successMsg, (v) => {
+  if (v) {
+    pushSuccess(v, 'Kernel Tuning')
+    successMsg.value = null
+  }
+})
 
 const mismatchedParams = computed(() =>
   (report.value?.parameters || []).filter((p) => p.status === 'mismatch'),

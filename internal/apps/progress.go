@@ -3,6 +3,7 @@
 package apps
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,17 +14,21 @@ import (
 // ErrAppNotFound is returned when an operation targets an application ID that is not installed.
 var ErrAppNotFound = errors.New("app not found")
 
+// ErrOperationCancelled is returned when an administrator cancels an in-flight install or update.
+var ErrOperationCancelled = errors.New("operation cancelled by administrator")
+
 // AppOperationProgress tracks live progress for install, uninstall, and repair operations.
 type AppOperationProgress struct {
 	AppID           string `json:"app_id"`
 	AppName         string `json:"app_name,omitempty"`
-	Operation       string `json:"operation"` // "install" | "uninstall" | "repair"
-	State           string `json:"state"`     // "running" | "completed" | "failed"
+	Operation       string `json:"operation"` // "install" | "uninstall" | "repair" | "update"
+	State           string `json:"state"`     // "running" | "completed" | "failed" | "cancelled"
 	Stage           string `json:"stage"`
 	Message         string `json:"message"`
 	Percent         int    `json:"percent"`
 	StepIndex       int    `json:"step_index"`
 	StepTotal       int    `json:"step_total"`
+	CanCancel       bool   `json:"can_cancel,omitempty"`
 	CurrentImage    string `json:"current_image,omitempty"`
 	DownloadedBytes int64  `json:"downloaded_bytes,omitempty"`
 	TotalBytes      int64  `json:"total_bytes,omitempty"`
@@ -127,6 +132,7 @@ func (m *Manager) completeOpProgress(appID, msg string) {
 	}
 	op.State = "completed"
 	op.Stage = "completed"
+	op.CanCancel = false
 	if msg != "" {
 		op.Message = msg
 	}
@@ -158,6 +164,7 @@ func (m *Manager) failOpProgress(appID string, err error) {
 	}
 	op.State = "failed"
 	op.Stage = "failed"
+	op.CanCancel = false
 	op.Error = err.Error()
 	op.Message = fmt.Sprintf("Failed: %s", err.Error())
 	op.UpdatedAt = now.Format(time.RFC3339)
@@ -165,6 +172,94 @@ func (m *Manager) failOpProgress(appID string, err error) {
 	m.opsLastEmit[id] = now
 	m.opsMu.Unlock()
 	m.PublishEvent("apps.progress", op)
+}
+
+func (m *Manager) cancelOpProgress(appID, msg string) {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return
+	}
+	if strings.TrimSpace(msg) == "" {
+		msg = "Operation cancelled by administrator."
+	}
+	now := time.Now().UTC()
+	m.opsMu.Lock()
+	op, ok := m.ops[id]
+	if !ok {
+		op = AppOperationProgress{
+			AppID:     id,
+			StartedAt: now.Format(time.RFC3339),
+		}
+	}
+	op.State = "cancelled"
+	op.Stage = "cancelled"
+	op.CanCancel = false
+	op.Error = ""
+	op.Message = msg
+	op.UpdatedAt = now.Format(time.RFC3339)
+	m.ops[id] = op
+	m.opsLastEmit[id] = now
+	m.opsMu.Unlock()
+	m.PublishEvent("apps.progress", op)
+}
+
+func (m *Manager) beginCancellableOp(parent context.Context, appID string) (context.Context, func()) {
+	id := strings.TrimSpace(appID)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if id == "" {
+		return ctx, cancel
+	}
+	m.opsMu.Lock()
+	if m.opCancels == nil {
+		m.opCancels = make(map[string]context.CancelFunc)
+	}
+	m.opCancels[id] = cancel
+	if op, ok := m.ops[id]; ok && op.State == "running" {
+		op.CanCancel = true
+		m.ops[id] = op
+	}
+	m.opsMu.Unlock()
+	return ctx, func() {
+		m.opsMu.Lock()
+		delete(m.opCancels, id)
+		if op, ok := m.ops[id]; ok && op.CanCancel && op.State != "running" {
+			op.CanCancel = false
+			m.ops[id] = op
+		}
+		m.opsMu.Unlock()
+		cancel()
+	}
+}
+
+// CancelOperation cancels an in-flight cancellable app install or update operation.
+func (m *Manager) CancelOperation(appID string) (AppOperationProgress, error) {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return AppOperationProgress{}, fmt.Errorf("%w: empty app id", ErrAppNotFound)
+	}
+	m.opsMu.Lock()
+	cancelFn := m.opCancels[id]
+	op, ok := m.ops[id]
+	if !ok || op.State != "running" || cancelFn == nil {
+		m.opsMu.Unlock()
+		return AppOperationProgress{}, fmt.Errorf("%w: no running cancellable operation for %q", ErrAppNotFound, id)
+	}
+	op.State = "cancelled"
+	op.Stage = "cancelled"
+	op.CanCancel = false
+	op.Error = ""
+	op.Message = "Cancelled by administrator."
+	op.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.ops[id] = op
+	m.opsLastEmit[id] = time.Now().UTC()
+	m.opsMu.Unlock()
+
+	cancelFn()
+	m.PublishEvent("apps.progress", op)
+	return op, nil
 }
 
 // GetOperationProgress returns the latest tracked operation progress for appID.

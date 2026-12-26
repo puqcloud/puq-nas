@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/fbsplash"
 	"github.com/puqcloud/puq-nas/internal/version"
 )
 
@@ -43,6 +44,10 @@ func main() {
 		if err := runFlash(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "flash failed: %v\n", err)
 			os.Exit(1)
+		}
+	case "fb-splash":
+		if err := fbsplash.RenderDefault(); err != nil {
+			os.Exit(0)
 		}
 	case "-h", "--help", "help":
 		printUsage()

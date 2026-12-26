@@ -56,6 +56,7 @@ const CATEGORIES = [
   { id: 'audit', label: 'Audit & Security' },
   { id: 'apps', label: 'Applications' },
   { id: 'docker', label: 'Docker Containers' },
+  { id: 'vms', label: 'Virtual Machines' },
 ]
 
 function fmtBytes(bytes?: number): string {

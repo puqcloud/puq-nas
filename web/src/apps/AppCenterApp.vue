@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   Box,
@@ -13,7 +14,6 @@ import {
   Globe,
   HardDrive,
   LayoutGrid,
-  Loader2,
   Lock,
   Package,
   Pencil,
@@ -30,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 import { onServerEvent } from '../desktop/useEventStream'
 import type { UserPreferences } from '../desktop/types'
 
@@ -94,6 +95,16 @@ interface StorageSlotSpec {
   required: boolean
 }
 
+interface ConfigFieldSpec {
+  key: string
+  label: string
+  description?: string
+  type: 'string' | 'number' | 'boolean' | 'password' | 'select'
+  required?: boolean
+  default?: string | number | boolean
+  options?: string[]
+}
+
 interface LicenseSpec {
   spdx: string
   proprietary?: boolean
@@ -124,6 +135,9 @@ interface InstalledAppView {
   assigned_ports?: Record<string, AssignedPort>
   assigned_gpus?: string[]
   permissions?: string[]
+  config_schema?: ConfigFieldSpec[]
+  config_values?: Record<string, string | number | boolean>
+  screenshot_urls?: string[]
   release_notes?: string[]
   beta?: boolean
   source?: string
@@ -157,6 +171,8 @@ interface CatalogAppInfo {
   windows: WindowSpec[]
   storage_slots?: StorageSlotSpec[]
   ports?: PortSpec[]
+  config_schema?: ConfigFieldSpec[]
+  screenshot_urls?: string[]
   license?: LicenseSpec
   eula_sha256?: string
   license_accepted?: boolean
@@ -176,6 +192,7 @@ interface AcceptedLicenseRecord {
 
 interface EngineStatus {
   state: string
+  phase?: string
   volume_id?: string
   volume_name?: string
   data_root?: string
@@ -349,6 +366,7 @@ const wizardManifest = ref<{
   windows: WindowSpec[]
   storage_slots?: StorageSlotSpec[]
   ports?: PortSpec[]
+  config_schema?: ConfigFieldSpec[]
   license?: LicenseSpec
 } | null>(null)
 const wizardEulaText = ref('')
@@ -356,10 +374,16 @@ const wizardEulaAccepted = ref(true)
 const wizardRunAfter = ref(true)
 const wizardSlotVolumes = ref<Record<string, string>>({})
 const wizardPorts = ref<Record<string, number>>({})
+const wizardConfigValues = ref<Record<string, string | number | boolean>>({})
 const wizardGPUs = ref<string[]>([])
 const wizardWindowModes = ref<Record<string, 'window' | 'new_tab'>>({})
 const wizardConfirmPassword = ref('')
 const wizardError = ref<string | null>(null)
+const wizardNotice = ref<string | null>(null)
+const cancellingAppIds = ref<string[]>([])
+const activeInstallXhr = ref<XMLHttpRequest | null>(null)
+const activeInstallAbort = ref<AbortController | null>(null)
+const activeUpdateAbort = ref<AbortController | null>(null)
 
 // Settings Modal (4 tabs)
 const showSettingsModal = ref(false)
@@ -403,12 +427,13 @@ interface AppOperationProgress {
   app_id: string
   app_name?: string
   operation: 'install' | 'uninstall' | 'repair' | 'update'
-  state: 'running' | 'completed' | 'failed'
+  state: 'running' | 'completed' | 'failed' | 'cancelled'
   stage: string
   message: string
   percent: number
   step_index: number
   step_total: number
+  can_cancel?: boolean
   current_image?: string
   downloaded_bytes?: number
   total_bytes?: number
@@ -424,6 +449,10 @@ const uninstallError = ref<string | null>(null)
 const repairingAppId = ref<string | null>(null)
 const portsModalApp = ref<InstalledAppView | null>(null)
 const portsDraft = ref<Record<string, number>>({})
+const configModalApp = ref<InstalledAppView | null>(null)
+const configDraft = ref<Record<string, string | number | boolean>>({})
+const configError = ref<string | null>(null)
+const screenshotPreviewUrl = ref<string | null>(null)
 const gpusModalApp = ref<InstalledAppView | null>(null)
 const gpusDraft = ref<string[]>([])
 
@@ -448,6 +477,13 @@ interface LocationRoleSummary {
 
 const availableGPUs = ref<AppGPUTargetItem[]>([])
 const locationRoles = ref<LocationRoleSummary[]>([])
+const dockerRoleConfigured = computed(() => {
+  const role = locationRoles.value.find((r) => r.role === 'docker_engine')
+  if (role) {
+    return role.status === 'configured' || role.status === 'migrating'
+  }
+  return Boolean(engine.value?.volume_id)
+})
 const unconfiguredAppRoles = computed(() =>
   locationRoles.value.filter(
     (r) =>
@@ -469,6 +505,12 @@ const imagesOverview = ref<AppImagesOverview>({
 })
 const imagesLoading = ref(false)
 const pruneNotice = ref<string | null>(null)
+watch(pruneNotice, (v) => {
+  if (v) {
+    pushSuccess(v, 'App Center')
+    pruneNotice.value = null
+  }
+})
 const pruneTask = ref<PruneScheduleTask | null>(null)
 const pruneTaskDraft = ref<{
   enabled: boolean
@@ -566,6 +608,18 @@ const filteredCatalog = computed(() => {
 
 const detailInstalled = computed(() => installedApps.value.find((a) => a.id === detailAppId.value) || null)
 const detailCatalog = computed(() => catalogApps.value.find((c) => c.id === detailAppId.value) || null)
+const detailScreenshots = computed(() => detailInstalled.value?.screenshot_urls || detailCatalog.value?.screenshot_urls || [])
+const recommendedPackages = computed(() => {
+  const curId = detailAppId.value
+  const curCat = detailInstalled.value?.category || detailCatalog.value?.category || ''
+  if (!curId) return []
+  const candidates = catalogApps.value.filter(
+    (c) => c.id !== curId && (!c.beta || settings.value.show_beta_packages || c.source_type === 'dev'),
+  )
+  const sameCat = candidates.filter((c) => c.category === curCat)
+  const others = candidates.filter((c) => c.category !== curCat)
+  return [...sameCat, ...others].slice(0, 4)
+})
 
 function formatDateUS(iso?: string): string {
   if (!iso) return ''
@@ -739,6 +793,7 @@ function openCatalogInstallWizard(cat: CatalogAppInfo) {
     windows: cat.windows || [],
     storage_slots: cat.storage_slots || [],
     ports: cat.ports || [],
+    config_schema: cat.config_schema || [],
     license: cat.license,
   }
   wizardEulaText.value = ''
@@ -799,6 +854,18 @@ function initWizardDefaults() {
     }
   }
   wizardWindowModes.value = wm
+  const cfg: Record<string, string | number | boolean> = {}
+  for (const f of wizardManifest.value?.config_schema || []) {
+    if (f.default !== undefined && f.default !== null) {
+      cfg[f.key] = f.default
+    } else if (f.type === 'boolean') {
+      cfg[f.key] = false
+    } else {
+      cfg[f.key] = ''
+    }
+  }
+  wizardConfigValues.value = cfg
+  wizardNotice.value = null
 }
 
 async function inspectUploadedPackage() {
@@ -897,9 +964,10 @@ function startOperationPoll(appId: string): () => void {
 function uploadArchiveWithProgress(
   fd: FormData,
   onUploadProgress: (loaded: number, total: number) => void,
-): Promise<{ status: number; body: { error?: string } }> {
+): Promise<{ status: number; body: { error?: string; cancelled?: boolean } }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
+    activeInstallXhr.value = xhr
     xhr.open('POST', '/api/v1/apps/install')
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
@@ -907,21 +975,38 @@ function uploadArchiveWithProgress(
       }
     }
     xhr.onload = () => {
-      let body: { error?: string } = {}
+      activeInstallXhr.value = null
+      let body: { error?: string; cancelled?: boolean } = {}
       try {
-        body = JSON.parse(xhr.responseText || '{}') as { error?: string }
+        body = JSON.parse(xhr.responseText || '{}') as { error?: string; cancelled?: boolean }
       } catch {
         body = {}
       }
       resolve({ status: xhr.status, body })
     }
-    xhr.onerror = () => reject(new Error('Network error while uploading package'))
+    xhr.onabort = () => {
+      activeInstallXhr.value = null
+      resolve({ status: 409, body: { error: 'Installation cancelled by administrator.', cancelled: true } })
+    }
+    xhr.onerror = () => {
+      activeInstallXhr.value = null
+      reject(new Error('Network error while uploading package'))
+    }
     xhr.send(fd)
   })
 }
 
 async function submitInstallWizard() {
   if (!wizardManifest.value) return
+  for (const f of wizardManifest.value.config_schema || []) {
+    if (f.required) {
+      const val = wizardConfigValues.value[f.key]
+      if (val === undefined || val === null || String(val).trim() === '') {
+        wizardError.value = `Configuration field "${f.label || f.key}" is required.`
+        return
+      }
+    }
+  }
   if (wizardManifest.value.license?.proprietary && !wizardEulaAccepted.value) {
     wizardError.value = 'Please accept the license agreement to continue.'
     return
@@ -933,6 +1018,7 @@ async function submitInstallWizard() {
   const appId = wizardManifest.value.id
   const appName = wizardManifest.value.name
   wizardError.value = null
+  wizardNotice.value = null
   wizardStep.value = 'installing'
   installingAppId.value = appId
   opProgressByApp.value = {
@@ -950,6 +1036,7 @@ async function submitInstallWizard() {
       percent: 5,
       step_index: 1,
       step_total: 6,
+      can_cancel: true,
       updated_at: new Date().toISOString(),
     },
   }
@@ -959,6 +1046,7 @@ async function submitInstallWizard() {
       slot_volume_ids: wizardSlotVolumes.value,
       ports: wizardPorts.value,
       assigned_gpus: wizardGPUs.value.length > 0 ? wizardGPUs.value : undefined,
+      config_values: wizardManifest.value.config_schema?.length ? wizardConfigValues.value : undefined,
       window_open_modes: wizardWindowModes.value,
       run_after_install: wizardRunAfter.value,
       confirm_password: wizardConfirmPassword.value || undefined,
@@ -984,26 +1072,74 @@ async function submitInstallWizard() {
           }
         }
       })
+      if (up.body.cancelled || cancellingAppIds.value.includes(appId)) {
+        wizardStep.value = 'confirm'
+        wizardNotice.value = 'Installation cancelled.'
+        return
+      }
       if (up.status < 200 || up.status >= 300) {
         throw new Error(up.body.error || `Install HTTP ${up.status}`)
       }
     } else {
+      const ctrl = new AbortController()
+      activeInstallAbort.value = ctrl
       const res = await fetch('/api/v1/apps/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ catalog_id: appId, ...options }),
+        signal: ctrl.signal,
       })
-      const data = (await res.json()) as { error?: string }
+      const data = (await res.json().catch(() => ({}))) as { error?: string; cancelled?: boolean }
+      if (data.cancelled || cancellingAppIds.value.includes(appId)) {
+        wizardStep.value = 'confirm'
+        wizardNotice.value = 'Installation cancelled.'
+        return
+      }
       if (!res.ok) throw new Error(data.error || `Install HTTP ${res.status}`)
     }
     wizardOpen.value = false
     await loadAll(true)
   } catch (err) {
-    wizardStep.value = 'confirm'
-    wizardError.value = err instanceof Error ? err.message : 'Installation failed'
+    if ((err instanceof DOMException && err.name === 'AbortError') || cancellingAppIds.value.includes(appId)) {
+      wizardStep.value = 'confirm'
+      wizardNotice.value = 'Installation cancelled.'
+    } else {
+      wizardStep.value = 'confirm'
+      wizardError.value = err instanceof Error ? err.message : 'Installation failed'
+    }
   } finally {
     stopPoll()
+    activeInstallAbort.value = null
+    activeInstallXhr.value = null
+    cancellingAppIds.value = cancellingAppIds.value.filter((x) => x !== appId)
     installingAppId.value = null
+  }
+}
+
+async function cancelAppOperation(appId: string) {
+  if (!appId) return
+  if (updatingAppIds.value.includes(appId) && updatingAppIds.value[0] !== appId) {
+    updatingAppIds.value = updatingAppIds.value.filter((x) => x !== appId)
+    return
+  }
+  if (!cancellingAppIds.value.includes(appId)) {
+    cancellingAppIds.value = [...cancellingAppIds.value, appId]
+  }
+  try {
+    await fetch(`/api/v1/apps/${encodeURIComponent(appId)}/cancel`, { method: 'POST' })
+  } catch {
+    // ignore network error while aborting
+  }
+  if (installingAppId.value === appId) {
+    if (activeInstallXhr.value) {
+      activeInstallXhr.value.abort()
+    }
+    if (activeInstallAbort.value) {
+      activeInstallAbort.value.abort()
+    }
+  }
+  if (updatingAppIds.value[0] === appId && activeUpdateAbort.value) {
+    activeUpdateAbort.value.abort()
   }
 }
 
@@ -1082,12 +1218,16 @@ async function confirmUninstall() {
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       throw new Error(data.error || `Uninstall HTTP ${res.status}`)
     }
+    installedApps.value = installedApps.value.filter((a) => a.id !== targetId)
+    const nextOps = { ...opProgressByApp.value }
+    delete nextOps[targetId]
+    opProgressByApp.value = nextOps
     uninstallTarget.value = null
     uninstallDeleteData.value = false
     if (detailAppId.value === targetId) {
       navigateTo('installed', null)
     }
-    await loadAll(true)
+    void loadAll(true)
   } catch (err) {
     uninstallError.value = err instanceof Error ? err.message : 'Uninstall failed'
   } finally {
@@ -1154,6 +1294,57 @@ async function savePortsModal() {
     await loadAll(true)
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Failed to update ports'
+  } finally {
+    busy.value = false
+  }
+}
+
+function openConfigModal(app: InstalledAppView) {
+  detailMenuOpen.value = false
+  configError.value = null
+  configModalApp.value = app
+  const draft: Record<string, string | number | boolean> = {}
+  for (const f of app.config_schema || []) {
+    const existing = app.config_values?.[f.key]
+    if (existing !== undefined && existing !== null) {
+      draft[f.key] = existing
+    } else if (f.default !== undefined && f.default !== null) {
+      draft[f.key] = f.default
+    } else if (f.type === 'boolean') {
+      draft[f.key] = false
+    } else {
+      draft[f.key] = ''
+    }
+  }
+  configDraft.value = draft
+}
+
+async function saveConfigModal() {
+  if (!configModalApp.value) return
+  for (const f of configModalApp.value.config_schema || []) {
+    if (f.required) {
+      const val = configDraft.value[f.key]
+      if (val === undefined || val === null || String(val).trim() === '') {
+        configError.value = `Configuration field "${f.label || f.key}" is required.`
+        return
+      }
+    }
+  }
+  busy.value = true
+  busyLabel.value = 'Applying application configuration...'
+  configError.value = null
+  try {
+    const res = await fetch(`/api/v1/apps/${encodeURIComponent(configModalApp.value.id)}/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config_values: configDraft.value }),
+    })
+    const data = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(data.error || `Configuration HTTP ${res.status}`)
+    configModalApp.value = null
+    await loadAll(true)
+  } catch (err) {
+    configError.value = err instanceof Error ? err.message : 'Failed to update configuration'
   } finally {
     busy.value = false
   }
@@ -1315,20 +1506,34 @@ async function executeAppUpdates(appIds: string[], acceptEula: boolean) {
   if (appIds.length === 0) return
   updatingAppIds.value = [...appIds]
   try {
-    for (const id of appIds) {
+    while (updatingAppIds.value.length > 0) {
+      const id = updatingAppIds.value[0]
       const stopPoll = startOperationPoll(id)
+      const ctrl = new AbortController()
+      activeUpdateAbort.value = ctrl
       try {
         const res = await fetch(`/api/v1/apps/${encodeURIComponent(id)}/update`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ accept_eula: acceptEula }),
+          signal: ctrl.signal,
         })
-        const data = (await res.json()) as { error?: string }
+        const data = (await res.json().catch(() => ({}))) as { error?: string; cancelled?: boolean }
+        if (data.cancelled || cancellingAppIds.value.includes(id)) {
+          break
+        }
         if (!res.ok) {
           throw new Error(data.error || `Update HTTP ${res.status}`)
         }
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === 'AbortError') || cancellingAppIds.value.includes(id)) {
+          break
+        }
+        throw err
       } finally {
         stopPoll()
+        activeUpdateAbort.value = null
+        cancellingAppIds.value = cancellingAppIds.value.filter((x) => x !== id)
         updatingAppIds.value = updatingAppIds.value.filter((x) => x !== id)
       }
     }
@@ -1336,6 +1541,7 @@ async function executeAppUpdates(appIds: string[], acceptEula: boolean) {
   } catch (err) {
     updateError.value = err instanceof Error ? err.message : 'Application update failed'
   } finally {
+    activeUpdateAbort.value = null
     updatingAppIds.value = []
   }
 }
@@ -1844,9 +2050,22 @@ onBeforeUnmount(() => {
       <main class="flex-1 overflow-y-auto p-5 space-y-5">
         <InlineErrorAlert :message="errorMsg" />
 
+        <!-- Docker Engine starting status banner (when @puq-docker is already configured) -->
+        <div
+          v-if="isAdmin && (engine.state === 'starting' || (engine.state === 'awaiting_storage' && dockerRoleConfigured)) && unconfiguredAppRoles.length === 0"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3.5 py-2.5 text-xs"
+        >
+          <div class="flex items-center gap-2.5 text-sky-700 dark:text-sky-300 min-w-0 flex-1">
+            <PuqLoader variant="spinner" class="h-5 w-5 shrink-0" />
+            <div class="font-semibold truncate">
+              Docker Engine (@puq-docker) is starting{{ engine.phase ? ' — ' + engine.phase : '...' }}
+            </div>
+          </div>
+        </div>
+
         <!-- Warning when Docker Engine or Storage Locations roles (@puq-docker, @puq-apps, @puq-temp) are unconfigured -->
         <div
-          v-if="isAdmin && (engine.state !== 'running' || unconfiguredAppRoles.length > 0)"
+          v-else-if="isAdmin && (engine.state !== 'running' || unconfiguredAppRoles.length > 0)"
           class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs"
         >
           <div class="flex items-start gap-2 text-amber-600 dark:text-amber-300 min-w-0 flex-1">
@@ -2015,6 +2234,14 @@ onBeforeUnmount(() => {
                           Auto-update ({{ detailInstalled.auto_update_mode === 'all' ? 'On' : 'Default' }})
                         </button>
                         <button
+                          v-if="detailInstalled.config_schema && detailInstalled.config_schema.length > 0"
+                          type="button"
+                          class="w-full px-3 py-1.5 text-left hover:bg-[#0077e6]/10 cursor-pointer"
+                          @click="openConfigModal(detailInstalled)"
+                        >
+                          Configure Settings
+                        </button>
+                        <button
                           v-if="detailInstalled.assigned_ports && Object.keys(detailInstalled.assigned_ports).length > 0"
                           type="button"
                           class="w-full px-3 py-1.5 text-left hover:bg-[#0077e6]/10 cursor-pointer"
@@ -2056,7 +2283,17 @@ onBeforeUnmount(() => {
                     class="ml-2 rounded-full bg-emerald-600 px-5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
                     @click="updateSingleApp(detailCatalog)"
                   >
-                    {{ updatingAppIds.includes(detailCatalog.id) ? `Updating ${opProgressByApp[detailCatalog.id]?.percent ?? 0}%` : `Update to v${detailCatalog.version}` }}
+                    {{ updatingAppIds[0] === detailCatalog.id ? `Updating ${opProgressByApp[detailCatalog.id]?.percent ?? 0}%` : updatingAppIds.includes(detailCatalog.id) ? 'Waiting...' : `Update to v${detailCatalog.version}` }}
+                  </button>
+                  <button
+                    v-if="detailCatalog && updatingAppIds.includes(detailCatalog.id) && isAdmin"
+                    type="button"
+                    :disabled="cancellingAppIds.includes(detailCatalog.id)"
+                    class="ml-1.5 rounded-full border px-4 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+                    style="border-color: var(--puq-border-strong);"
+                    @click="cancelAppOperation(detailCatalog.id)"
+                  >
+                    {{ cancellingAppIds.includes(detailCatalog.id) ? 'Cancelling...' : 'Cancel' }}
                   </button>
                 </div>
               </div>
@@ -2093,6 +2330,23 @@ onBeforeUnmount(() => {
                 <ul class="list-disc pl-5 space-y-0.5 text-xs" style="color: var(--puq-text-muted);">
                   <li v-for="(note, idx) in (detailInstalled?.release_notes || detailCatalog?.release_notes)" :key="idx">{{ note }}</li>
                 </ul>
+              </div>
+
+              <!-- Screenshots Gallery (ref-195) -->
+              <div v-if="detailScreenshots.length > 0" class="space-y-2">
+                <div class="font-semibold text-xs">Screenshots</div>
+                <div class="flex gap-3 overflow-x-auto pb-1">
+                  <button
+                    v-for="(scUrl, idx) in detailScreenshots"
+                    :key="scUrl"
+                    type="button"
+                    class="group relative shrink-0 overflow-hidden rounded-xl border transition hover:border-[#0077e6] cursor-pointer"
+                    style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
+                    @click="screenshotPreviewUrl = scUrl"
+                  >
+                    <img :src="scUrl" :alt="`Screenshot ${idx + 1}`" class="h-36 w-60 object-cover" />
+                  </button>
+                </div>
               </div>
 
               <!-- Launch Mode Configuration when installed -->
@@ -2359,6 +2613,43 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
                   </div>
+                  <div v-if="detailInstalled?.config_schema?.length">
+                    <div style="color: var(--puq-text-muted);">Configuration:</div>
+                    <div class="font-medium flex flex-wrap items-center gap-1.5">
+                      <span>{{ detailInstalled.config_schema.length }} field(s)</span>
+                      <button
+                        v-if="isAdmin"
+                        type="button"
+                        class="text-[#0077e6] hover:underline cursor-pointer"
+                        @click="openConfigModal(detailInstalled)"
+                      >
+                        (Configure Settings)
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Recommended Packages (ref-195) -->
+              <div v-if="recommendedPackages.length > 0" class="space-y-2.5 pt-3 border-t" style="border-color: var(--puq-border);">
+                <div class="font-semibold text-xs">Recommended Packages</div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div
+                    v-for="rec in recommendedPackages"
+                    :key="rec.id"
+                    class="flex items-start gap-3 rounded-xl border p-3 hover:bg-[#0077e6]/[0.04] transition cursor-pointer"
+                    style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
+                    @click="navigateTo(activeTab, rec.id)"
+                  >
+                    <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border overflow-hidden" style="border-color: var(--puq-border);">
+                      <img v-if="rec.has_icon" :src="rec.icon_url" :alt="rec.name" class="h-8 w-8 object-contain" />
+                      <Package v-else class="h-5 w-5 text-[#0077e6]" />
+                    </div>
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <div class="font-semibold text-xs truncate">{{ rec.name }}</div>
+                      <div class="text-[11px] truncate" style="color: var(--puq-text-muted);">{{ rec.category }}</div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2400,20 +2691,34 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="flex-1 min-w-0 text-[11px]" style="color: var(--puq-text-muted);">
                   <div>Newest online version: {{ u.version }}</div>
-                  <div v-if="updatingAppIds[0] === u.id" class="mt-1 h-1.5 w-48 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
-                    <div class="h-full rounded-full bg-emerald-600 transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[u.id]?.percent ?? 10)}%` }" />
+                  <div v-if="updatingAppIds[0] === u.id" class="mt-1 flex items-center gap-2">
+                    <PuqLoader variant="wave" class="h-4 w-4" />
+                    <div class="h-1.5 w-48 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                      <div class="h-full rounded-full bg-emerald-600 transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[u.id]?.percent ?? 10)}%` }" />
+                    </div>
                   </div>
                   <div v-else-if="u.release_notes?.length" class="truncate">{{ u.release_notes[0] }}</div>
                 </div>
-                <button
-                  v-if="isAdmin"
-                  type="button"
-                  :disabled="updatingAppIds.includes(u.id)"
-                  class="shrink-0 rounded-full bg-emerald-600 px-4 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-55 cursor-pointer"
-                  @click.stop="updateSingleApp(u)"
-                >
-                  {{ updatingAppIds[0] === u.id ? `${opProgressByApp[u.id]?.percent ?? 0}%` : updatingAppIds.includes(u.id) ? 'Waiting...' : 'Update' }}
-                </button>
+                <div v-if="isAdmin" class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    :disabled="updatingAppIds.includes(u.id)"
+                    class="rounded-full bg-emerald-600 px-4 py-1 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-55 cursor-pointer"
+                    @click.stop="updateSingleApp(u)"
+                  >
+                    {{ updatingAppIds[0] === u.id ? `${opProgressByApp[u.id]?.percent ?? 0}%` : updatingAppIds.includes(u.id) ? 'Waiting...' : 'Update' }}
+                  </button>
+                  <button
+                    v-if="updatingAppIds.includes(u.id)"
+                    type="button"
+                    :disabled="cancellingAppIds.includes(u.id)"
+                    class="rounded-full border px-3 py-1 text-xs font-medium hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+                    style="border-color: var(--puq-border-strong);"
+                    @click.stop="cancelAppOperation(u.id)"
+                  >
+                    {{ cancellingAppIds.includes(u.id) ? 'Cancelling...' : 'Cancel' }}
+                  </button>
+                </div>
               </div>
             </div>
           </section>
@@ -2509,7 +2814,8 @@ onBeforeUnmount(() => {
                   style="border-color: var(--puq-border-strong);"
                   @click="loadImagesAndSchedule"
                 >
-                  <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': imagesLoading }" />
+                  <PuqLoader v-if="imagesLoading" variant="spinner" class="h-3.5 w-3.5" />
+                  <RefreshCw v-else class="h-3.5 w-3.5" />
                   Refresh
                 </button>
                 <button
@@ -2522,14 +2828,6 @@ onBeforeUnmount(() => {
                   Prune Unused App Images ({{ imagesOverview.reclaimable_count }})
                 </button>
               </div>
-            </div>
-
-            <div
-              v-if="pruneNotice"
-              class="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-600 dark:text-emerald-300"
-            >
-              <span>{{ pruneNotice }}</span>
-              <button type="button" class="cursor-pointer" @click="pruneNotice = null"><X class="h-3.5 w-3.5" /></button>
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2797,15 +3095,31 @@ onBeforeUnmount(() => {
                         Installed
                       </span>
                     </template>
-                    <button
-                      v-else-if="isAdmin"
-                      type="button"
-                      class="rounded-full border px-3.5 py-0.5 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
-                      style="border-color: var(--puq-border-strong);"
-                      @click.stop="openCatalogInstallWizard(pkg)"
-                    >
-                      Install
-                    </button>
+                    <template v-else-if="isAdmin">
+                      <div v-if="installingAppId === pkg.id" class="flex items-center gap-2">
+                        <span class="text-[11px] font-medium text-[#0077e6]">
+                          {{ (opProgressByApp[pkg.id]?.percent ?? 0) >= 80 ? 'Installing...' : `Downloading ${opProgressByApp[pkg.id]?.percent ?? 5}%` }}
+                        </span>
+                        <button
+                          type="button"
+                          :disabled="cancellingAppIds.includes(pkg.id)"
+                          class="rounded-full border px-2.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+                          style="border-color: var(--puq-border-strong);"
+                          @click.stop="cancelAppOperation(pkg.id)"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <button
+                        v-else
+                        type="button"
+                        class="rounded-full border px-3.5 py-0.5 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+                        style="border-color: var(--puq-border-strong);"
+                        @click.stop="openCatalogInstallWizard(pkg)"
+                      >
+                        Install
+                      </button>
+                    </template>
                   </div>
                 </div>
               </div>
@@ -2879,10 +3193,13 @@ onBeforeUnmount(() => {
         <!-- Step 3: Live Installation Progress -->
         <div v-else-if="wizardStep === 'installing'" class="p-6 space-y-4">
           <div class="flex items-center justify-between gap-3">
-            <div class="min-w-0">
-              <div class="font-semibold text-sm truncate">{{ wizardManifest?.name }}</div>
-              <div class="text-[11px]" style="color: var(--puq-text-muted);">
-                Version {{ wizardManifest?.version }} &middot; {{ wizardManifest?.developer }}
+            <div class="flex items-center gap-3 min-w-0">
+              <PuqLoader variant="wave" class="h-8 w-8" />
+              <div class="min-w-0">
+                <div class="font-semibold text-sm truncate">{{ wizardManifest?.name }}</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">
+                  Version {{ wizardManifest?.version }} &middot; {{ wizardManifest?.developer }}
+                </div>
               </div>
             </div>
             <span class="shrink-0 rounded-full bg-[#0077e6]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#0077e6]">
@@ -2930,9 +3247,10 @@ onBeforeUnmount(() => {
                 v-if="(activeInstallProgress?.step_index ?? 1) > st.step || activeInstallProgress?.state === 'completed'"
                 class="h-3.5 w-3.5 shrink-0 text-emerald-500"
               />
-              <Loader2
+              <PuqLoader
                 v-else-if="(activeInstallProgress?.step_index ?? 1) === st.step"
-                class="h-3.5 w-3.5 shrink-0 animate-spin text-[#0077e6]"
+                variant="spinner"
+                class="h-4 w-4"
               />
               <span v-else class="inline-block h-3.5 w-3.5 shrink-0 rounded-full border" style="border-color: var(--puq-border-strong);" />
               <span :class="(activeInstallProgress?.step_index ?? 1) === st.step ? 'font-semibold' : ''">{{ st.label }}</span>
@@ -2942,12 +3260,30 @@ onBeforeUnmount(() => {
           <div class="text-[11px]" style="color: var(--puq-text-muted);">
             Docker image download and container startup may take a few moments. Please keep this window open until installation finishes.
           </div>
+
+          <div class="flex justify-end pt-1">
+            <button
+              type="button"
+              :disabled="!installingAppId || cancellingAppIds.includes(installingAppId)"
+              class="rounded-full border px-4 py-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+              style="border-color: var(--puq-border-strong);"
+              @click="installingAppId && cancelAppOperation(installingAppId)"
+            >
+              {{ installingAppId && cancellingAppIds.includes(installingAppId) ? 'Cancelling...' : 'Cancel' }}
+            </button>
+          </div>
         </div>
 
         <!-- Step 2: Confirm settings (ref-199, ref-200) -->
         <div v-else class="relative p-6 space-y-4">
 
           <InlineErrorAlert :message="wizardError" />
+          <div
+            v-if="wizardNotice"
+            class="rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-600 dark:text-sky-300"
+          >
+            {{ wizardNotice }}
+          </div>
           <div>The wizard will apply the following settings and start to install the package.</div>
 
           <div class="rounded border overflow-hidden" style="border-color: var(--puq-border);">
@@ -3033,6 +3369,40 @@ onBeforeUnmount(() => {
                     <div class="text-[11px]" style="color: var(--puq-text-muted);">
                       Non-exclusive: multiple apps and Docker containers can share the same GPU simultaneously.
                     </div>
+                  </td>
+                </tr>
+                <tr v-for="cf in wizardManifest?.config_schema || []" :key="cf.key">
+                  <td class="px-3 py-2 align-top" style="color: var(--puq-text-muted);">
+                    <div>{{ cf.label || cf.key }}<span v-if="cf.required" class="text-rose-500"> *</span></div>
+                    <div v-if="cf.description" class="text-[10px] opacity-80 mt-0.5">{{ cf.description }}</div>
+                  </td>
+                  <td class="px-3 py-2">
+                    <label v-if="cf.type === 'boolean'" class="flex items-center gap-2 cursor-pointer">
+                      <input v-model="wizardConfigValues[cf.key]" type="checkbox" class="accent-[#0077e6]" />
+                      <span>Enabled</span>
+                    </label>
+                    <select
+                      v-else-if="cf.type === 'select'"
+                      v-model="wizardConfigValues[cf.key]"
+                      class="w-full rounded border bg-transparent px-2 py-1 text-xs"
+                      style="border-color: var(--puq-border-strong);"
+                    >
+                      <option v-for="opt in cf.options || []" :key="opt" :value="opt">{{ opt }}</option>
+                    </select>
+                    <input
+                      v-else-if="cf.type === 'number'"
+                      v-model.number="wizardConfigValues[cf.key]"
+                      type="number"
+                      class="w-full rounded border bg-transparent px-2 py-1 text-xs"
+                      style="border-color: var(--puq-border-strong);"
+                    />
+                    <input
+                      v-else
+                      v-model="wizardConfigValues[cf.key]"
+                      :type="cf.type === 'password' ? 'password' : 'text'"
+                      class="w-full rounded border bg-transparent px-2 py-1 text-xs"
+                      style="border-color: var(--puq-border-strong);"
+                    />
                   </td>
                 </tr>
                 <tr>
@@ -3489,6 +3859,69 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Configure App Settings Modal (config_schema) -->
+    <div v-if="configModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="flex items-center justify-between font-semibold text-sm">
+          <span>Configure Settings &mdash; {{ configModalApp.name }}</span>
+          <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="configModalApp = null"><X class="h-4 w-4" /></button>
+        </div>
+        <InlineErrorAlert :message="configError" />
+        <div class="space-y-3 max-h-80 overflow-y-auto pr-1">
+          <div v-for="cf in configModalApp.config_schema || []" :key="cf.key" class="space-y-1">
+            <label class="block font-medium">
+              {{ cf.label || cf.key }}<span v-if="cf.required" class="text-rose-500"> *</span>
+            </label>
+            <div v-if="cf.description" class="text-[11px]" style="color: var(--puq-text-muted);">{{ cf.description }}</div>
+            <label v-if="cf.type === 'boolean'" class="flex items-center gap-2 cursor-pointer pt-0.5">
+              <input v-model="configDraft[cf.key]" type="checkbox" class="accent-[#0077e6]" />
+              <span>Enabled</span>
+            </label>
+            <select
+              v-else-if="cf.type === 'select'"
+              v-model="configDraft[cf.key]"
+              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
+              style="border-color: var(--puq-border-strong);"
+            >
+              <option v-for="opt in cf.options || []" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+            <input
+              v-else-if="cf.type === 'number'"
+              v-model.number="configDraft[cf.key]"
+              type="number"
+              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
+              style="border-color: var(--puq-border-strong);"
+            />
+            <input
+              v-else
+              v-model="configDraft[cf.key]"
+              :type="cf.type === 'password' ? 'password' : 'text'"
+              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
+              style="border-color: var(--puq-border-strong);"
+            />
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="configModalApp = null">Cancel</button>
+          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="saveConfigModal">Save &amp; Apply</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Screenshot Lightbox Modal -->
+    <div v-if="screenshotPreviewUrl" class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6" @click="screenshotPreviewUrl = null">
+      <div class="relative max-w-5xl max-h-full" @click.stop>
+        <button
+          type="button"
+          class="absolute -top-3 -right-3 rounded-full bg-black/80 p-1.5 text-white hover:bg-black cursor-pointer"
+          @click="screenshotPreviewUrl = null"
+        >
+          <X class="h-4 w-4" />
+        </button>
+        <img :src="screenshotPreviewUrl" alt="Screenshot preview" class="max-h-[85vh] rounded-xl border shadow-2xl object-contain" style="border-color: var(--puq-border-strong);" />
+      </div>
+    </div>
+
     <!-- Ports Modal -->
     <div v-if="portsModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
       <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
@@ -3605,8 +4038,8 @@ onBeforeUnmount(() => {
           style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
         >
           <div class="flex items-center justify-between gap-2 text-[11px] font-medium">
-            <span class="flex items-center gap-1.5 truncate">
-              <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin text-rose-500" />
+            <span class="flex items-center gap-2 truncate">
+              <PuqLoader variant="wave" class="h-5 w-5" />
               <span class="truncate">{{ activeUninstallProgress?.message || 'Uninstalling application...' }}</span>
             </span>
             <span class="shrink-0 font-mono text-rose-500">{{ activeUninstallProgress?.percent ?? 15 }}%</span>
@@ -3634,7 +4067,7 @@ onBeforeUnmount(() => {
             class="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer disabled:cursor-not-allowed"
             @click="confirmUninstall"
           >
-            <Loader2 v-if="uninstalling" class="h-3.5 w-3.5 animate-spin" />
+            <PuqLoader v-if="uninstalling" variant="spinner" class="h-3.5 w-3.5" />
             <span>{{ uninstalling ? 'Uninstalling...' : 'Uninstall' }}</span>
           </button>
         </div>

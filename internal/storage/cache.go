@@ -5,6 +5,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -840,8 +841,10 @@ func (m *Manager) finalizeCacheStatus(st *SSDCacheStatus) *SSDCacheStatus {
 	if st.State == "" {
 		if state := jobDisplayState(st.ActiveJob); state != "" {
 			st.State = state
-		} else if st.Status == "Healthy" || st.Status == "Saving cached data" {
+		} else if st.Status == "Healthy" || st.Status == "Saving cached data" || st.Status == "Locked" {
 			st.State = StateHealthy
+		} else if st.Status == "Resyncing" {
+			st.State = StateSyncing
 		} else {
 			st.State = StateDegraded
 		}
@@ -871,7 +874,7 @@ func cacheRepairPercent(rec SSDCacheRecord) (float64, bool) {
 			continue
 		}
 		pct, err := strconv.ParseFloat(raw, 64)
-		if err != nil || pct <= 0 || pct > 100 {
+		if err != nil || pct <= 0 || pct >= 100 {
 			continue
 		}
 		return pct, true
@@ -1018,19 +1021,26 @@ func (m *Manager) probeCacheStatusBounded(record SSDCacheRecord, timeout time.Du
 	if total > 0 {
 		st.HitRate = float64(hits) * 100 / float64(total)
 	}
-	if st.Dirty > 0 {
-		st.Status = "Saving cached data"
-	}
 	if !strings.HasPrefix(strings.TrimSpace(fields[0]), "C") {
+		if locked, _ := m.lvmLockState(); locked && st.MissingSlots == 0 {
+			st.Status = "Locked"
+			st.Message = "Volume is locked; waiting for unlock."
+			return st, nil
+		}
 		st.Status = "Inactive"
 	}
 	if _, statErr := os.Stat(record.OriginLV); statErr != nil {
+		if locked, _ := m.lvmLockState(); locked && st.MissingSlots == 0 {
+			st.Status = "Locked"
+			st.Message = "Volume is locked; waiting for unlock."
+			return st, nil
+		}
 		st.Status = "Inactive"
 		if st.Message == "" {
 			st.Message = "Volume logical volume is not active; cache/RAID needs repair."
 		}
 	}
-	if cOut, cErr := runCmdOutputTimeout(timeout, "lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,lv_attr,lv_health_status", record.VGName); cErr == nil {
+	if cOut, cErr := runCmdOutputTimeout(timeout, "lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,lv_attr,lv_health_status,sync_percent", record.VGName); cErr == nil {
 		if deg, degMsg := parseCacheVolHealth(cOut, record.CacheVolName); deg {
 			if st.Status == "Healthy" || st.Status == "Saving cached data" {
 				st.Status = "Degraded"
@@ -1040,9 +1050,37 @@ func (m *Manager) probeCacheStatusBounded(record SSDCacheRecord, timeout time.Du
 			} else if !strings.Contains(st.Message, degMsg) {
 				st.Message += "; " + degMsg
 			}
+		} else if syncPct, syncing := parseCacheVolSyncPercent(cOut, record.CacheVolName); syncing && st.MissingSlots == 0 && st.Status == "Healthy" {
+			st.Status = "Resyncing"
+			st.Message = fmt.Sprintf("Resyncing cache RAID array (%.1f%%)", syncPct)
 		}
 	}
 	return st, nil
+}
+
+func parseCacheVolSyncPercent(out, cacheVolName string) (float64, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "|")
+		if len(fields) < 4 {
+			continue
+		}
+		name := strings.Trim(strings.TrimSpace(fields[0]), "[]")
+		if !strings.Contains(name, cacheVolName) {
+			continue
+		}
+		if strings.Contains(name, "_rimage_") || strings.Contains(name, "_rmeta_") {
+			continue
+		}
+		raw := strings.TrimSuffix(strings.TrimSpace(fields[3]), "%")
+		if raw == "" {
+			continue
+		}
+		pct, err := strconv.ParseFloat(raw, 64)
+		if err == nil && pct >= 0 && pct < 100 {
+			return pct, true
+		}
+	}
+	return 0, false
 }
 
 func (m *Manager) ListSSDCaches() ([]SSDCacheStatus, error) {
@@ -1116,6 +1154,14 @@ func removeCacheRecordAndHotSpareTargets(cfg *PoolsConfig, id string) bool {
 		filteredSpares = append(filteredSpares, hs)
 	}
 	cfg.HotSpares = filteredSpares
+	if len(cfg.DeactivatedDisks) > 0 {
+		sysDisks := system.CollectSystemInfoCached(2 * time.Second).Disks
+		for key, reason := range cfg.DeactivatedDisks {
+			if cid, ok := deactivatedReasonCacheID(reason); ok && cid == id && !isDeactivatedKeyPresent(key, sysDisks) {
+				delete(cfg.DeactivatedDisks, key)
+			}
+		}
+	}
 	return true
 }
 
@@ -1358,6 +1404,7 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 		TotalSteps: 1,
 		Busy:       true,
 	})
+	m.InvalidateSSDCacheTelemetry()
 	m.emitJobProgress(rec.PoolID)
 	stCopy := *st
 	go func() {
@@ -1415,6 +1462,7 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 					latest.Caches[i].ExpectedDisks = stCopy.ExpectedDisks
 				}
 			}
+			pruneResolvedDeactivatedDisks(latest, fresh.Disks, fresh.Arrays)
 			cfg2 = *latest
 			return nil
 		}); err == nil {
@@ -1432,12 +1480,91 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 			m.updateCacheJobPercent(id, pct)
 			m.emitJobProgress(rec.PoolID)
 		})
+		m.InvalidateSSDCacheTelemetry()
+		if latestCfg, cErr := m.loadConfig(); cErr == nil {
+			for _, c := range latestCfg.Caches {
+				if c.ID == id {
+					_, _, _ = m.cacheStatusCached(c)
+					break
+				}
+			}
+		}
 		m.setCacheJob(id, nil)
+		m.InvalidateOverviewCache()
 		m.emitChange("ssd_cache_repair_completed", "info", "SSD cache repair completed",
 			fmt.Sprintf("SSD cache %s repair finished.", id))
 		m.emitJobProgress(rec.PoolID)
 	}()
 	return m.cacheStatus(rec), nil
+}
+
+// markMissingCacheSubLVsError switches any missing/unknown cache RAID leg dm-targets
+// to the error target and probes the parent cachevol so dm-raid immediately marks
+// the leg degraded on hot-unplug instead of waiting for random user I/O.
+func markMissingCacheSubLVsError(rec SSDCacheRecord, unpluggedDiskDev string) {
+	lvsOut, err := runCmdOutput("lvm", "lvs", "--all", "--noheadings", "--separator", "|", "-o", "lv_name,devices", rec.VGName)
+	if err != nil {
+		return
+	}
+	var subLVs []string
+	parentLV := ""
+	for _, line := range strings.Split(lvsOut, "\n") {
+		fields := strings.Split(line, "|")
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.Trim(strings.TrimSpace(fields[0]), "[]")
+		if !strings.Contains(name, rec.CacheVolName) {
+			continue
+		}
+		if !strings.Contains(name, "_rimage_") && !strings.Contains(name, "_rmeta_") {
+			if name == rec.CacheVolName+"_cvol" || parentLV == "" {
+				parentLV = name
+			}
+			continue
+		}
+		for _, rawDev := range strings.FieldsFunc(fields[1], func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			dev := normalizeLVMDevice(rawDev)
+			isMissing := strings.Contains(strings.ToLower(dev), "unknown")
+			if !isMissing && unpluggedDiskDev != "" {
+				pDisk, _ := partitionDiskAndNumber(dev)
+				if pDisk == unpluggedDiskDev {
+					isMissing = true
+				}
+			}
+			if isMissing {
+				subLVs = append(subLVs, name)
+				break
+			}
+		}
+	}
+	if len(subLVs) == 0 {
+		return
+	}
+	vgDM := escapeDMName(rec.VGName)
+	for _, lv := range subLVs {
+		dmName := vgDM + "-" + escapeDMName(lv)
+		tblOut, tblErr := runCmdOutput("dmsetup", "table", dmName)
+		if tblErr != nil {
+			continue
+		}
+		tblFields := strings.Fields(strings.TrimSpace(tblOut))
+		if len(tblFields) < 2 {
+			continue
+		}
+		errTable := fmt.Sprintf("0 %s error", tblFields[1])
+		_ = runCmd("", nil, "dmsetup", "load", dmName, "--table", errTable)
+		_ = runCmd("", nil, "dmsetup", "suspend", "--nolockfs", dmName)
+		_ = runCmd("", nil, "dmsetup", "resume", dmName)
+	}
+	if parentLV != "" {
+		dmParent := filepath.Join("/dev/mapper", vgDM+"-"+escapeDMName(parentLV))
+		if f, openErr := os.Open(dmParent); openErr == nil {
+			buf := make([]byte, 2*1024*1024)
+			_, _ = io.ReadFull(f, buf)
+			_ = f.Close()
+		}
+	}
 }
 
 func (m *Manager) removeSSDCacheWithRecord(id string, rec SSDCacheRecord, cfg PoolsConfig, onProgress func(float64)) error {

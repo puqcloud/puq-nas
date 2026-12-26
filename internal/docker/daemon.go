@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -67,6 +69,7 @@ type DaemonManager struct {
 	cachedVersion      string
 	cachedDriver       string
 	networkDBRecovered bool
+	pendingAutostart   []AutostartContainerCandidate
 	containerdCmd      *exec.Cmd
 	dockerdCmd         *exec.Cmd
 	dockerdExitCh      chan error
@@ -160,6 +163,118 @@ func (m *DaemonManager) Status(ctx context.Context) EngineStatus {
 	return st
 }
 
+// AutostartContainerCandidate describes a persisted container eligible for background startup after dockerd opens its API socket.
+type AutostartContainerCandidate struct {
+	ID         string
+	Name       string
+	Project    string
+	Service    string
+	IsAppScope bool
+	Priority   int
+}
+
+func isInfraServicePriority(name, service string) int {
+	combined := strings.ToLower(name + " " + service)
+	for _, kw := range []string{"db", "mysql", "mariadb", "postgres", "redis", "etcd", "minio"} {
+		if strings.Contains(combined, kw) {
+			return 0
+		}
+	}
+	return 1
+}
+
+// SnapshotAutostartContainers scans Docker's persisted container configs to find containers that
+// should be started asynchronously once dockerd opens its Unix socket.
+func SnapshotAutostartContainers(dataRoot string) []AutostartContainerCandidate {
+	containersDir := filepath.Join(dataRoot, "containers")
+	entries, err := os.ReadDir(containersDir)
+	if err != nil {
+		return nil
+	}
+	var out []AutostartContainerCandidate
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		cDir := filepath.Join(containersDir, ent.Name())
+		cfgRaw, err := os.ReadFile(filepath.Join(cDir, "config.v2.json"))
+		if err != nil {
+			continue
+		}
+		hcRaw, err := os.ReadFile(filepath.Join(cDir, "hostconfig.json"))
+		if err != nil {
+			continue
+		}
+		var cfg struct {
+			ID                     string `json:"ID"`
+			Name                   string `json:"Name"`
+			HasBeenManuallyStopped bool   `json:"HasBeenManuallyStopped"`
+			State                  struct {
+				Running  bool `json:"Running"`
+				ExitCode int  `json:"ExitCode"`
+			} `json:"State"`
+			Config struct {
+				Labels map[string]string `json:"Labels"`
+			} `json:"Config"`
+		}
+		if json.Unmarshal(cfgRaw, &cfg) != nil || strings.TrimSpace(cfg.ID) == "" {
+			continue
+		}
+		var hc struct {
+			RestartPolicy struct {
+				Name string `json:"Name"`
+			} `json:"RestartPolicy"`
+		}
+		if json.Unmarshal(hcRaw, &hc) != nil {
+			continue
+		}
+		policy := strings.ToLower(strings.TrimSpace(hc.RestartPolicy.Name))
+		var shouldStart bool
+		switch policy {
+		case "always":
+			shouldStart = true
+		case "unless-stopped":
+			shouldStart = !cfg.HasBeenManuallyStopped
+		case "on-failure":
+			shouldStart = !cfg.HasBeenManuallyStopped && (cfg.State.Running || cfg.State.ExitCode != 0)
+		default:
+			shouldStart = false
+		}
+		if !shouldStart {
+			continue
+		}
+		labels := cfg.Config.Labels
+		isApp := labels["puqnas.scope"] == "app" || strings.TrimSpace(labels["io.puqnas.app.id"]) != ""
+		name := strings.TrimPrefix(strings.TrimSpace(cfg.Name), "/")
+		proj := strings.TrimSpace(labels["com.docker.compose.project"])
+		svc := strings.TrimSpace(labels["com.docker.compose.service"])
+		out = append(out, AutostartContainerCandidate{
+			ID:         cfg.ID,
+			Name:       name,
+			Project:    proj,
+			Service:    svc,
+			IsAppScope: isApp,
+			Priority:   isInfraServicePriority(name, svc),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority < out[j].Priority
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// ConsumePendingAutostart returns and clears the autostart container list captured before dockerd launch.
+func (m *DaemonManager) ConsumePendingAutostart() []AutostartContainerCandidate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := m.pendingAutostart
+	m.pendingAutostart = nil
+	return out
+}
+
 // ConsumeNetworkDBRecovered returns true once if EnsureRunning self-healed a corrupted network DB.
 func (m *DaemonManager) ConsumeNetworkDBRecovered() bool {
 	m.mu.Lock()
@@ -228,7 +343,29 @@ func (m *DaemonManager) EnsureRunning(ctx context.Context, volumeID, volumeName,
 	return m.startAndWaitWithRecovery(ctx, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot, true)
 }
 
+func temporarilyYieldRAIDSync() func() {
+	const path = "/proc/sys/dev/raid/speed_limit_min"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return func() {}
+	}
+	orig := strings.TrimSpace(string(raw))
+	val, err := strconv.Atoi(orig)
+	if err != nil || val <= 1000 {
+		return func() {}
+	}
+	if os.WriteFile(path, []byte("1000\n"), 0o644) != nil {
+		return func() {}
+	}
+	return func() {
+		_ = os.WriteFile(path, []byte(orig+"\n"), 0o644)
+	}
+}
+
 func (m *DaemonManager) startAndWaitWithRecovery(ctx context.Context, volumeID, volumeName, subvolRoot, dataRoot, containerdRoot string, allowNetRecover bool) error {
+	restoreRAIDSync := temporarilyYieldRAIDSync()
+	defer restoreRAIDSync()
+
 	m.mu.Lock()
 	m.state = "starting"
 	m.phase = "Preparing Docker runtime directories..."
@@ -244,7 +381,7 @@ func (m *DaemonManager) startAndWaitWithRecovery(ctx context.Context, volumeID, 
 	if err := ensureSubvolumeOrDir(subvolRoot); err != nil {
 		return m.failStart(fmt.Errorf("prepare @puq-docker subvolume: %w", err))
 	}
-	for _, dir := range []string{dataRoot, containerdRoot, m.runDir, filepath.Join(m.runDir, "exec"), filepath.Join(m.runDir, "containerd-state"), m.cdiDir} {
+	for _, dir := range []string{dataRoot, containerdRoot, filepath.Join(dataRoot, "containers"), m.runDir, filepath.Join(m.runDir, "exec"), filepath.Join(m.runDir, "containerd-state"), m.cdiDir} {
 		perm := os.FileMode(0o755)
 		if dir == m.runDir {
 			perm = 0o700
@@ -254,22 +391,23 @@ func (m *DaemonManager) startAndWaitWithRecovery(ctx context.Context, volumeID, 
 		}
 	}
 	_ = os.Chmod(m.runDir, 0o700)
+	for _, nocowDir := range []string{subvolRoot, dataRoot, containerdRoot, filepath.Join(dataRoot, "containers")} {
+		_ = exec.Command("chattr", "+C", nocowDir).Run()
+	}
 
 	// Enable IPv4 forwarding required for bridge networking.
 	_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
 
 	containerdCfgPath := filepath.Join(m.runDir, "containerd.toml")
+	// Disable unused CRI plugin (dockerd uses native containerd gRPC + CDI).
 	containerdCfg := fmt.Sprintf(`version = 2
 root = %q
 state = %q
+disabled_plugins = ["io.containerd.grpc.v1.cri"]
 
 [grpc]
   address = %q
-
-[plugins."io.containerd.grpc.v1.cri"]
-  enable_cdi = true
-  cdi_spec_dirs = [%q]
-`, containerdRoot, filepath.Join(m.runDir, "containerd-state"), m.containerdSock, m.cdiDir)
+`, containerdRoot, filepath.Join(m.runDir, "containerd-state"), m.containerdSock)
 	if err := os.WriteFile(containerdCfgPath, []byte(containerdCfg), 0o600); err != nil {
 		return m.failStart(fmt.Errorf("write containerd.toml: %w", err))
 	}
@@ -283,6 +421,7 @@ state = %q
 		"iptables":            true,
 		"ip-forward":          true,
 		"live-restore":        false,
+		"shutdown-timeout":    10,
 		"userland-proxy-path": "/usr/bin/docker-proxy",
 		"init-path":           "/usr/bin/docker-init",
 		"features":            map[string]bool{"cdi": true},
@@ -320,6 +459,15 @@ state = %q
 	// Disable Btrfs Copy-on-Write on BoltDB database directories to eliminate fdatasync() write amplification.
 	ensureBoltDBNoCoW(filepath.Join(dataRoot, "network", "files"), "local-kv.db")
 	ensureBoltDBNoCoW(filepath.Join(containerdRoot, "io.containerd.metadata.v1.bolt"), "meta.db")
+	ensureBoltDBNoCoW(filepath.Join(dataRoot, "volumes"), "metadata.db")
+	for _, bkDB := range []string{"metadata_v2.db", "history.db", "cache.db", "snapshots.db", "containerdmeta.db"} {
+		ensureBoltDBNoCoW(filepath.Join(dataRoot, "buildkit"), bkDB)
+	}
+
+	autostartCands := SnapshotAutostartContainers(dataRoot)
+	m.mu.Lock()
+	m.pendingAutostart = autostartCands
+	m.mu.Unlock()
 
 	m.setPhase("Starting containerd...")
 	cdLog, err := os.OpenFile("/var/log/puqnas/containerd.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
@@ -357,7 +505,7 @@ state = %q
 	if err != nil {
 		ddLog = nil
 	}
-	ddCmd := exec.Command(dockerdBin, "--config-file", daemonCfgPath)
+	ddCmd := exec.Command(dockerdBin, "--restart=false", "--config-file", daemonCfgPath)
 	ddCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if ddLog != nil {
 		ddCmd.Stdout = ddLog
@@ -611,6 +759,7 @@ func ensureBoltDBNoCoW(dir, dbFilename string) {
 		_ = src.Close()
 		return
 	}
+	_ = exec.Command("chattr", "+C", tmpPath).Run()
 	_, copyErr := io.Copy(dst, src)
 	_ = src.Close()
 	if copyErr == nil {
@@ -698,7 +847,9 @@ func inferDockerStartupPhase() string {
 			return "Cleaning up stale network endpoints from unclean shutdown..."
 		case strings.Contains(ln, "stale sandbox"):
 			return "Cleaning up stale sandboxes..."
-		case strings.Contains(ln, "network controller") || strings.Contains(ln, "Default bridge"):
+		case strings.Contains(ln, "Default bridge"):
+			return "Finalizing network bridges..."
+		case strings.Contains(ln, "network controller"):
 			return "Initializing network controller..."
 		case strings.Contains(ln, "overlay2"):
 			return "Mounting overlay2 storage..."
@@ -715,12 +866,15 @@ func isNetworkControllerBridgeConflict() bool {
 		strings.Contains(tail, "networks have same bridge name")
 }
 
-func terminateCmd(ctx context.Context, cmd *exec.Cmd, grace time.Duration) {
+func terminateCmd(_ context.Context, cmd *exec.Cmd, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	pid := cmd.Process.Pid
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if grace <= 0 {
+		grace = 15 * time.Second
+	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
@@ -729,12 +883,7 @@ func terminateCmd(ctx context.Context, cmd *exec.Cmd, grace time.Duration) {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return
 		}
-		select {
-		case <-ctx.Done():
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			return
-		case <-time.After(150 * time.Millisecond):
-		}
+		time.Sleep(150 * time.Millisecond)
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }

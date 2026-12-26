@@ -657,3 +657,131 @@ func TestManifestMinBootVersionSigningAndCombinedUpdate(t *testing.T) {
 		t.Fatalf("expected combined flash & OS progress events, got: %s", gotEvents)
 	}
 }
+
+func TestManifestSignatureBackwardCompatWithoutMinBoot(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	privHex := hex.EncodeToString(priv)
+
+	m := Manifest{
+		Version:     "0.14.0-beta",
+		Channel:     "beta",
+		PublishedAt: "2026-12-24T17:00:00Z",
+		Changelog:   "Notes",
+		BootUSB: &AssetInfo{
+			Version:   "0.2.0",
+			Filename:  "puq-nas-boot-usb-0.2.0-amd64.img.gz",
+			SizeBytes: 12345,
+			SHA256:    "abcd",
+			URL:       "https://example.invalid/boot.img.gz",
+		},
+	}
+	if err := SignManifest(&m, privHex); err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate pre-0.14 struct lacking MinBootVersion.
+	type legacyManifest struct {
+		Version        string     `json:"version"`
+		Channel        string     `json:"channel"`
+		PublishedAt    string     `json:"published_at"`
+		MinUpgradeFrom string     `json:"min_upgrade_from,omitempty"`
+		Changelog      string     `json:"changelog"`
+		OSBundle       *AssetInfo `json:"os_bundle,omitempty"`
+		BootUSB        *AssetInfo `json:"boot_usb,omitempty"`
+		Signature      string     `json:"signature,omitempty"`
+	}
+	var lm legacyManifest
+	if err := json.Unmarshal(raw, &lm); err != nil {
+		t.Fatal(err)
+	}
+	sigHex := lm.Signature
+	lm.Signature = ""
+	legacyPayload, err := json.Marshal(lm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSig, err := hex.DecodeString(sigHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(pub, legacyPayload, rawSig) {
+		t.Fatal("legacy manifest struct failed to verify signed manifest without min_boot_version")
+	}
+	if err := VerifyManifestSignature(m, pubHex); err != nil {
+		t.Fatalf("VerifyManifestSignature: %v", err)
+	}
+}
+
+func TestManifestSignatureForwardCompatUnknownFields(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+
+	type futureManifest struct {
+		Version        string     `json:"version"`
+		Channel        string     `json:"channel"`
+		PublishedAt    string     `json:"published_at"`
+		MinBootVersion string     `json:"min_boot_version,omitempty"`
+		FutureField    string     `json:"future_field"`
+		FutureNested   []string   `json:"future_nested"`
+		Changelog      string     `json:"changelog"`
+		OSBundle       *AssetInfo `json:"os_bundle,omitempty"`
+		Signature      string     `json:"signature,omitempty"`
+	}
+
+	fm := futureManifest{
+		Version:        "0.15.0-beta",
+		Channel:        "beta",
+		PublishedAt:    "2026-12-25T00:00:00Z",
+		MinBootVersion: "0.2.0",
+		FutureField:    "future-value",
+		FutureNested:   []string{"a", "b"},
+		Changelog:      "Future release",
+		OSBundle: &AssetInfo{
+			Filename:  "puq-nas-os-0.15.0-beta-amd64.puqos",
+			SizeBytes: 999,
+			SHA256:    "deadbeef",
+			URL:       "https://example.invalid/os.puqos",
+		},
+	}
+	unsignedRaw, err := json.Marshal(fm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm.Signature = hex.EncodeToString(ed25519.Sign(priv, unsignedRaw))
+	signedPretty, err := json.MarshalIndent(fm, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(signedPretty)
+	}))
+	defer srv.Close()
+
+	m, _, _, err := FetchManifest(context.Background(), srv.Client(), srv.URL, "")
+	if err != nil {
+		t.Fatalf("FetchManifest: %v", err)
+	}
+	if err := VerifyManifestSignature(*m, pubHex); err != nil {
+		t.Fatalf("VerifyManifestSignature failed on manifest with unknown future fields: %v", err)
+	}
+
+	// Tampering with an unknown field in rawJSON must fail verification.
+	tampered := *m
+	tampered.rawJSON = bytes.ReplaceAll(m.rawJSON, []byte("future-value"), []byte("tampered-val"))
+	if err := VerifyManifestSignature(tampered, pubHex); err == nil {
+		t.Fatal("expected tampered unknown field to fail signature verification")
+	}
+}

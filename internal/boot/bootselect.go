@@ -231,6 +231,13 @@ func ParseExamineFull(partPath, output string) (MDMemberMeta, bool) {
 // picks the winning member cohort by highest Events (tie-break: highest RaidDevices),
 // and separates matching up-to-date partitions from stale partitions.
 func SelectBestMDMembers(disks []system.DiskInfo, partNum int, targetUUID string, examineFullFn func(part string) (string, error)) (bestParts []string, staleParts []string) {
+	bestParts, staleParts, _ = SelectBestMDMembersWithExpected(disks, partNum, targetUUID, examineFullFn)
+	return bestParts, staleParts
+}
+
+// SelectBestMDMembersWithExpected behaves like SelectBestMDMembers and also returns
+// the expected RaidDevices count from the winning superblock cohort.
+func SelectBestMDMembersWithExpected(disks []system.DiskInfo, partNum int, targetUUID string, examineFullFn func(part string) (string, error)) (bestParts []string, staleParts []string, expectedRaidDevices int) {
 	var members []MDMemberMeta
 	for _, d := range disks {
 		if d.IsBootUSB || d.ReadOnly {
@@ -248,7 +255,7 @@ func SelectBestMDMembers(disks []system.DiskInfo, partNum int, targetUUID string
 		members = append(members, meta)
 	}
 	if len(members) == 0 {
-		return nil, nil
+		return nil, nil, 0
 	}
 
 	var maxEvents uint64
@@ -269,7 +276,46 @@ func SelectBestMDMembers(disks []system.DiskInfo, partNum int, targetUUID string
 			staleParts = append(staleParts, m.PartPath)
 		}
 	}
-	return bestParts, staleParts
+	return bestParts, staleParts, bestRaidDevices
+}
+
+// WaitForSystemMDCohort polls collectDisksFn until all expected RaidDevices of targetUUID's
+// freshest superblock cohort are visible, or until timeout elapses (degraded fallback).
+// Returns immediately on the first check with zero sleep when the cohort is already complete.
+func WaitForSystemMDCohort(
+	initialDisks []system.DiskInfo,
+	partNum int,
+	targetUUID string,
+	timeout time.Duration,
+	pollInterval time.Duration,
+	collectDisksFn func() []system.DiskInfo,
+	examineFullFn func(part string) (string, error),
+) []system.DiskInfo {
+	bestParts, _, expectedRD := SelectBestMDMembersWithExpected(initialDisks, partNum, targetUUID, examineFullFn)
+	if (expectedRD > 0 && len(bestParts) >= expectedRD) || timeout <= 0 {
+		return initialDisks
+	}
+	if pollInterval <= 0 {
+		pollInterval = 250 * time.Millisecond
+	}
+
+	disks := initialDisks
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		sleepFor := pollInterval
+		if rem := time.Until(deadline); rem < sleepFor {
+			sleepFor = rem
+		}
+		if sleepFor > 0 {
+			time.Sleep(sleepFor)
+		}
+		disks = collectDisksFn()
+		bestParts, _, expectedRD = SelectBestMDMembersWithExpected(disks, partNum, targetUUID, examineFullFn)
+		if expectedRD > 0 && len(bestParts) >= expectedRD {
+			return disks
+		}
+	}
+	return disks
 }
 
 // AssembleSystemMD stops `mdDev` and assembles it from the highest-Events coherent cohort for `targetUUID`,
@@ -312,10 +358,12 @@ func AssembleSystemMD(mdDev string, partNum int, targetUUID string, readOnly boo
 // RunBootSelect discovers the primary PUQ-NAS md0 array by physical by-path order,
 // verifies boot_version compatibility, updates A/B boot.state, and hands off via kexec.
 func RunBootSelect(bootMountDir, md0Dir, currentBootVer string) error {
+	startedAt := time.Now()
+	const settleBudget = 20 * time.Second
 	var preflight system.PreflightInfo
 	var primaryUUID string
 	var foreignUUIDs []string
-	const maxAttempts = 5
+	const maxAttempts = 10
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		preflight = system.CollectPreflight()
 		if currentBootVer == "" {
@@ -337,6 +385,13 @@ func RunBootSelect(bootMountDir, md0Dir, currentBootVer string) error {
 		fmt.Printf("[PUQ-NAS Boot] Primary md0 UUID=%s selected; %d foreign system UUID(s) left untouched.\n",
 			primaryUUID, len(foreignUUIDs))
 	}
+
+	rem := settleBudget - time.Since(startedAt)
+	preflight.Disks = WaitForSystemMDCohort(
+		preflight.Disks, 1, primaryUUID, rem, 1*time.Second,
+		func() []system.DiskInfo { return system.CollectPreflight().Disks },
+		ExaminePartitionFull,
+	)
 
 	staleParts, err := AssembleSystemMD("/dev/md0", 1, primaryUUID, true, preflight.Disks)
 	if err != nil {

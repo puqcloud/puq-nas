@@ -3,6 +3,7 @@
 package update
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -43,6 +45,7 @@ type Manifest struct {
 	OSBundle       *AssetInfo `json:"os_bundle,omitempty"`
 	BootUSB        *AssetInfo `json:"boot_usb,omitempty"`
 	Signature      string     `json:"signature,omitempty"`
+	rawJSON        []byte
 }
 
 // CanonicalSignBytes returns deterministic JSON bytes of the manifest excluding Signature.
@@ -108,10 +111,79 @@ func VerifyManifestSignature(m Manifest, pubKeyHex string) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(ed25519.PublicKey(rawPub), payload, rawSig) {
-		return errors.New("manifest Ed25519 signature verification failed")
+	if ed25519.Verify(ed25519.PublicKey(rawPub), payload, rawSig) {
+		return nil
 	}
-	return nil
+	if len(m.rawJSON) > 0 {
+		if rawPayload, ok := stripSignatureFromRawJSON(m.rawJSON); ok {
+			if ed25519.Verify(ed25519.PublicKey(rawPub), rawPayload, rawSig) {
+				return nil
+			}
+		}
+	}
+	return errors.New("manifest Ed25519 signature verification failed")
+}
+
+// stripSignatureFromRawJSON reconstructs a compact JSON object from raw without the top-level
+// "signature" field while preserving original key order and any unknown future fields.
+func stripSignatureFromRawJSON(raw []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	first := true
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, false
+		}
+		if key == "signature" {
+			continue
+		}
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		keyBytes, err := json.Marshal(key)
+		if err != nil {
+			return nil, false
+		}
+		var compactVal bytes.Buffer
+		if err := json.Compact(&compactVal, val); err != nil {
+			return nil, false
+		}
+		buf.Write(keyBytes)
+		buf.WriteByte(':')
+		buf.Write(compactVal.Bytes())
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), true
 }
 
 type parsedSemVer struct {

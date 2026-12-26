@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Plus, Trash2, Cpu, HardDrive, FolderOpen, Network, Shield, Eye, EyeOff, Loader2, Activity } from 'lucide-vue-next'
+import { Plus, Trash2, Cpu, HardDrive, FolderOpen, Network, Shield, Eye, EyeOff, Activity } from 'lucide-vue-next'
+import PuqLoader from '../PuqLoader.vue'
 import VolumePickerModal from './VolumePickerModal.vue'
 import QuotaVolumeModal from './QuotaVolumeModal.vue'
 
@@ -623,7 +624,7 @@ onMounted(async () => {
         <div class="px-3.5 py-2.5 border-b flex items-center justify-between" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold flex items-center gap-1.5"><HardDrive class="w-3.5 h-3.5 text-indigo-500" /> Devices & Hardware (GPU, Input, USB, Serial, Audio/Video)</span>
           <span class="inline-flex items-center gap-1.5 text-[11px]" style="color: var(--puq-text-muted);">
-            <Loader2 v-if="devicesLoading" class="w-3.5 h-3.5 animate-spin text-sky-500" />
+            <PuqLoader variant="spinner" v-if="devicesLoading" class="w-3.5 h-3.5" />
             <span>{{ devicesLoading ? 'Scanning...' : `${hostDevices.length} detected` }}</span>
           </span>
         </div>

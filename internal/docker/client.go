@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 // EngineClient communicates with dockerd over its Unix domain socket and runs docker compose v2.
@@ -28,9 +27,10 @@ func NewEngineClient(socketPath string) *EngineClient {
 	if socketPath == "" {
 		socketPath = DefaultDockerSocket
 	}
+	// Timeout is enforced per-request via context.Context so long-running container starts never hit a global client cap.
 	return &EngineClient{
 		socketPath: socketPath,
-		httpClient: NewUnixClient(socketPath, 60*time.Second),
+		httpClient: NewUnixClient(socketPath, 0),
 	}
 }
 
@@ -338,9 +338,12 @@ func (c *EngineClient) getJSON(ctx context.Context, path string, dst any) error 
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
+	raw, rerr := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if res.StatusCode >= 400 {
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 8*1024))
 		return fmt.Errorf("docker GET %s failed (%d): %s", path, res.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(dst)
+	if rerr != nil {
+		return rerr
+	}
+	return json.Unmarshal(raw, dst)
 }

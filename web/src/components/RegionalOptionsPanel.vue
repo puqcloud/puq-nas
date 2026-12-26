@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { pushSuccess } from '../desktop/useToastStore'
 import { Check, CheckCircle2, ChevronDown, Clock, Globe, RefreshCw, Search, Server } from 'lucide-vue-next'
 import ActionButton from './ActionButton.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
@@ -128,6 +129,12 @@ const saving = ref(false)
 const syncing = ref(false)
 const err = ref<string | null>(null)
 const notice = ref<string | null>(null)
+watch(notice, (v) => {
+  if (v) {
+    pushSuccess(v, 'Regional Options')
+    notice.value = null
+  }
+})
 const status = ref<RegionalStatus | null>(null)
 const customNtpServer = ref(false)
 
@@ -419,10 +426,6 @@ onBeforeUnmount(() => {
       </div>
 
       <InlineErrorAlert :message="err" />
-      <div v-if="notice" class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-center gap-2">
-        <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-400" />
-        <span>{{ notice }}</span>
-      </div>
 
       <!-- TAB 1: TIME -->
       <div v-if="activeTab === 'time'" class="space-y-5">

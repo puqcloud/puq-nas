@@ -14,12 +14,13 @@ import {
   PackageCheck,
   Power,
   RefreshCw,
-  Server,
   ShieldCheck,
   Upload,
   Usb,
 } from 'lucide-vue-next'
 import PowerStateOverlay from '../components/PowerStateOverlay.vue'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 
 interface DiskInfo {
   name: string
@@ -365,15 +366,44 @@ async function generateKey(force: boolean) {
 
 async function copyMasterKey() {
   if (!masterKey.value) return
+  const text = masterKey.value.passphrase
+  let copied = false
   try {
-    await navigator.clipboard.writeText(masterKey.value.passphrase)
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      copied = true
+    }
+  } catch {
+    // Fall back to execCommand below for HTTP or restricted clipboard contexts.
+  }
+  if (!copied) {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    try {
+      ta.focus()
+      ta.select()
+      ta.setSelectionRange(0, text.length)
+      copied = document.execCommand('copy')
+    } catch {
+      copied = false
+    } finally {
+      document.body.removeChild(ta)
+    }
+  }
+  if (copied) {
+    actionError.value = null
     copiedKey.value = true
     window.setTimeout(() => {
       copiedKey.value = false
     }, 2000)
-  } catch {
-    actionError.value = 'Clipboard copy unavailable over non-HTTPS origin; use Download Key instead'
+    return
   }
+  actionError.value = 'Clipboard copy unavailable in this browser context; use Download Key instead'
 }
 
 function onFileChange(evt: Event) {
@@ -582,13 +612,12 @@ onBeforeUnmount(() => {
   <main class="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
     <div class="mx-auto max-w-6xl space-y-6">
       <header class="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-6">
-        <div class="flex items-center gap-3.5">
-          <div class="rounded-xl bg-sky-500/15 p-3 text-sky-400">
-            <Server class="h-7 w-7" />
-          </div>
+        <div class="flex items-center gap-4">
+          <PuqLogo variant="lockup" surface="dark" class="h-11" />
+          <div class="hidden sm:block h-8 w-px bg-slate-800" />
           <div>
-            <h1 class="text-xl font-semibold tracking-tight">PUQ-NAS Network Installer</h1>
-            <p class="text-sm text-slate-400">PUQ Software Storage Appliance &middot; Read-Only Boot USB Environment</p>
+            <h1 class="text-lg font-semibold tracking-tight">Network Installer</h1>
+            <p class="text-xs text-slate-400">PUQ Software Storage Appliance &middot; Read-Only Boot USB Environment</p>
           </div>
         </div>
         <div class="flex items-center gap-3">
@@ -604,11 +633,21 @@ onBeforeUnmount(() => {
             :disabled="loading"
             @click="loadAll"
           >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
+            <PuqLoader v-if="loading" variant="spinner" class="h-3.5 w-3.5" />
+            <RefreshCw v-else class="h-3.5 w-3.5" />
             Refresh
           </button>
         </div>
       </header>
+
+      <div
+        v-if="loading && !preflight"
+        class="rounded-2xl border border-slate-800 bg-slate-900/70 p-10 text-center space-y-4"
+      >
+        <PuqLoader variant="float" class="h-16 w-16 mx-auto" />
+        <div class="text-sm font-medium text-slate-200">Scanning hardware, disks, RAID arrays, and network interfaces...</div>
+        <div class="text-xs text-slate-400">Preparing PUQ-NAS Network Installer preflight report</div>
+      </div>
 
       <div
         v-if="preflight?.existing_arrays?.length"
@@ -895,15 +934,17 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               @click="uploadBundle"
             >
-              <Upload class="h-3.5 w-3.5" />
+              <PuqLoader v-if="uploading" variant="spinner" class="h-3.5 w-3.5" />
+              <Upload v-else class="h-3.5 w-3.5" />
               {{ uploading ? (uploadVerifying ? 'Verifying SHA-256...' : `Uploading ${uploadPercent}%...`) : 'Upload & Verify' }}
             </button>
           </div>
 
           <div v-if="uploading" class="space-y-1.5 rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-medium text-sky-300">
-                {{ uploadVerifying ? 'Verifying SHA-256 &amp; bundle integrity on server...' : 'Uploading OS bundle to server...' }}
+              <span class="inline-flex items-center gap-2 font-medium text-sky-300">
+                <PuqLoader :variant="uploadVerifying ? 'chase' : 'wave'" class="h-6 w-6" />
+                <span>{{ uploadVerifying ? 'Verifying SHA-256 &amp; bundle integrity on server...' : 'Uploading OS bundle to server...' }}</span>
               </span>
               <span class="font-mono text-slate-300">
                 {{ uploadPercent }}% &middot; {{ (uploadLoadedBytes / (1024 * 1024)).toFixed(1) }} / {{ (uploadTotalBytes / (1024 * 1024)).toFixed(1) }} MiB
@@ -960,7 +1001,8 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               @click="loadOnlineManifest"
             >
-              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': onlineManifestLoading }" />
+              <PuqLoader v-if="onlineManifestLoading" variant="spinner" class="h-3.5 w-3.5" />
+              <RefreshCw v-else class="h-3 w-3" />
               Check GitHub
             </button>
           </div>
@@ -1066,9 +1108,12 @@ onBeforeUnmount(() => {
 
       <section v-if="preflight" class="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-200">4. Execute Installation</h2>
-            <p class="text-xs text-slate-400 mt-0.5">{{ status.current_step }}</p>
+          <div class="flex items-center gap-3">
+            <PuqLoader v-if="status.state === 'running'" variant="wave" class="h-8 w-8" />
+            <div>
+              <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-200">4. Execute Installation</h2>
+              <p class="text-xs text-slate-400 mt-0.5">{{ status.current_step }}</p>
+            </div>
           </div>
           <button
             v-if="status.state !== 'completed'"
@@ -1077,7 +1122,8 @@ onBeforeUnmount(() => {
             class="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
             @click="startInstall"
           >
-            <ShieldCheck class="h-4 w-4" />
+            <PuqLoader v-if="status.state === 'running'" variant="spinner" class="h-4 w-4" />
+            <ShieldCheck v-else class="h-4 w-4" />
             {{ status.state === 'running' ? 'Installing...' : 'Format Disks & Install PUQ-NAS' }}
           </button>
         </div>
@@ -1096,7 +1142,10 @@ onBeforeUnmount(() => {
             class="space-y-1 rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-xs"
           >
             <div class="flex items-center justify-between text-sky-300">
-              <span>Downloading OS bundle from GitHub Releases...</span>
+              <span class="inline-flex items-center gap-2">
+                <PuqLoader variant="wave" class="h-5 w-5" />
+                <span>Downloading OS bundle from GitHub Releases...</span>
+              </span>
               <span class="font-mono">
                 {{ status.download_percent ?? 0 }}% &middot;
                 {{ ((status.download_bytes ?? 0) / (1024 * 1024)).toFixed(1) }} / {{ ((status.download_total ?? 0) / (1024 * 1024)).toFixed(1) }} MiB
@@ -1145,7 +1194,8 @@ onBeforeUnmount(() => {
               class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
               @click="triggerReboot"
             >
-              <Power class="h-3.5 w-3.5" />
+              <PuqLoader v-if="rebooting" variant="spinner" class="h-3.5 w-3.5" />
+              <Power v-else class="h-3.5 w-3.5" />
               {{ rebooting ? 'Rebooting...' : 'Reboot Server' }}
             </button>
           </div>
@@ -1181,8 +1231,8 @@ onBeforeUnmount(() => {
       </section>
 
       <footer class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/50 px-6 py-4 text-xs text-slate-400">
-        <div class="flex items-center gap-2">
-          <ShieldCheck class="h-4 w-4 text-emerald-400" />
+        <div class="flex items-center gap-2.5">
+          <PuqLogo variant="cube" class="h-5 w-5" />
           <span>PUQ-NAS Network Installer &middot; 12 GiB RAID1 + Mandatory LUKS2 Vault</span>
         </div>
         <span>GPL-3.0-or-later</span>

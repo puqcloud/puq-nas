@@ -78,6 +78,7 @@ func FetchManifest(ctx context.Context, client *http.Client, manifestURL, etag s
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, "", false, fmt.Errorf("parse manifest JSON: %w", err)
 	}
+	m.rawJSON = append([]byte(nil), raw...)
 	if strings.TrimSpace(m.Version) == "" {
 		return nil, "", false, errors.New("manifest version is empty")
 	}

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Loader2, PowerOff, RefreshCw } from 'lucide-vue-next'
+import { PowerOff, RefreshCw } from 'lucide-vue-next'
+import PuqLogo from './PuqLogo.vue'
+import PuqLoader from './PuqLoader.vue'
 
 const props = defineProps<{
   mode: 'restarting' | 'reconnecting' | 'shutting_down' | 'powered_off'
@@ -26,11 +28,16 @@ const formattedCountdown = computed(() => {
     class="fixed inset-0 z-[100] flex flex-col items-center justify-center puq-reboot-wave text-white p-6 text-center select-none"
   >
     <div class="max-w-md space-y-5">
-      <div v-if="mode === 'restarting'" class="text-6xl font-light tracking-wider tabular-nums">
-        {{ formattedCountdown }}
+      <PuqLogo variant="lockup" surface="dark" class="h-12 mx-auto" />
+
+      <div v-if="mode === 'restarting'" class="flex flex-col items-center gap-2">
+        <PuqLoader variant="float" class="h-16 w-16" />
+        <div class="text-6xl font-light tracking-wider tabular-nums">
+          {{ formattedCountdown }}
+        </div>
       </div>
       <div v-else class="flex items-center justify-center">
-        <Loader2 class="h-12 w-12 animate-spin text-white/95" />
+        <PuqLoader variant="float" class="h-16 w-16" />
       </div>
 
       <h1 class="text-2xl font-semibold tracking-tight">
@@ -46,7 +53,7 @@ const formattedCountdown = computed(() => {
       </p>
 
       <div class="inline-flex items-center gap-2 rounded-full bg-white/15 px-4 py-1.5 text-xs font-mono text-white/95 backdrop-blur-sm">
-        <Loader2 class="h-3.5 w-3.5 animate-spin" />
+        <PuqLoader variant="spinner" class="h-4 w-4" />
         <span>{{ statusNote }}</span>
       </div>
     </div>
@@ -61,9 +68,8 @@ const formattedCountdown = computed(() => {
       class="w-full max-w-sm rounded-2xl border p-7 text-center shadow-2xl space-y-4"
       style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
     >
-      <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#e8f3ff] text-[#0077e6]">
-        <Loader2 class="h-6 w-6 animate-spin" />
-      </div>
+      <PuqLogo variant="lockup" surface="auto" class="h-10 mx-auto" />
+      <PuqLoader variant="float" class="h-14 w-14 mx-auto" />
       <h2 class="text-base font-semibold">{{ hostname }} will soon power off.</h2>
       <p class="text-xs" style="color: var(--puq-text-muted);">{{ statusNote }}</p>
     </div>
@@ -78,6 +84,7 @@ const formattedCountdown = computed(() => {
       class="w-full max-w-md rounded-2xl border p-8 text-center shadow-2xl space-y-5"
       style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
     >
+      <PuqLogo variant="lockup" surface="auto" class="h-10 mx-auto" />
       <div class="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-rose-500/15 text-rose-600">
         <PowerOff class="h-7 w-7" />
       </div>

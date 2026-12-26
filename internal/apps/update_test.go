@@ -5,10 +5,17 @@ package apps
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/puqcloud/puq-nas/internal/svc"
 )
 
 func TestCompareAppVersionsAndImportance(t *testing.T) {
@@ -184,4 +191,125 @@ func TestCatalogEULAUpdateAndScheduledAutoUpdate(t *testing.T) {
 
 func writeSysTestVault(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNotFound)
+}
+
+func TestCancelOperationAndEmailNotificationChannels(t *testing.T) {
+	mgr := NewManager("", "", "", t.TempDir(), "")
+	mgr.startOpProgress("cancel-demo", "Cancel Demo", "install", 6, "pulling_images", "Downloading image...")
+	opCtx, cancelFn := mgr.beginCancellableOp(context.Background(), "cancel-demo")
+	defer cancelFn()
+
+	op, err := mgr.CancelOperation("cancel-demo")
+	if err != nil {
+		t.Fatalf("CancelOperation: %v", err)
+	}
+	if op.State != "cancelled" || op.CanCancel {
+		t.Fatalf("expected cancelled state and CanCancel=false, got %+v", op)
+	}
+	select {
+	case <-opCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected opCtx to be cancelled")
+	}
+
+	// Verify RunScheduledAutoUpdate sends notify_email=true, notify_desktop=false to /internal/v1/notifications.
+	sockPath := filepath.Join(t.TempDir(), "storage.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var mu sync.Mutex
+	var captured struct {
+		Title string            `json:"title"`
+		Event string            `json:"event"`
+		Meta  map[string]string `json:"meta"`
+	}
+	gotCh := make(chan struct{}, 1)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/internal/v1/notifications" {
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				_ = json.Unmarshal(raw, &captured)
+				mu.Unlock()
+				select {
+				case gotCh <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	idxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(RemoteCatalogIndex{
+			SchemaVersion: "1.0",
+			Repository:    RemoteCatalogRepository{ID: "official", Name: "Official"},
+			Apps: []RemoteCatalogEntry{{
+				ID: "mail-demo",
+				Manifest: AppManifest{
+					SchemaVersion:    "1.0",
+					ID:               "mail-demo",
+					Name:             "Mail Demo",
+					Version:          "2.0.0",
+					MinPUQNASVersion: "0.10.0-dev",
+					Developer:        "PUQcloud",
+					Category:         "Utilities",
+					Description:      "Demo",
+					PrimaryService:   "app",
+					ExecutionMode:    "shared-personal",
+					Windows:          []WindowSpec{{ID: "main", Title: "Main", Path: "/", Role: "user"}},
+				},
+				Compose: ComposeDefinition{Services: map[string]ComposeService{"app": {Image: "example/mail-demo:2.0.0"}}},
+			}},
+		})
+	}))
+	defer idxSrv.Close()
+
+	mgr2 := NewManager("", sockPath, "", t.TempDir(), "")
+	mgr2.storageHTTP = svc.NewUnixHTTPClient(sockPath, 3*time.Second)
+	mgr2.SetOfficialCatalogURL(idxSrv.URL)
+	mgr2.mu.Lock()
+	mgr2.installed["mail-demo"] = &InstalledApp{
+		ID:      "mail-demo",
+		Name:    "Mail Demo",
+		Version: "1.0.0",
+		Status:  "running",
+		Manifest: AppManifest{
+			SchemaVersion: "1.0",
+			ID:            "mail-demo",
+			Name:          "Mail Demo",
+			Version:       "1.0.0",
+			Developer:     "PUQcloud",
+			Category:      "Utilities",
+			PrimaryService: "app",
+			ExecutionMode: "shared-personal",
+			Windows:       []WindowSpec{{ID: "main", Title: "Main", Path: "/", Role: "user"}},
+		},
+	}
+	mgr2.cfg.SettingsInitialized = true
+	mgr2.cfg.AutoUpdateEnabled = false
+	mgr2.cfg.NotifyDesktop = false
+	mgr2.cfg.NotifyEmail = true
+	mgr2.mu.Unlock()
+
+	if _, err := mgr2.RunScheduledAutoUpdate(context.Background()); err != nil {
+		t.Fatalf("RunScheduledAutoUpdate: %v", err)
+	}
+	select {
+	case <-gotCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for notification request")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if captured.Event != "apps-updates-available" || captured.Meta["notify_email"] != "true" || captured.Meta["notify_desktop"] != "false" {
+		t.Fatalf("unexpected notification payload: %+v", captured)
+	}
 }

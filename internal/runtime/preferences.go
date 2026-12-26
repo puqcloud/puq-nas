@@ -21,12 +21,13 @@ var validDesktopAppIDs = map[string]bool{
 	"storage-manager":   true,
 	"resource-monitor":  true,
 	"file-manager":      true,
-	"app-center":        true,
-	"container-manager": true,
-	"log-center":        true,
+	"app-center":              true,
+	"container-manager":       true,
+	"virtual-machine-manager": true,
+	"log-center":              true,
 }
 
-var defaultWidgetKeys = []string{"users", "storage", "health", "resources"}
+var defaultWidgetKeys = []string{"users", "storage", "health", "resources", "thermal"}
 
 // DesktopShortcut records an application shortcut placement on the desktop grid.
 type DesktopShortcut struct {

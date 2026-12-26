@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
-import { ArrowLeft, ArrowRight, Loader2, ShieldAlert, User } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, ShieldAlert, User } from 'lucide-vue-next'
 import type { RuntimeState } from '../desktop/types'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
+import PuqLogo from '../components/PuqLogo.vue'
+import PuqLoader from '../components/PuqLoader.vue'
 import { normalizeTotpCode } from '../utils/validation'
 
 const props = defineProps<{ state: RuntimeState }>()
@@ -104,12 +106,13 @@ async function submitLogin() {
       <WindowLoaderOverlay :loading="loading" label="Signing in..." />
 
       <div class="p-8 space-y-6">
-        <div class="space-y-1">
-          <div class="text-sm font-semibold tracking-tight text-[#0077e6]">
-            {{ props.state.hostname }}
-          </div>
-          <div class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
-            v{{ props.state.os_version }} &middot; {{ props.state.running_slot }}
+        <div class="space-y-3">
+          <PuqLogo variant="lockup" surface="auto" class="h-10" />
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-semibold tracking-tight text-[#0077e6]">{{ props.state.hostname }}</span>
+            <span class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
+              v{{ props.state.os_version }} &middot; {{ props.state.running_slot }}
+            </span>
           </div>
         </div>
 
@@ -120,7 +123,7 @@ async function submitLogin() {
           class="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
           style="background-color: var(--puq-accent-soft); border-color: rgba(0, 119, 230, 0.35); color: var(--puq-text);"
         >
-          <Loader2 class="h-4 w-4 shrink-0 animate-spin text-[#0077e6] mt-0.5" />
+          <PuqLoader variant="wave" class="h-6 w-6 mt-0.5" />
           <div class="min-w-0">
             <div class="font-semibold text-[#0077e6]">System services are starting up...</div>
             <div class="text-[11px]" style="color: var(--puq-text-muted);">
@@ -238,7 +241,7 @@ async function submitLogin() {
               title="Sign In"
               class="-mr-12 flex h-12 w-12 items-center justify-center rounded-full bg-[#0077e6] text-white shadow-lg hover:bg-[#0066cc] disabled:opacity-60 transition cursor-pointer"
             >
-              <Loader2 v-if="loading" class="h-5 w-5 animate-spin" />
+              <PuqLoader v-if="loading" variant="spinner" class="h-5 w-5" />
               <ArrowRight v-else class="h-5 w-5" />
             </button>
           </div>

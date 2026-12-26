@@ -17,6 +17,7 @@ import (
 
 	"github.com/puqcloud/puq-nas/internal/api"
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/fbsplash"
 	"github.com/puqcloud/puq-nas/internal/system"
 	"github.com/puqcloud/puq-nas/internal/version"
 	"github.com/puqcloud/puq-nas/internal/webui"
@@ -43,6 +44,8 @@ func main() {
 	case "recovery":
 		mountPrimaryMD0ForRecovery("/mnt/md0")
 		runWebMode(*addr, "recovery")
+	case "fb-splash":
+		_ = fbsplash.RenderDefault()
 	default:
 		log.Fatalf("unknown mode %q: expected 'install', 'boot-select', or 'recovery'", *mode)
 	}

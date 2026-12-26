@@ -45,13 +45,11 @@ func main() {
 
 	go func() {
 		defer srv.SetStartupStatus(false, "")
-		backoff := 2 * time.Second
 		lastErrMsg := ""
 		attempt := 0
 		for bootCtx.Err() == nil && !mgr.IsShuttingDown() {
 			if mgr.EngineStatus(bootCtx).State == "running" {
 				srv.SetStartupStatus(false, "")
-				backoff = 2 * time.Second
 				lastErrMsg = ""
 				attempt = 0
 				select {
@@ -62,13 +60,39 @@ func main() {
 				continue
 			}
 
+			ready, detachedOrNoStorage, waitReason := mgr.AreDockerPrerequisitesReady(bootCtx)
+			if bootCtx.Err() != nil || mgr.IsShuttingDown() {
+				return
+			}
+			if detachedOrNoStorage {
+				srv.SetStartupStatus(false, "")
+				select {
+				case <-bootCtx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
+			if !ready {
+				if waitReason == "" {
+					waitReason = "Waiting for storage & network before starting Docker Engine..."
+				}
+				srv.SetStartupStatus(true, waitReason)
+				select {
+				case <-bootCtx.Done():
+					return
+				case <-time.After(400 * time.Millisecond):
+				}
+				continue
+			}
+
+			srv.SetStartupStatus(true, "Starting Docker Engine & PUQ Applications...")
 			err := mgr.Bootstrap(bootCtx)
 			if bootCtx.Err() != nil || mgr.IsShuttingDown() {
 				return
 			}
 			if err == nil {
 				srv.SetStartupStatus(false, "")
-				backoff = 2 * time.Second
 				lastErrMsg = ""
 				attempt = 0
 				continue
@@ -80,21 +104,13 @@ func main() {
 				lastErrMsg = errMsg
 			}
 			attempt++
-			if attempt >= 2 {
-				// After initial transient retries, do not hold the global startup banner indefinitely,
-				// while continuing background supervision until storage is ready.
+			if mgr.EngineStatus(bootCtx).State == "error" && attempt >= 2 {
 				srv.SetStartupStatus(false, "")
 			}
 			select {
 			case <-bootCtx.Done():
 				return
-			case <-time.After(backoff):
-			}
-			if backoff < 10*time.Second {
-				backoff *= 2
-				if backoff > 10*time.Second {
-					backoff = 10 * time.Second
-				}
+			case <-time.After(1 * time.Second):
 			}
 		}
 	}()

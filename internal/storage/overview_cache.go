@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -298,6 +299,26 @@ func (m *Manager) OverviewCached(ctx context.Context) (StorageOverview, error) {
 		return out, nil
 	}
 
+	// Non-blocking stale-while-revalidate when a recent cached snapshot (< 30s) exists,
+	// so UI polling never stalls or flashes "Storage subsystem is busy" banners.
+	if cached != nil && !cachedAt.IsZero() && time.Since(cachedAt) <= 30*time.Second {
+		_ = m.triggerOverviewRefresh()
+		out := cloneStorageOverview(cached)
+		if lastErr != "" {
+			out.CollectorLastError = lastErr
+			out.Stale = true
+			out.Degraded = true
+			out.StaleWarning = "Storage collector encountered an error; showing latest cached snapshot."
+		} else {
+			out.Stale = false
+			out.Degraded = false
+			out.StaleWarning = ""
+		}
+		m.overlayAlwaysFreshState(&out)
+		out.SnapshotAgeMs = time.Since(cachedAt).Milliseconds()
+		return out, nil
+	}
+
 	waitCh := m.triggerOverviewRefresh()
 	waitBudget := 1500 * time.Millisecond
 	if cached != nil {
@@ -345,16 +366,24 @@ func (m *Manager) OverviewCached(ctx context.Context) (StorageOverview, error) {
 
 	if cached != nil {
 		out := cloneStorageOverview(cached)
-		out.Degraded = true
-		out.Stale = true
-		out.StaleWarning = "Storage subsystem is busy; showing latest cached snapshot while background scan finishes."
+		age := time.Duration(0)
+		if !cachedAt.IsZero() {
+			age = time.Since(cachedAt)
+			out.SnapshotAgeMs = age.Milliseconds()
+		}
+		if cachedAt.IsZero() || age > 45*time.Second || lastErr != "" {
+			out.Degraded = true
+			out.Stale = true
+			out.StaleWarning = "Storage subsystem is busy; showing latest cached snapshot while background scan finishes."
+		} else {
+			out.Degraded = false
+			out.Stale = false
+			out.StaleWarning = ""
+		}
 		if lastErr != "" {
 			out.CollectorLastError = lastErr
 		}
 		m.overlayAlwaysFreshState(&out)
-		if !cachedAt.IsZero() {
-			out.SnapshotAgeMs = time.Since(cachedAt).Milliseconds()
-		}
 		return out, nil
 	}
 
@@ -410,10 +439,18 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		}
 		for i := range ov.Arrays {
 			if la, ok := byName[ov.Arrays[i].Name]; ok {
-				ov.Arrays[i].State = la.State
-				ov.Arrays[i].SyncStatus = la.SyncStatus
-				ov.Arrays[i].Members = la.Members
+				ov.Arrays[i] = la
 			}
+		}
+	}
+
+	byDev := make(map[string]system.DiskInfo, len(ov.Disks))
+	deactivated := make(map[string]string)
+	for _, d := range ov.Disks {
+		byDev[d.DevPath] = d.DiskInfo
+		if d.Status == "Deactivated" {
+			key := diskDeactivatedKey(d.DiskInfo)
+			deactivated[key] = d.AllocationRole
 		}
 	}
 
@@ -430,11 +467,15 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 	sysSyncJob, _ := m.resolveSystemSyncJobLocked(mdProg)
 	ov.SystemSyncJob = sysSyncJob
 
+	needCacheRefresh := false
 	for i := range ov.SSDCaches {
 		if job := m.jobs["cache:"+ov.SSDCaches[i].ID]; job != nil && job.Busy {
 			cp := *job
 			ov.SSDCaches[i].ActiveJob = &cp
 			ov.SSDCaches[i].State = jobDisplayState(&cp)
+		} else if ov.SSDCaches[i].ActiveJob != nil && ov.SSDCaches[i].ActiveJob.Busy {
+			ov.SSDCaches[i].ActiveJob = nil
+			needCacheRefresh = true
 		}
 	}
 
@@ -445,24 +486,82 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		} else {
 			p.ActiveJob = nil
 		}
-		for _, cv := range ov.SSDCaches {
-			if cv.PoolID == p.ID && cv.ActiveJob != nil && cv.ActiveJob.Busy && p.ActiveJob == nil {
-				cp := *cv.ActiveJob
-				p.ActiveJob = &cp
-				break
-			}
+
+		hSt, hSum, insuff, unassignedMissing, degDrives, rebDrives, remTol, canRep, minRepBytes := evaluatePoolHealthViewFull(p.PoolRecord, ov.Arrays, byDev, p.ActiveJob, deactivated)
+		p.HealthStatus = hSt
+		p.HealthSummary = hSum
+		p.InsufficientDrives = insuff
+		p.UnassignedMissingDrives = unassignedMissing
+		p.DegradedDrives = degDrives
+		p.RebuildingDrives = rebDrives
+		p.RemainingTolerance = remTol
+		p.CanRepair = canRep
+		p.MinRepairDiskBytes = minRepBytes
+		p.MissingDriveSlots = unassignedMissing
+		if unassignedMissing <= 0 {
+			p.DisconnectedDisks = []string{}
+		} else if len(p.DisconnectedDisks) > unassignedMissing {
+			p.DisconnectedDisks = p.DisconnectedDisks[:unassignedMissing]
 		}
-		for _, layer := range p.Layers {
-			if layer.MDDev == "" {
+
+		for _, cv := range ov.SSDCaches {
+			if cv.PoolID != p.ID {
 				continue
 			}
-			if la, ok := byName[filepath.Base(layer.MDDev)]; ok && strings.Contains(la.SyncStatus, "_") {
-				if p.HealthStatus == "" || p.HealthStatus == "healthy" || p.HealthStatus == "warning" {
+			if cv.Status == "Locked" && cv.MissingSlots == 0 {
+				continue
+			}
+			cacheJobBusy := cv.ActiveJob != nil && cv.ActiveJob.Busy
+			cacheResyncing := cv.Status == "Resyncing" && cv.MissingSlots == 0
+			cacheBroken := cv.MissingSlots > 0 || (cv.Status != "Healthy" && cv.Status != "Saving cached data" && !cacheResyncing)
+			if !cacheBroken && !cacheJobBusy && !cacheResyncing {
+				continue
+			}
+			effectiveMissing := cv.MissingSlots
+			if cacheJobBusy && cv.ActiveJob.Operation == "repair" && effectiveMissing > 0 {
+				effectiveMissing--
+			}
+			cacheFullRepair := (cacheResyncing || cacheJobBusy) && effectiveMissing == 0 && cv.Status != "Inactive" && cv.Status != "Offline" && cv.Status != "Crashed"
+			if cacheFullRepair {
+				if p.HealthStatus == "healthy" || p.HealthStatus == "warning" {
+					p.HealthStatus = "syncing"
+				}
+			} else {
+				if p.HealthStatus == "healthy" || p.HealthStatus == "warning" || p.HealthStatus == "syncing" {
 					p.HealthStatus = "degraded"
 				}
+				miss := effectiveMissing
+				if miss <= 0 {
+					miss = 1
+				}
+				p.UnassignedMissingDrives += miss
+			}
+			desc := fmt.Sprintf("SSD Cache Group is %s", cv.Status)
+			if cv.MissingSlots > 0 {
+				desc += fmt.Sprintf(" (%d missing SSD slot(s))", cv.MissingSlots)
+			}
+			if cv.Message != "" {
+				desc += " — " + cv.Message
+			}
+			if p.HealthSummary == "" {
+				p.HealthSummary = desc
+			} else if !strings.Contains(p.HealthSummary, desc) {
+				p.HealthSummary = desc + "; " + p.HealthSummary
+			}
+			if p.ActiveJob == nil && cacheJobBusy {
+				cp := *cv.ActiveJob
+				p.ActiveJob = &cp
 			}
 		}
 		p.State = poolDisplayState(p.HealthStatus, p.ActiveJob)
+		if p.HealthStatus == "healthy" && (p.ActiveJob == nil || !p.ActiveJob.Busy) {
+			expBytes := computePoolExpandableBytes(p.PoolRecord, byDev)
+			p.ExpandableBytes = expBytes
+			p.CanExpandCapacity = expBytes >= MinSliceBytes
+		} else {
+			p.ExpandableBytes = 0
+			p.CanExpandCapacity = false
+		}
 	}
 
 	poolByID := make(map[string]PoolView, len(ov.Pools))
@@ -495,6 +594,10 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		v.State = volumeDisplayState(*v)
 	}
 	m.mu.Unlock()
+	if needCacheRefresh {
+		m.InvalidateSSDCacheTelemetry()
+		_ = m.triggerOverviewRefresh()
+	}
 
 	sysSyncBusy := sysSyncJob != nil && sysSyncJob.Busy
 	ov.HealthStatus, ov.HealthSummary = evaluateStorageHealth(ov.Arrays, ov.Pools, ov.Volumes, ov.UnsyncedSystemDisks, sysSyncBusy)
@@ -522,7 +625,7 @@ func (m *Manager) scheduleReconcileSave() {
 			changed = m.reconcileCacheDevices(latest, sysInfo.Disks) || changed
 			changed = resolveHotSpareRecords(latest, sysInfo.Disks) || changed
 			changed = reconcileHotSpares(latest, sysInfo.Disks) || changed
-			changed = reconcileDeactivatedDisks(latest, sysInfo.Disks) || changed
+			changed = pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, sysInfo.Arrays) || changed
 
 			byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
 			for _, d := range sysInfo.Disks {
