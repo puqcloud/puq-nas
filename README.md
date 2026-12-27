@@ -2,15 +2,15 @@
 
 # PUQ-NAS
 
-[![Release](https://img.shields.io/github/v/release/puqcloud/puq-nas?include_prereleases&label=Release&color=0077e6)](https://github.com/puqcloud/puq-nas/releases/latest)
-[![Boot USB](https://img.shields.io/badge/Boot%20USB-v0.3.0-0ea5e9.svg)](https://github.com/puqcloud/puq-nas/releases/latest)
-[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
-[![OS: Debian 13 Trixie](https://img.shields.io/badge/OS-Debian%2013%20Trixie%20%7C%20linux%2Famd64-A81D33.svg?logo=debian&logoColor=white)](https://www.debian.org/)
-[![Backend: Go 1.23 stdlib](https://img.shields.io/badge/Backend-Go%201.23%20(stdlib--only)-00ADD8.svg?logo=go&logoColor=white)](https://go.dev/)
-[![Frontend: Vue 3 + TypeScript](https://img.shields.io/badge/Web%20Desktop-Vue%203%20%2B%20TypeScript%20%2B%20Tailwind-4FC08D.svg?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
-[![Storage: LUKS2 + Btrfs](https://img.shields.io/badge/Storage-LUKS2%20%2B%20Btrfs%20%2B%20Hybrid%20RAID-10B981.svg?logo=linux&logoColor=white)](https://btrfs.readthedocs.io/)
-[![PUQ Apps SDK](https://img.shields.io/badge/PUQ%20Apps%20SDK-puq--nas--apps-2496ED.svg?logo=docker&logoColor=white)](https://github.com/puqcloud/puq-nas-apps)
-[![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-00457C.svg?logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=2XZA9R384M7R6)
+[![Release](./assets/badges/release.svg)](https://github.com/puqcloud/puq-nas/releases/latest)
+[![Boot USB](./assets/badges/boot-usb.svg)](https://github.com/puqcloud/puq-nas/releases/latest)
+[![License: GPLv3](./assets/badges/license.svg)](./LICENSE)
+[![OS: Debian 13 Trixie](./assets/badges/os.svg)](https://www.debian.org/)
+[![Backend: Go 1.23 stdlib](./assets/badges/backend.svg)](https://go.dev/)
+[![Frontend: Vue 3 + TypeScript](./assets/badges/frontend.svg)](https://vuejs.org/)
+[![Storage: LUKS2 + Btrfs](./assets/badges/storage.svg)](https://btrfs.readthedocs.io/)
+[![PUQ Apps SDK](./assets/badges/sdk.svg)](https://github.com/puqcloud/puq-nas-apps)
+[![Donate via PayPal](./assets/badges/donate-paypal.svg)](https://www.paypal.com/donate/?hosted_button_id=2XZA9R384M7R6)
 
 **PUQ-NAS** is an open-source, security-first, read-only Debian-based Network Attached Storage (NAS) operating system developed by **PUQ Software** ([puqsoftware.com](https://puqsoftware.com/)).
 
@@ -229,7 +229,7 @@ make flash-usb USB=/dev/sdX
 
 If you find **PUQ-NAS** useful for your homelab, server, or infrastructure, consider supporting ongoing development:
 
-[![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-00457C.svg?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=2XZA9R384M7R6)
+[![Donate via PayPal](./assets/badges/donate-paypal-lg.svg)](https://www.paypal.com/donate/?hosted_button_id=2XZA9R384M7R6)
 
 - **Developer:** **PUQ Software** ([puqsoftware.com](https://puqsoftware.com/)) — Ruslan Polovyi
 - **Core OS Repository:** <https://github.com/puqcloud/puq-nas>
