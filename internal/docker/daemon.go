@@ -628,11 +628,14 @@ func (m *DaemonManager) Stop(ctx context.Context) error {
 	m.mu.Lock()
 	dd := m.dockerdCmd
 	cd := m.containerdCmd
+	prevDataRoot := m.dataRoot
+	runDir := m.runDir
 	m.dockerdCmd = nil
 	m.containerdCmd = nil
 	m.dockerdExitCh = nil
 	m.state = "stopped"
 	m.phase = ""
+	m.dataRoot = ""
 	m.startedAt = time.Time{}
 	m.startingAt = time.Time{}
 	m.cachedVersion = ""
@@ -641,8 +644,71 @@ func (m *DaemonManager) Stop(ctx context.Context) error {
 
 	terminateCmd(ctx, dd, 45*time.Second)
 	terminateCmd(ctx, cd, 10*time.Second)
+	if prevDataRoot == "" && runDir != "" {
+		prevDataRoot = readDaemonJSONDataRoot(filepath.Join(runDir, "daemon.json"))
+	}
+	unmountDockerSubmounts(prevDataRoot, runDir)
 	_ = os.Remove("/run/docker.sock")
 	return nil
+}
+
+func unmountDockerSubmounts(dataRoot, runDir string) {
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return
+	}
+	var prefixes []string
+	if cleanDataRoot := filepath.Clean(strings.TrimSpace(dataRoot)); cleanDataRoot != "" && cleanDataRoot != "/" {
+		subvolRoot := filepath.Dir(cleanDataRoot)
+		if filepath.Base(subvolRoot) == "@puq-docker" {
+			prefixes = append(prefixes, subvolRoot)
+		} else {
+			prefixes = append(prefixes, cleanDataRoot)
+		}
+	}
+	if cleanRunDir := filepath.Clean(strings.TrimSpace(runDir)); cleanRunDir != "" && cleanRunDir != "/" {
+		prefixes = append(prefixes, cleanRunDir)
+	}
+	if len(prefixes) == 0 {
+		return
+	}
+	var targets []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		mnt := filepath.Clean(fields[1])
+		for _, pfx := range prefixes {
+			if mnt == pfx || strings.HasPrefix(mnt, pfx+"/") {
+				targets = append(targets, mnt)
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	for i := 0; i < len(targets); i++ {
+		for j := i + 1; j < len(targets); j++ {
+			if len(targets[j]) > len(targets[i]) || (len(targets[j]) == len(targets[i]) && targets[j] > targets[i]) {
+				targets[i], targets[j] = targets[j], targets[i]
+			}
+		}
+	}
+	for _, mnt := range targets {
+		unmounted := false
+		for attempt := 0; attempt < 4; attempt++ {
+			if exec.Command("umount", mnt).Run() == nil {
+				unmounted = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !unmounted {
+			_ = exec.Command("umount", "-l", mnt).Run()
+		}
+	}
 }
 
 func (m *DaemonManager) failStart(err error) error {

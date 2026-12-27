@@ -239,4 +239,88 @@ func TestCacheDirtyHealthyLockedAndResyncing(t *testing.T) {
 	if stSync.Status != "Resyncing" || stSync.State != StateSyncing {
 		t.Fatalf("expected Resyncing with 0 missing slots to map to StateSyncing, got status=%q state=%q", stSync.Status, stSync.State)
 	}
+
+	stBusy := m.finalizeCacheStatus(&SSDCacheStatus{
+		SSDCacheRecord: SSDCacheRecord{ID: "c1", ExpectedDisks: 2},
+		Status:         "Busy",
+		MissingSlots:   0,
+		Message:        "LVM busy (Creating SSD Cache)",
+	})
+	if stBusy.State == StateDegraded || stBusy.State != StateSynchronizing {
+		t.Fatalf("expected Busy with 0 missing slots to map to StateSynchronizing (not degraded), got state=%q", stBusy.State)
+	}
+}
+
+func TestComputeSSDCacheChunkSizeKiB(t *testing.T) {
+	gib := uint64(1024 * 1024 * 1024)
+	cases := []struct {
+		sizeBytes uint64
+		wantKiB   uint64
+	}{
+		{1 * gib, 64},
+		{57 * gib, 64},
+		{60 * gib, 128},
+		{138 * gib, 256},
+		{500 * gib, 1024},
+		{1000 * gib, 2048},
+	}
+	for _, tc := range cases {
+		got, err := computeSSDCacheChunkSizeKiB(tc.sizeBytes)
+		if err != nil {
+			t.Fatalf("computeSSDCacheChunkSizeKiB(%d GiB) error: %v", tc.sizeBytes/gib, err)
+		}
+		if got != tc.wantKiB {
+			t.Fatalf("computeSSDCacheChunkSizeKiB(%d GiB) = %d KiB, want %d KiB", tc.sizeBytes/gib, got, tc.wantKiB)
+		}
+		chunks := (tc.sizeBytes + got*1024 - 1) / (got * 1024)
+		if chunks > 950_000 {
+			t.Fatalf("chunks %d > 950000 for %d GiB", chunks, tc.sizeBytes/gib)
+		}
+	}
+	if _, err := computeSSDCacheChunkSizeKiB(0); err == nil {
+		t.Fatal("expected error for 0 cache size")
+	}
+}
+
+func TestReconcileCacheDevicesClearsDiskIDsOnTotalLossAndSkipsDuringActiveOp(t *testing.T) {
+	m := NewManager(nil)
+	cfg := PoolsConfig{
+		Caches: []SSDCacheRecord{
+			{
+				ID:            "cache-35771f3f",
+				VGName:        "puqvg_pc30a6924",
+				CacheVolName:  "cachevol_cache-35771f3f",
+				Disks:         []string{"/dev/sda"},
+				DiskIDs:       []string{"uuid-sda"},
+				Partitions:    []string{"/dev/sda3"},
+				ExpectedDisks: 2,
+			},
+		},
+	}
+
+	release, err := m.beginLVMOp("puqvg_pc30a6924", "Removing SSD Cache")
+	if err != nil {
+		t.Fatalf("beginLVMOp: %v", err)
+	}
+	if !m.isCacheMutationActive() {
+		t.Fatal("expected isCacheMutationActive true while LVM lock is active")
+	}
+	release()
+	if m.isCacheMutationActive() {
+		t.Fatal("expected isCacheMutationActive false after LVM lock released")
+	}
+
+	if !m.reconcileCacheDevices(&cfg, nil) {
+		t.Fatal("expected reconcileCacheDevices to clear missing cache state")
+	}
+	if cfg.Caches[0].Disks == nil || len(cfg.Caches[0].Disks) != 0 ||
+		cfg.Caches[0].Partitions == nil || len(cfg.Caches[0].Partitions) != 0 ||
+		cfg.Caches[0].DiskIDs == nil || len(cfg.Caches[0].DiskIDs) != 0 {
+		t.Fatalf("expected non-nil empty Disks/Partitions/DiskIDs, got %+v", cfg.Caches[0])
+	}
+	// Simulate json.Unmarshal where omitempty DiskIDs comes back as nil; second pass must be idempotent.
+	cfg.Caches[0].DiskIDs = nil
+	if m.reconcileCacheDevices(&cfg, nil) {
+		t.Fatal("expected second reconcileCacheDevices pass to be idempotent")
+	}
 }

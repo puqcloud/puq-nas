@@ -137,6 +137,8 @@ type CMVisualService struct {
 	SecurityOpt        []string              `json:"security_opt,omitempty"`
 	Sysctls            map[string]string     `json:"sysctls,omitempty"`
 	ReadOnlyRoot       bool                  `json:"read_only,omitempty"`
+	PidMode            string                `json:"pid,omitempty"`
+	IpcMode            string                `json:"ipc,omitempty"`
 	User               string                `json:"user,omitempty"`
 	LogDriver          string                `json:"log_driver,omitempty"`
 	LogMaxSize         string                `json:"log_max_size,omitempty"`

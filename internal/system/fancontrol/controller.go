@@ -5,6 +5,7 @@ package fancontrol
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,7 +32,17 @@ type Controller struct {
 
 	smoothers     map[string]*ZoneAcousticSmoother
 	lastZoneStats []ZoneRuntimeStatus
+	lastFans      []system.SensorReading
+	lastPWMs      map[string]int
 	onNotify      func(category, event, severity, title, detail string)
+	onPWMChanged  func()
+}
+
+// SetOnPWMChanged registers a callback invoked whenever actuator PWM changes so sensor collectors can refresh RPMs.
+func (c *Controller) SetOnPWMChanged(fn func()) {
+	c.mu.Lock()
+	c.onPWMChanged = fn
+	c.mu.Unlock()
 }
 
 // NewController constructs a Controller with initial config and hardware backend detection.
@@ -52,8 +63,20 @@ func NewController(ctx context.Context, cfg FanControlConfig, detectOpts DetectO
 func (c *Controller) Capabilities() BackendCapabilities {
 	c.mu.Lock()
 	b := c.backend
+	fans := append([]system.SensorReading(nil), c.lastFans...)
 	c.mu.Unlock()
-	return b.Capabilities()
+	caps := b.Capabilities()
+	if len(fans) > 0 {
+		for i := range caps.Channels {
+			rpms := MatchFanRPMs(caps.Channels[i].ID, fans)
+			for _, rpm := range rpms {
+				v := rpm
+				caps.Channels[i].CurrentRPM = &v
+				break
+			}
+		}
+	}
+	return caps
 }
 
 // RefreshCapabilities re-probes the hardware backend.
@@ -225,12 +248,13 @@ func (c *Controller) Step(ctx context.Context, snap system.SensorsSnapshot, now 
 	}
 
 	byID, allTemps := IndexReadings(snap)
-	fanRPMByID := make(map[string]int, len(snap.Fans))
-	for _, f := range snap.Fans {
-		if f.Unit == "RPM" && f.HasNumeric {
-			fanRPMByID[f.ID] = int(f.Value)
-		}
+
+	c.mu.Lock()
+	c.lastFans = append([]system.SensorReading(nil), snap.Fans...)
+	if c.lastPWMs == nil {
+		c.lastPWMs = make(map[string]int)
 	}
+	c.mu.Unlock()
 
 	// Handle Identify expiration.
 	if state == StateIdentify {
@@ -267,7 +291,7 @@ func (c *Controller) Step(ctx context.Context, snap system.SensorsSnapshot, now 
 		}
 		c.mu.Unlock()
 
-		zs := evaluateZone(z, sm, byID, allTemps, fanRPMByID, nil, now)
+		zs := evaluateZone(z, sm, byID, allTemps, snap.Fans, nil, now)
 		zoneStatuses = append(zoneStatuses, zs)
 	}
 
@@ -339,6 +363,7 @@ func (c *Controller) Step(ctx context.Context, snap system.SensorsSnapshot, now 
 	}
 
 	// Apply PWM per zone channel.
+	pwmChanged := false
 	for _, zs := range zoneStatuses {
 		if zs.Mode == "auto" {
 			continue
@@ -355,6 +380,12 @@ func (c *Controller) Step(ctx context.Context, snap system.SensorsSnapshot, now 
 				c.triggerFailSafe(ctx, fmt.Sprintf("Fan actuator write error on %s: %v", chID, err))
 				return c.Status()
 			}
+			c.mu.Lock()
+			if prev, ok := c.lastPWMs[chID]; !ok || prev != zs.CurrentPWM {
+				c.lastPWMs[chID] = zs.CurrentPWM
+				pwmChanged = true
+			}
+			c.mu.Unlock()
 		}
 	}
 
@@ -363,7 +394,11 @@ func (c *Controller) Step(ctx context.Context, snap system.SensorsSnapshot, now 
 	c.lastAppliedAt = now
 	c.lastErr = ""
 	c.lastZoneStats = zoneStatuses
+	cb := c.onPWMChanged
 	c.mu.Unlock()
+	if pwmChanged && cb != nil {
+		cb()
+	}
 	return c.Status()
 }
 
@@ -398,7 +433,6 @@ func (c *Controller) triggerFailSafe(ctx context.Context, reason string) {
 func Simulate(cfg FanControlConfig, snap system.SensorsSnapshot, req SimulateRequest) SimulateResponse {
 	norm := NormalizeConfig(cfg)
 	byID, allTemps := IndexReadings(snap)
-	fanRPMByID := make(map[string]int, len(snap.Fans))
 	now := time.Now()
 	zones := make([]ZoneRuntimeStatus, 0, len(norm.Zones))
 	for _, z := range norm.Zones {
@@ -412,13 +446,62 @@ func Simulate(cfg FanControlConfig, snap system.SensorsSnapshot, req SimulateReq
 		for ri := range zSim.Rules {
 			zSim.Rules[ri].SmoothingSamples = 1
 		}
-		zs := evaluateZone(zSim, sm, byID, allTemps, fanRPMByID, req.VirtualValues, now)
+		zs := evaluateZone(zSim, sm, byID, allTemps, snap.Fans, req.VirtualValues, now)
 		zones = append(zones, zs)
 	}
 	return SimulateResponse{Zones: zones}
 }
 
-func evaluateZone(z CoolingZone, sm *ZoneAcousticSmoother, byID map[string]system.SensorReading, allTemps []system.SensorReading, fanRPMByID map[string]int, virtual map[string]float64, now time.Time) ZoneRuntimeStatus {
+// MatchFanRPMs maps an actuator channel ID (e.g. hwmon:<chip>:pwm1, ipmi-dell:0xff) to matching fan RPM sensor readings.
+func MatchFanRPMs(channelID string, fans []system.SensorReading) map[string]int {
+	out := make(map[string]int)
+	if len(fans) == 0 {
+		return out
+	}
+	for _, f := range fans {
+		if f.Unit != "RPM" || !f.HasNumeric {
+			continue
+		}
+		if f.ID == channelID {
+			out[f.ID] = int(f.Value)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if strings.HasPrefix(channelID, "hwmon:") {
+		parts := strings.Split(channelID, ":")
+		if len(parts) == 3 && strings.HasPrefix(parts[2], "pwm") {
+			idx := strings.TrimPrefix(parts[2], "pwm")
+			expectedID := "hwmon:" + parts[1] + ":fan" + idx
+			for _, f := range fans {
+				if f.Unit == "RPM" && f.HasNumeric && f.ID == expectedID {
+					out[f.ID] = int(f.Value)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+			chipPrefix := "hwmon:" + parts[1] + ":fan"
+			for _, f := range fans {
+				if f.Unit == "RPM" && f.HasNumeric && strings.HasPrefix(f.ID, chipPrefix) {
+					out[f.ID] = int(f.Value)
+				}
+			}
+		}
+		return out
+	}
+	if strings.HasPrefix(channelID, "ipmi-") {
+		for _, f := range fans {
+			if f.Unit == "RPM" && f.HasNumeric && strings.HasPrefix(f.ID, "ipmi:") {
+				out[f.ID] = int(f.Value)
+			}
+		}
+	}
+	return out
+}
+
+func evaluateZone(z CoolingZone, sm *ZoneAcousticSmoother, byID map[string]system.SensorReading, allTemps []system.SensorReading, fans []system.SensorReading, virtual map[string]float64, now time.Time) ZoneRuntimeStatus {
 	evals := make([]RuleEvaluation, 0, len(z.Rules))
 	rawTarget := z.MinPWM
 	activeReason := fmt.Sprintf("Idle floor (%d%%)", z.MinPWM)
@@ -474,10 +557,10 @@ func evaluateZone(z CoolingZone, sm *ZoneAcousticSmoother, byID map[string]syste
 		now,
 	)
 
-	rpms := make(map[string]int, len(z.Fans))
+	rpms := make(map[string]int)
 	for _, fid := range z.Fans {
-		if rpm, ok := fanRPMByID[fid]; ok {
-			rpms[fid] = rpm
+		for k, rpm := range MatchFanRPMs(fid, fans) {
+			rpms[k] = rpm
 		}
 	}
 
@@ -541,6 +624,9 @@ func isRecoveredFromFailSafe(fs FailSafeConfig, snap system.SensorsSnapshot) boo
 		}
 		switch t.Category {
 		case "cpu":
+			if t.Value > fs.CPURecoveryC {
+				return false
+			}
 			cpuSum += t.Value
 			cpuCnt++
 		case "drive":

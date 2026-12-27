@@ -25,6 +25,7 @@ import {
 } from 'lucide-vue-next'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
+import ActionButton from './ActionButton.vue'
 import { isValidEmail, normalizeTotpCode } from '../utils/validation'
 import { generateQRCodeDataURL } from '../utils/qrcode'
 import type { ThemeMode } from '../desktop/useTheme'
@@ -262,8 +263,11 @@ watch(
 )
 
 watch(activeTab, (tab) => {
-  if (tab === 'quota' && props.open && quotaRows.value.length === 0) {
+  if (!props.open) return
+  if (tab === 'quota' && quotaRows.value.length === 0) {
     void loadQuota()
+  } else if (tab === 'ssh_keys') {
+    void loadPersonalSSHKeys()
   }
 })
 
@@ -1118,7 +1122,7 @@ function removeEmailAccount(id: string) {
 
         <!-- TAB: SSH KEYS (TASK-051) -->
         <div v-else-if="activeTab === 'ssh_keys'" class="space-y-4">
-          <div v-if="!personalSSHAllowed || !personalSSHManageEnabled" class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+          <div v-if="!personalSSHAllowed || !personalSSHManageEnabled" class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
             {{ !personalSSHManageEnabled ? 'Personal SSH key management is disabled by the system administrator.' : 'SSH access is not enabled for your account.' }}
           </div>
           <template v-else>

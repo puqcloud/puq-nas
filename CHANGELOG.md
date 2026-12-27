@@ -4,6 +4,30 @@ All notable changes to **PUQ-NAS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-27
+
+### Added
+- **Enterprise Server IPMI DCMI Power Telemetry & Hardware Modules:** Added `ipmitool dcmi power reading` collector with IPMI SDR fallback, fast-poll refresh, and power source/timestamp metadata (`ACPI Power Meter` -> `IPMI DCMI` -> `IPMI SDR` -> `RAPL`, reporting `No data` instead of `0 W` when inactive), ordered `ipmi_*` and `acpi_ipmi` early-boot loading ahead of `acpi_power_meter`, packaged `button`, `evdev` (with 5-second `/dev/input/event*` hotplug scanning for ACPI power button clean shutdown), and `lpc_ich` kernel modules, and added optional `Server BMC Display Drivers` (`mgag200` and `ast` for Matrox/ASPEED BMC VGA controllers) to `Driver Manager`.
+- **SquashFS `libkmod` / `depmod` Module Metadata & 5-State `Device Manager` Diagnostics:** Generated `/lib/modules/<kver>/modules.{dep,alias,builtin,order}` and `/usr/lib/modules` symlinks inside the read-only OS image so `lspci -nnk`, `modinfo`, and `modprobe` work out of the box, and upgraded `Control Panel -> Device Manager` with 5-state PCI driver binding diagnostics (`Working`, `System / Built-in` including Xeon uncore system buses, `Driver Available` in `Driver Manager`, `Init Failed`, `No Driver`) plus Matrox (`102b`) and ASPEED (`1a03`) vendor identification.
+- **Automatic Multi-TiB `SSD Cache` Chunk-Size Scaling:** Added automatic `dm-cache` `--chunksize` calculation (`64 KiB`–`1 GiB`, keeping total chunks `<= 950,000`) in `Storage Manager` and `SSD Cache Advisor` for SSD caches larger than `61 GiB`, exposing `chunk_size_bytes` in cache telemetry.
+
+### Changed
+- **Persistent UUID/LVM Reconciliation for `Basic` & `JBOD` Pools Across `/dev/sdX` Device Shifts:** Added persistent `DiskIDs`, `PartUUIDs`, and `PVUUIDs` tracking with live `lvm pvs`, Device-Mapper slave, and GPT `PUQ-*` reconciliation for MD-less (`basic` and multi-disk `jbod`) pools when kernel `/dev/sdX` block names shift across reboots or HBA re-enumeration, alongside `Conflict` drive status reporting and active kernel-holder guards across `Hot Spare` assignment/auto-replace, pool creation/expansion/repair, SSD cache setup, and USB drive mode switching.
+- **Per-Disk `JBOD` Planning, Single-Drive `JBOD` Expansion & True Initial RAID Resync:** Reworked multi-disk `JBOD` layout planning into per-disk `basic` slices sized to each individual drive, enabled single-drive `Add Drive` expansion of `JBOD` pools with drives of any capacity, and removed `--assume-clean` on newly created redundant `mdadm` arrays (`PUQ-HR1`/`HR2`, `RAID 1/5/6/10`) in favor of full initial background parity/mirror resynchronization with live `SyncAction` watcher updates.
+- **Isolated Data VG Capacity & Initial Login Documentation:** Scoped pool `VGTotalBytes`/`VGFreeBytes` reporting and `lvm lvcreate`/`lvextend` extent allocation strictly to pool data PVs (excluding attached SSD Cache PVs), and documented default first-time login credentials (`admin` / `puq-nas` with mandatory first-login password change) in `README.md`.
+
+### Fixed
+- Prevented false `Degraded` / `Missing` slot indicators while an `SSD Cache` is `Busy` under LVM locks, invalidated `SSD Cache` and `StorageOverview` caches immediately when LVM locks release, and kept `Storage Manager` polling active across `Busy`, `Resyncing`, `stale`, and transient error states with exponential backoff.
+- Serialized `pools.json` updates across processes with `/run/puqnas/pools-config.lock` (`flock`) and atomic `updateConfig`, and guarded `Hot Spare` SSD cache auto-replacement (`tryAutoReplace`) with `beginLVMOp` locking and live `origin`/`cachevol` checks so concurrent cache removal cannot capture a spare drive.
+- Normalized nested `SSD Cache` and `StorageOverview` JSON slices to non-null `[]` arrays and added null-safe rendering guards across `StorageManagerApp.vue`.
+- Validated `PUQ-SYS` / `PUQ-SWAP` GPT partition labels before skipping 12 GiB initialization on disks with foreign partition tables, and fixed independent `md0` + `md1` synchronization (`growAndAddMDMany` and `/dev/sdp` partition name parsing) during System RAID sync/heal.
+- Unmounted residual nested Docker/location bind mounts (`@puq-docker/data-root`) prior to volume unmount during pool and volume removal.
+- Preserved all runtime service options (`entrypoint`, `read_only`, `shm_size`, `pids_limit`, `logging`) in the `Container Manager` Visual Compose Editor, guarded default gateway/DHCP assignment on memberless bridges, refined CPU package/core sensor selection (`Package`/`Tctl`/`Tdie`), peak-core recovery hysteresis, and fan RPM matching, and fixed `Personal -> SSH Keys` tab refresh and button contrast.
+
+### Security
+- Blocked host-escape Compose configurations in `Container Manager` (`privileged`, `pid: host`, `ipc: host`, dangerous `cap_add` capabilities, `/var/run/docker.sock`, and sensitive host bind paths), enforced per-user `@homes/*` and `@shares/*` ACL path checks, added anti-SSRF registry URL and Docker network IPAM validation, and cleared saved registry passwords when registry URLs change.
+- Filtered `PUQBOOT`, `md0`/`md1` system drives, and active storage USB disks out of `Virtual Machine Manager` host passthrough lists, enforced administrator RBAC on host-level VMM endpoints (`overview`, `host-devices`, `host-nics`, `backup-jobs`, `datastores/{id}/contents`) and online OS/Boot USB update status routes, and hardened VM firewall (`nftables`) and `Cloud-Init` (`YAML`) input validation against injection.
+
 ## [0.15.0] - 2026-12-26
 
 ### Added

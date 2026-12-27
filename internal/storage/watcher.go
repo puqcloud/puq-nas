@@ -248,7 +248,7 @@ func snapshotHardwareState() (map[string]system.DiskInfo, map[string]string, map
 	arrays := make(map[string]string, len(sysInfo.Arrays))
 	degraded := make(map[string]bool, len(sysInfo.Arrays))
 	for _, a := range sysInfo.Arrays {
-		arrays[a.Name] = a.State + "|" + a.SyncStatus + "|" + strings.Join(a.Members, ",")
+		arrays[a.Name] = a.State + "|" + a.SyncStatus + "|" + strings.TrimSpace(a.SyncAction) + "|" + strings.Join(a.Members, ",")
 		if strings.Contains(a.SyncStatus, "_") {
 			degraded[a.Name] = true
 		}

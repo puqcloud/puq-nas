@@ -117,19 +117,47 @@ func BuildPreset(presetName string, caps BackendCapabilities, snap system.Sensor
 }
 
 func pickBestCPUSensor(snap system.SensorsSnapshot) (primary, fallback string) {
-	var hwmonCPU, ipmiCPU string
+	var ipmiCPU string
+	bestRank := -1
+	bestVal := -1e9
+	bestID := ""
 	for _, t := range snap.Temperatures {
 		if t.Category != "cpu" {
 			continue
 		}
-		if t.Source == "ipmi" && ipmiCPU == "" {
-			ipmiCPU = t.ID
-		} else if t.Source == "hwmon" && hwmonCPU == "" {
-			hwmonCPU = t.ID
+		if t.Source == "ipmi" {
+			if ipmiCPU == "" {
+				ipmiCPU = t.ID
+			}
+			continue
+		}
+		if t.Source != "hwmon" {
+			continue
+		}
+		low := strings.ToLower(t.Name)
+		rank := 0
+		switch {
+		case strings.Contains(low, "package"):
+			rank = 3
+		case strings.Contains(low, "tctl") || strings.Contains(low, "tdie"):
+			rank = 2
+		case !strings.Contains(low, "core "):
+			rank = 1
+		default:
+			rank = 0
+		}
+		val := -1e9
+		if t.HasNumeric {
+			val = t.Value
+		}
+		if rank > bestRank || (rank == bestRank && val > bestVal) {
+			bestRank = rank
+			bestVal = val
+			bestID = t.ID
 		}
 	}
-	if hwmonCPU != "" {
-		return hwmonCPU, ipmiCPU
+	if bestID != "" {
+		return bestID, ipmiCPU
 	}
 	return ipmiCPU, ""
 }

@@ -77,6 +77,28 @@ func DefaultSensorAlarmSettings() SensorAlarmSettings {
 }
 
 // NormalizeSensorAlarmSettings clamps settings into safe ranges and fills missing category defaults.
+// ValidateSensorAlarmSettings rejects negative, inverted, or malformed per-sensor overrides.
+func ValidateSensorAlarmSettings(in SensorAlarmSettings) error {
+	for id, ov := range in.Overrides {
+		if strings.TrimSpace(id) == "" || strings.ContainsAny(id, "\r\n\x00") {
+			return fmt.Errorf("invalid sensor override ID %q", id)
+		}
+		if ov.WarningC != nil && (*ov.WarningC < 0 || *ov.WarningC > 130) {
+			return fmt.Errorf("sensor %q warning_c %.1f out of range (0..130)", id, *ov.WarningC)
+		}
+		if ov.CriticalC != nil && (*ov.CriticalC < 0 || *ov.CriticalC > 150) {
+			return fmt.Errorf("sensor %q critical_c %.1f out of range (0..150)", id, *ov.CriticalC)
+		}
+		if ov.WarningC != nil && ov.CriticalC != nil && *ov.CriticalC <= *ov.WarningC {
+			return fmt.Errorf("sensor %q critical_c (%.1f) must be greater than warning_c (%.1f)", id, *ov.CriticalC, *ov.WarningC)
+		}
+		if ov.MinRPM != nil && (*ov.MinRPM < 0 || *ov.MinRPM > 30000) {
+			return fmt.Errorf("sensor %q min_rpm %d out of range (0..30000)", id, *ov.MinRPM)
+		}
+	}
+	return nil
+}
+
 func NormalizeSensorAlarmSettings(in SensorAlarmSettings) SensorAlarmSettings {
 	def := DefaultSensorAlarmSettings()
 	out := in
@@ -112,9 +134,45 @@ func NormalizeSensorAlarmSettings(in SensorAlarmSettings) SensorAlarmSettings {
 		cats[k] = v
 	}
 	out.Categories = cats
-	if out.Overrides == nil {
-		out.Overrides = map[string]SensorOverride{}
+	cleanOverrides := make(map[string]SensorOverride, len(out.Overrides))
+	for id, ov := range out.Overrides {
+		if strings.TrimSpace(id) == "" || strings.ContainsAny(id, "\r\n\x00") {
+			continue
+		}
+		if ov.WarningC != nil {
+			w := *ov.WarningC
+			if w < 0 {
+				w = 0
+			} else if w > 130 {
+				w = 130
+			}
+			ov.WarningC = &w
+		}
+		if ov.CriticalC != nil {
+			c := *ov.CriticalC
+			if c < 0 {
+				c = 0
+			} else if c > 150 {
+				c = 150
+			}
+			ov.CriticalC = &c
+		}
+		if ov.WarningC != nil && ov.CriticalC != nil && *ov.CriticalC <= *ov.WarningC {
+			c := *ov.WarningC + 5
+			ov.CriticalC = &c
+		}
+		if ov.MinRPM != nil {
+			r := *ov.MinRPM
+			if r < 0 {
+				r = 0
+			} else if r > 30000 {
+				r = 30000
+			}
+			ov.MinRPM = &r
+		}
+		cleanOverrides[id] = ov
 	}
+	out.Overrides = cleanOverrides
 	return out
 }
 

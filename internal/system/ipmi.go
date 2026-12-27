@@ -333,3 +333,50 @@ func ParseIPMISEL(output string, maxEntries int) []IPMISELEntry {
 	}
 	return parsed
 }
+
+// ParseIPMIDCMIPower parses `ipmitool -I open dcmi power reading` output.
+// It returns ok=true only when DCMI power measurement is active and reports a positive Watt reading.
+func ParseIPMIDCMIPower(output string) (instW float64, avgW float64, ipmiTS string, ok bool) {
+	if strings.TrimSpace(output) == "" {
+		return 0, 0, "", false
+	}
+	var stateActive bool
+	var stateInactive bool
+	for _, line := range strings.Split(output, "\n") {
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(line[:idx]))
+		v := strings.TrimSpace(line[idx+1:])
+		lv := strings.ToLower(v)
+		switch {
+		case strings.Contains(k, "power measurement") || strings.Contains(k, "power reading state") || strings.Contains(k, "power management"):
+			if strings.Contains(lv, "inactive") || strings.Contains(lv, "disabled") || strings.Contains(lv, "not active") {
+				stateInactive = true
+			} else if strings.Contains(lv, "active") || strings.Contains(lv, "activated") {
+				stateActive = true
+			}
+		case strings.Contains(k, "instantaneous power reading"):
+			fields := strings.Fields(v)
+			if len(fields) > 0 {
+				if val, err := strconv.ParseFloat(fields[0], 64); err == nil && val > 0 {
+					instW = val
+				}
+			}
+		case strings.Contains(k, "average power reading"):
+			fields := strings.Fields(v)
+			if len(fields) > 0 {
+				if val, err := strconv.ParseFloat(fields[0], 64); err == nil && val > 0 {
+					avgW = val
+				}
+			}
+		case strings.Contains(k, "ipmi timestamp"):
+			ipmiTS = v
+		}
+	}
+	if stateInactive || !stateActive || instW <= 0 {
+		return 0, 0, "", false
+	}
+	return instW, avgW, ipmiTS, true
+}

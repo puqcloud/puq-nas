@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,8 +118,36 @@ func DefaultHardwarePowerConfig() HardwarePowerConfig {
 	}
 }
 
+var (
+	hwWoLIfaceRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
+	hwLEDIDRe    = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,64}$`)
+)
+
+func isVirtualOrDisallowedWoLIface(name string) bool {
+	low := strings.ToLower(name)
+	if low == "lo" {
+		return true
+	}
+	for _, pfx := range []string{"docker", "br-", "bond", "veth", "tap", "vnet", "virbr", "wg", "tun"} {
+		if strings.HasPrefix(low, pfx) {
+			return true
+		}
+	}
+	if strings.HasPrefix(low, "br") && len(low) >= 3 && low[2] >= '0' && low[2] <= '9' {
+		return true
+	}
+	return false
+}
+
 // NormalizeHardwarePowerConfig validates and normalizes WoL, spindown minutes, and LED maps.
 func NormalizeHardwarePowerConfig(in HardwarePowerConfig) (HardwarePowerConfig, error) {
+	return normalizeHardwarePowerConfigWithSysRoot(in, "/sys")
+}
+
+func normalizeHardwarePowerConfigWithSysRoot(in HardwarePowerConfig, sysRoot string) (HardwarePowerConfig, error) {
+	if strings.TrimSpace(sysRoot) == "" {
+		sysRoot = "/sys"
+	}
 	out := HardwarePowerConfig{
 		WoLEnabledInterfaces:   []string{},
 		InternalHDDSpindownMin: in.InternalHDDSpindownMin,
@@ -132,10 +161,26 @@ func NormalizeHardwarePowerConfig(in HardwarePowerConfig) (HardwarePowerConfig, 
 	if !isAllowedSpindownMinutes(out.ExternalHDDSpindownMin) {
 		return out, fmt.Errorf("invalid external_hdd_spindown_min %d (allowed: 0, 10, 15, 20, 30, 60, 120, 180, 300)", out.ExternalHDDSpindownMin)
 	}
+	sysNetDir := filepath.Join(sysRoot, "class", "net")
+	_, hasSysNet := os.Stat(sysNetDir)
 	seen := make(map[string]bool)
 	for _, ifName := range in.WoLEnabledInterfaces {
 		name := strings.TrimSpace(ifName)
-		if name == "" || seen[name] {
+		if name == "" {
+			continue
+		}
+		if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || !hwWoLIfaceRe.MatchString(name) {
+			return out, fmt.Errorf("invalid WoL network interface name %q", ifName)
+		}
+		if isVirtualOrDisallowedWoLIface(name) {
+			return out, fmt.Errorf("virtual or loopback interface %q cannot be used for Wake-on-LAN", name)
+		}
+		if hasSysNet == nil {
+			if _, err := os.Stat(filepath.Join(sysNetDir, name, "device")); err != nil {
+				return out, fmt.Errorf("physical network interface %q not found", name)
+			}
+		}
+		if seen[name] {
 			continue
 		}
 		seen[name] = true
@@ -144,8 +189,11 @@ func NormalizeHardwarePowerConfig(in HardwarePowerConfig) (HardwarePowerConfig, 
 	sort.Strings(out.WoLEnabledInterfaces)
 	for k, v := range in.LEDBrightness {
 		id := strings.TrimSpace(k)
-		if id == "" || v < 0 {
-			continue
+		if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") || !hwLEDIDRe.MatchString(id) {
+			return out, fmt.Errorf("invalid chassis LED identifier %q", k)
+		}
+		if v < 0 || v > 255 {
+			return out, fmt.Errorf("LED %q brightness %d out of range (0..255)", id, v)
 		}
 		out.LEDBrightness[id] = v
 	}
@@ -264,7 +312,7 @@ func InspectHardwarePowerStatus(ctx context.Context, cfg HardwarePowerConfig, op
 // ApplyHardwarePowerConfig enforces WoL, HDD spindown timeouts, and LED brightness on the host OS.
 func ApplyHardwarePowerConfig(ctx context.Context, cfg HardwarePowerConfig, opts HardwarePowerProbeOptions) HardwarePowerStatus {
 	opts = defaultHWPowerOpts(opts)
-	norm, err := NormalizeHardwarePowerConfig(cfg)
+	norm, err := normalizeHardwarePowerConfigWithSysRoot(cfg, opts.SysRoot)
 	if err != nil {
 		norm = DefaultHardwarePowerConfig()
 	}

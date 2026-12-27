@@ -118,10 +118,10 @@ PUQ-NAS is built as a **100% original Clean-Room implementation** under **GNU GP
 - **Access Hardening:** RFC 6238 `TOTP` 2FA with replay protection (`lastUsedStep`), fine-grained RBAC (`Allow`/`Deny` per app and endpoint), `nftables` Firewall profiles, `Auto-Block`, `DoS Protection`, session rotation & revocation on password change/reset, strict config input validation, and SSH key management (`root` key-only + per-user keys).
 
 ### Storage & Hybrid RAID
-- **Hybrid & Standard RAID:** `PUQ-HR1` (1-disk fault tolerance), `PUQ-HR2` (2-disk fault tolerance), `RAID 0/1/5/6/10`, `Basic`, and `JBOD` on mixed-size drives.
-- **Resilient Always-On Mounting & `md1` Self-Heal:** Automatic degraded/partial pool assembly and RW mounting, 10-second background pool reconciliation, and automatic `md1` encrypted swap mirror healing on unlock or via `Repair System RAID`.
+- **Hybrid & Standard RAID:** `PUQ-HR1` (1-disk fault tolerance), `PUQ-HR2` (2-disk fault tolerance), `RAID 0/1/5/6/10`, `Basic`, and per-disk `JBOD` (supporting single-drive expansion with drives of any capacity) on mixed-size drives.
+- **Resilient Always-On Mounting, Device-Shift Reconciliation & `md1` Self-Heal:** Automatic degraded/partial pool assembly and RW mounting, persistent UUID/LVM `/dev/sdX` device-shift reconciliation across `Basic`, `JBOD`, and MD RAID pools with `Conflict` protection, 10-second background pool reconciliation, and automatic `md1` encrypted swap mirror healing on unlock or via `Repair System RAID`.
 - **Btrfs Volumes & Quotas:** Subvolume management, `qgroup` quotas, online expansion, defragmentation, balance, 2-phase data scrubbing, block deduplication (`FIDEDUPERANGE`), and Volume Benchmarks.
-- **SSD Cache & Advisor:** Read-only and Read-Write SSD Cache (`raid0`/`raid1`/`raid5`) with asynchronous background removal plus a 7–30 day `SSD Cache Advisor` with hit-rate projections and CSV export.
+- **SSD Cache & Advisor:** Read-only and Read-Write SSD Cache (`raid0`/`raid1`/`raid5`) with automatic multi-TiB `--chunksize` scaling, asynchronous background removal, isolated data VG capacity accounting, plus a 7–30 day `SSD Cache Advisor` with hit-rate projections and CSV export.
 - **Drive Lifecycle & Safety:** Hot Spare auto-replace, `Degraded` / `Repair` / `Replace` / `Add Drive` / `Change RAID` wizards, `USB` External Device vs Internal Storage modes, Write Cache control, and Secure Drive Wipe (Zero / One / Random / DoD 5220.22-M).
 
 ### File Sharing & Web File Manager
@@ -133,10 +133,10 @@ PUQ-NAS is built as a **100% original Clean-Room implementation** under **GNU GP
 - **Always-On Docker Engine & Compose-First Container Manager:** Continuous `dockerd` supervisor (`NOCOW` BoltDB, `nf_conntrack_netlink`, 45s graceful shutdown), multi-source project import (`Files` / `Archive` / `NAS Folder` / `Paste YAML`), canonical `<project>_<service>` naming, unified Container Detail view with sparklines & healthchecks, Visual Compose Editor, Quick Host Mounts, graphical Docker networks, interactive `xterm.js` container terminals, `Container Task Monitor`, and NOCOW `Quota Volumes` (`Save Folder`, sparse move, `Mount`/`Unmount`, `Locate .img`, `Import Existing Disk`, and cron `fstrim`).
 - **Docker-Isolated `PUQ Apps` & `App Center`:** Unprivileged containers behind an authenticated reverse proxy with theme-aware startup/retry UX, remote `index.json` catalogs, custom Package Sources, one-click & scheduled updates, unified `EULA`/Licenses ledger, strict RBAC, Taskbar Tray API, and image pruning.
 - **KVM/QEMU Virtual Machine Manager (`puqnas-vm`):** Single-node hypervisor with `OVMF` UEFI (branded boot splash + `swtpm` TPM 2.0) and `SeaBIOS`, `noVNC` + `xterm.js` serial consoles, standalone `VM Detail` windows, live QMP hotplug & throttling, live `drive-mirror` disk/config migration (`local_btrfs`, NAS `folder`, `NFS`, backup repositories), full cloning, live RAM snapshots, pure-Go `.vma.zst`/`OVA` import & backup with `.protected` locks, `Cloud-Init`, `nftables` VM firewall, and `puqctl vm` CLI.
-- **Thermal, IPMI/BMC & Zone-Based Fan Control (`Hardware & Power`):** `lm-sensors`, `ipmitool`, CPU/RAPL, motherboard, GPU, and zero-wake `drivetemp`/`smartctl -n standby` drive telemetry; `Thermal & Sensors` widget and historical charts with configurable alarms; interactive SVG fan curve editor with 4-stage acoustic smoother (`hwmon-pwm`, Dell/Supermicro/ASRock IPMI, read-only), Dry-Run simulator, `Fail-Safe` hardware `AUTO` restoration, `Wake on LAN`, RAID-aware `HDD Hibernation`, and `Chassis LEDs`.
+- **Thermal, IPMI/BMC & Zone-Based Fan Control (`Hardware & Power`):** `lm-sensors`, `ipmitool`, CPU/RAPL, motherboard, GPU, `IPMI DCMI` power-meter, and zero-wake `drivetemp`/`smartctl -n standby` drive telemetry; `Thermal & Sensors` widget and historical charts with configurable alarms; interactive SVG fan curve editor with 4-stage acoustic smoother (`hwmon-pwm`, Dell/Supermicro/ASRock IPMI, read-only), Dry-Run simulator, `Fail-Safe` hardware `AUTO` restoration, `Wake on LAN`, RAID-aware `HDD Hibernation`, and `Chassis LEDs`.
 - **Interactive Host & CLI Access:** Browser-based `NAS Web Shell` (`xterm.js`) over HTTPS `:3035` (per-user RBAC + `sudo`) and local `puqctl` CLI/TUI over `/run/puqnas/puqctl.sock` (`SO_PEERCRED` auth, SSE `--watch`, Bash completion).
-- **Driver Manager & Multi-GPU Telemetry:** Optional kernel modules, NVIDIA/Intel/AMD GPU packages, offline `.puqdrv` archives, and Docker CDI spec generation (`/var/run/cdi/`).
-- **Device Manager & Kernel Tuning:** Live PCI/USB/Storage/CPU tree (`sysfs`) and hardware-adaptive kernel tuning profiles (`vm.max_map_count = 1048576` alignment & live drift check).
+- **Driver Manager & Multi-GPU Telemetry:** Optional kernel modules (including server BMC display drivers `mgag200` and `ast`), NVIDIA/Intel/AMD GPU packages, offline `.puqdrv` archives, and Docker CDI spec generation (`/var/run/cdi/`).
+- **Device Manager & Kernel Tuning:** Live PCI/USB/Storage/CPU tree (`sysfs`) with full `/lib/modules` `depmod` metadata (`lspci -nnk`/`modinfo`), 5-state PCI driver diagnostics, and hardware-adaptive kernel tuning profiles (`vm.max_map_count = 1048576` alignment & live drift check).
 
 ### Monitoring, Logs & Automation
 - **Resource Monitor:** Real-time CPU, RAM, swap, network, split `Read IOPS` / `Write IOPS` per disk and volume, NFS server RPC/throughput telemetry (`/proc/net/rpc/nfsd`), GPU utilization/VRAM/temperature, and active process manager.
@@ -214,6 +214,14 @@ make flash-usb USB=/dev/sdX
    - Select target disks, set your hostname, and **download/save the Master Recovery Key**.
 4. Wait for partitioning (`10 GiB md0 + 2 GiB md1`, `vault.luks`, `slot-a`) and reboot.
 5. Keep the Boot USB plugged in (it remains strictly Read-Only and hands off boot via `kexec` to `md0`), open `https://<NAS-IP>:3035`, and enter your **Master Recovery Key** to unlock Stage 1.
+6. Sign in to the Web Desktop using the default initial administrator credentials and set a new password when prompted:
+
+> [!IMPORTANT]
+> **Default First-Time Login Credentials**
+> - **Username:** `admin`
+> - **Password:** `puq-nas`
+>
+> On first sign-in, PUQ-NAS enforces a mandatory password change (minimum 8 characters; cannot remain `puq-nas`).
 
 ---
 

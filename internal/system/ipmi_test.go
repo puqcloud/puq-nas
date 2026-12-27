@@ -83,3 +83,45 @@ func TestIPMIDevicePresent(t *testing.T) {
 		t.Fatalf("expected false in empty temp dir")
 	}
 }
+
+func TestParseIPMIDCMIPowerAndFallbackPriority(t *testing.T) {
+	dcmiSample := `
+    Instantaneous power reading:                    79 Watts
+    Minimum during sampling period:                 70 Watts
+    Maximum during sampling period:                104 Watts
+    Average power reading over sample period:       77 Watts
+    IPMI timestamp:                           Sun Dec 27 14:42:00 2026
+    Sampling period:                          00000001 Seconds
+    Power reading state is:                   activated
+    Power Management / Monitoring:            Active
+`
+	inst, avg, ts, ok := ParseIPMIDCMIPower(dcmiSample)
+	if !ok || inst != 79 || avg != 77 || ts == "" {
+		t.Fatalf("unexpected ParseIPMIDCMIPower result: inst=%v avg=%v ts=%q ok=%v", inst, avg, ts, ok)
+	}
+
+	inactiveSample := `
+    Instantaneous power reading:                     0 Watts
+    Power Management / Monitoring:            Inactive
+`
+	if _, _, _, ok := ParseIPMIDCMIPower(inactiveSample); ok {
+		t.Fatal("expected inactive DCMI reading to return ok=false")
+	}
+
+	var snap SensorsSnapshot
+	snap.Power = []SensorReading{
+		{ID: "rapl:pkg", Name: "RAPL package-0", Source: "rapl", Chip: "intel_rapl", SourceDetail: "Intel RAPL", Unit: "W", Value: 25, HasNumeric: true},
+		{ID: "ipmi:Pwr_Consumption", Name: "IPMI Pwr Consumption", Source: "ipmi", Chip: "ipmi_sdr", SourceDetail: "IPMI SDR", Unit: "W", Value: 70, HasNumeric: true},
+		{ID: "ipmi:dcmi_power", Name: "System Power (IPMI DCMI)", Source: "ipmi", Chip: "ipmi_dcmi", SourceDetail: "IPMI DCMI", Unit: "W", Value: 79, HasNumeric: true},
+	}
+	computeSensorSummary(&snap)
+	if snap.Summary.TotalPowerW == nil || *snap.Summary.TotalPowerW != 79 || snap.Summary.PowerSource != "IPMI DCMI" {
+		t.Fatalf("expected IPMI DCMI 79W priority, got %+v", snap.Summary)
+	}
+
+	var emptySnap SensorsSnapshot
+	computeSensorSummary(&emptySnap)
+	if emptySnap.Summary.TotalPowerW != nil {
+		t.Fatalf("expected nil TotalPowerW when no readings exist, got %v", *emptySnap.Summary.TotalPowerW)
+	}
+}

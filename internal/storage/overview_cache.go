@@ -79,6 +79,72 @@ func normalizeOverviewSlices(ov *StorageOverview) {
 	if ov.SSDCaches == nil {
 		ov.SSDCaches = []SSDCacheStatus{}
 	}
+	for i := range ov.SSDCaches {
+		if ov.SSDCaches[i].Disks == nil {
+			ov.SSDCaches[i].Disks = []string{}
+		}
+		if ov.SSDCaches[i].DiskIDs == nil {
+			ov.SSDCaches[i].DiskIDs = []string{}
+		}
+		if ov.SSDCaches[i].Partitions == nil {
+			ov.SSDCaches[i].Partitions = []string{}
+		}
+	}
+	for i := range ov.Pools {
+		if ov.Pools[i].Disks == nil {
+			ov.Pools[i].Disks = []string{}
+		}
+		if ov.Pools[i].DiskIDs == nil {
+			ov.Pools[i].DiskIDs = []string{}
+		}
+		if ov.Pools[i].DegradedDrives == nil {
+			ov.Pools[i].DegradedDrives = []string{}
+		}
+		if ov.Pools[i].RebuildingDrives == nil {
+			ov.Pools[i].RebuildingDrives = []string{}
+		}
+		if ov.Pools[i].DisconnectedDisks == nil {
+			ov.Pools[i].DisconnectedDisks = []string{}
+		}
+		if ov.Pools[i].AllowedRAIDTargets == nil {
+			ov.Pools[i].AllowedRAIDTargets = []string{}
+		}
+		if ov.Pools[i].Layers == nil {
+			ov.Pools[i].Layers = []MDLayerRecord{}
+		}
+		for j := range ov.Pools[i].Layers {
+			if ov.Pools[i].Layers[j].Partitions == nil {
+				ov.Pools[i].Layers[j].Partitions = []string{}
+			}
+		}
+	}
+	for i := range ov.HotSpares {
+		if ov.HotSpares[i].PoolIDs == nil {
+			ov.HotSpares[i].PoolIDs = []string{}
+		}
+		if ov.HotSpares[i].CacheIDs == nil {
+			ov.HotSpares[i].CacheIDs = []string{}
+		}
+	}
+	for i := range ov.HotSpareViews {
+		if ov.HotSpareViews[i].PoolIDs == nil {
+			ov.HotSpareViews[i].PoolIDs = []string{}
+		}
+		if ov.HotSpareViews[i].CacheIDs == nil {
+			ov.HotSpareViews[i].CacheIDs = []string{}
+		}
+		if ov.HotSpareViews[i].PoolNames == nil {
+			ov.HotSpareViews[i].PoolNames = []string{}
+		}
+		if ov.HotSpareViews[i].CacheLabels == nil {
+			ov.HotSpareViews[i].CacheLabels = []string{}
+		}
+	}
+	for i := range ov.ExternalDrives {
+		if ov.ExternalDrives[i].Partitions == nil {
+			ov.ExternalDrives[i].Partitions = []ExternalPartition{}
+		}
+	}
 	if ov.LocationWarnings == nil {
 		ov.LocationWarnings = []SystemLocationWarning{}
 	}
@@ -463,12 +529,51 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		}
 	}
 
+	if freshCfg, cfgErr := m.loadConfig(); cfgErr == nil {
+		poolByID := make(map[string]PoolRecord, len(freshCfg.Pools))
+		for _, pr := range freshCfg.Pools {
+			poolByID[pr.ID] = pr
+		}
+		for i := range ov.Pools {
+			if pr, ok := poolByID[ov.Pools[i].ID]; ok {
+				ov.Pools[i].Name = pr.Name
+				ov.Pools[i].Description = pr.Description
+				ov.Pools[i].AllowDiscards = pr.AllowDiscards
+				ov.Pools[i].StripeCacheSize = pr.StripeCacheSize
+			}
+		}
+		volByID := make(map[string]VolumeRecord, len(freshCfg.Volumes))
+		for _, vr := range freshCfg.Volumes {
+			volByID[vr.ID] = vr
+		}
+		for i := range ov.Volumes {
+			if vr, ok := volByID[ov.Volumes[i].ID]; ok {
+				ov.Volumes[i].Name = vr.Name
+				ov.Volumes[i].Description = vr.Description
+				ov.Volumes[i].LowCapacityThresholdPct = vr.LowCapacityThresholdPct
+				ov.Volumes[i].AtimeMode = vr.AtimeMode
+				ov.Volumes[i].CommitIntervalSec = vr.CommitIntervalSec
+			}
+		}
+	}
+
 	m.mu.Lock()
 	sysSyncJob, _ := m.resolveSystemSyncJobLocked(mdProg)
 	ov.SystemSyncJob = sysSyncJob
 
 	needCacheRefresh := false
 	for i := range ov.SSDCaches {
+		if !locked && ov.SSDCaches[i].Status == "Busy" {
+			m.lvmCacheMu.Lock()
+			cachedEntry, ok := m.ssdCacheTelemetry[ov.SSDCaches[i].ID]
+			m.lvmCacheMu.Unlock()
+			if ok && cachedEntry.status.Status != "" && cachedEntry.status.Status != "Busy" {
+				cp := cachedEntry.status
+				ov.SSDCaches[i] = *m.finalizeCacheStatus(&cp)
+			} else {
+				needCacheRefresh = true
+			}
+		}
 		if job := m.jobs["cache:"+ov.SSDCaches[i].ID]; job != nil && job.Busy {
 			cp := *job
 			ov.SSDCaches[i].ActiveJob = &cp
@@ -508,7 +613,7 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 			if cv.PoolID != p.ID {
 				continue
 			}
-			if cv.Status == "Locked" && cv.MissingSlots == 0 {
+			if (cv.Status == "Locked" || cv.Status == "Busy") && cv.MissingSlots == 0 {
 				continue
 			}
 			cacheJobBusy := cv.ActiveJob != nil && cv.ActiveJob.Busy
@@ -620,9 +725,12 @@ func (m *Manager) scheduleReconcileSave() {
 		m.ovCacheMu.Unlock()
 
 		sysInfo := system.CollectSystemInfoCached(5 * time.Second)
+		livePVs := m.probeLiveLVMPVs()
 		_ = m.updateConfig(func(latest *PoolsConfig) error {
-			changed := reconcilePoolsWithLiveMD(latest, sysInfo.Arrays)
-			changed = m.reconcileCacheDevices(latest, sysInfo.Disks) || changed
+			changed, _ := reconcilePoolsWithLiveStorage(latest, sysInfo.Disks, sysInfo.Arrays, livePVs, "/sys")
+			if !m.isCacheMutationActive() {
+				changed = m.reconcileCacheDevices(latest, sysInfo.Disks) || changed
+			}
 			changed = resolveHotSpareRecords(latest, sysInfo.Disks) || changed
 			changed = reconcileHotSpares(latest, sysInfo.Disks) || changed
 			changed = pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, sysInfo.Arrays) || changed

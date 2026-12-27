@@ -19,20 +19,21 @@ import (
 
 // SSDCacheRecord persists one SSD cache attached to a volume.
 type SSDCacheRecord struct {
-	ID            string   `json:"id"`
-	PoolID        string   `json:"pool_id"`
-	VolumeID      string   `json:"volume_id"`
-	VGName        string   `json:"vg_name"`
-	OriginLV      string   `json:"origin_lv"`
-	CacheVolName  string   `json:"cachevol_name"`
-	Mode          string   `json:"mode"`
-	RAIDType      string   `json:"raid_type"`
-	Disks         []string `json:"disks"`
-	DiskIDs       []string `json:"disk_ids,omitempty"`
-	Partitions    []string `json:"partitions"`
-	ExpectedDisks int      `json:"expected_disks,omitempty"`
-	SizeBytes     uint64   `json:"size_bytes"`
-	CreatedAt     string   `json:"created_at"`
+	ID             string   `json:"id"`
+	PoolID         string   `json:"pool_id"`
+	VolumeID       string   `json:"volume_id"`
+	VGName         string   `json:"vg_name"`
+	OriginLV       string   `json:"origin_lv"`
+	CacheVolName   string   `json:"cachevol_name"`
+	Mode           string   `json:"mode"`
+	RAIDType       string   `json:"raid_type"`
+	Disks          []string `json:"disks"`
+	DiskIDs        []string `json:"disk_ids"`
+	Partitions     []string `json:"partitions"`
+	ExpectedDisks  int      `json:"expected_disks,omitempty"`
+	SizeBytes      uint64   `json:"size_bytes"`
+	ChunkSizeBytes uint64   `json:"chunk_size_bytes,omitempty"`
+	CreatedAt      string   `json:"created_at"`
 }
 
 // SSDCacheStatus enriches a cache record with live LVM cache telemetry.
@@ -268,6 +269,48 @@ func (m *Manager) requireFreeSSD(name string) (*system.DiskInfo, PoolsConfig, er
 	return disk, cfg, nil
 }
 
+func computeSSDCacheChunkSizeKiB(sizeBytes uint64) (uint64, error) {
+	if sizeBytes == 0 {
+		return 0, errors.New("cache size must be greater than zero")
+	}
+	const maxCacheChunks uint64 = 950_000
+	const maxChunkKiB uint64 = 1024 * 1024 // 1 GiB dm-cache limit
+	chunkKiB := uint64(64)
+	for {
+		chunkBytes := chunkKiB * 1024
+		chunks := (sizeBytes + chunkBytes - 1) / chunkBytes
+		if chunks <= maxCacheChunks {
+			return chunkKiB, nil
+		}
+		if chunkKiB >= maxChunkKiB {
+			return 0, fmt.Errorf("cache size %.1f GiB exceeds maximum dm-cache chunk limit", float64(sizeBytes)/(1024*1024*1024))
+		}
+		chunkKiB *= 2
+	}
+}
+
+func (m *Manager) watchNewCacheSyncAsync(rec SSDCacheRecord) {
+	time.Sleep(1500 * time.Millisecond)
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return
+	}
+	found := false
+	for _, c := range cfg.Caches {
+		if c.ID == rec.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	waitCacheSyncComplete(rec, 25*time.Minute, nil)
+	m.InvalidateSSDCacheTelemetry()
+	m.InvalidateOverviewCache()
+	m.emitChange("ssd_cache_synced", "info", "", "")
+}
+
 func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 	if _, ok := m.rt.MasterKey(); !ok {
 		return nil, errors.New("system is locked in Stage 1")
@@ -370,6 +413,12 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 		}
 	}
 
+	sizeBytes := uint64(req.SizeGiB) * 1024 * 1024 * 1024
+	chunkKiB, err := computeSSDCacheChunkSizeKiB(sizeBytes)
+	if err != nil {
+		return nil, err
+	}
+
 	// Clean up stale cache/bench partitions before inspecting free space on each selected SSD.
 	releaseLVM, err := m.beginLVMOp(pool.VGName, "Creating SSD Cache")
 	if err != nil {
@@ -384,7 +433,6 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 
 	id := shortRandomID("cache-")
 	cacheVolName := "cachevol_" + id
-	sizeBytes := uint64(req.SizeGiB) * 1024 * 1024 * 1024
 	cacheSizeMiB := uint64(req.SizeGiB) * 1024
 	perDiskMiB := cachePerDiskMiB(cacheSizeMiB, mode, raidType, len(disks))
 	perDiskBytes := perDiskMiB * 1024 * 1024
@@ -473,27 +521,28 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 	if mode == "readwrite" {
 		cacheMode = "writeback"
 	}
-	if err := runCmd("", noUdevEnv, "lvm", "lvconvert", "-y", "--type", "cache", "--cachevol", cacheVolPath, "--cachemode", cacheMode, "--cachepolicy", "smq", vol.LVPath); err != nil {
+	if err := runCmd("", noUdevEnv, "lvm", "lvconvert", "-y", "--type", "cache", "--cachevol", cacheVolPath, "--cachemode", cacheMode, "--cachepolicy", "smq", "--chunksize", fmt.Sprintf("%dk", chunkKiB), vol.LVPath); err != nil {
 		_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", cacheVolPath)
 		cleanup()
 		return nil, fmt.Errorf("attach SSD cache: %w", err)
 	}
 
 	rec := SSDCacheRecord{
-		ID:            id,
-		PoolID:        pool.ID,
-		VolumeID:      vol.ID,
-		VGName:        pool.VGName,
-		OriginLV:      vol.LVPath,
-		CacheVolName:  cacheVolName,
-		Mode:          mode,
-		RAIDType:      raidType,
-		Disks:         make([]string, 0, len(disks)),
-		DiskIDs:       make([]string, 0, len(disks)),
-		Partitions:    append([]string(nil), createdParts...),
-		ExpectedDisks: len(disks),
-		SizeBytes:     sizeBytes,
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+		ID:             id,
+		PoolID:         pool.ID,
+		VolumeID:       vol.ID,
+		VGName:         pool.VGName,
+		OriginLV:       vol.LVPath,
+		CacheVolName:   cacheVolName,
+		Mode:           mode,
+		RAIDType:       raidType,
+		Disks:          make([]string, 0, len(disks)),
+		DiskIDs:        make([]string, 0, len(disks)),
+		Partitions:     append([]string(nil), createdParts...),
+		ExpectedDisks:  len(disks),
+		SizeBytes:      sizeBytes,
+		ChunkSizeBytes: chunkKiB * 1024,
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, disk := range disks {
 		rec.Disks = append(rec.Disks, disk.DevPath)
@@ -515,7 +564,19 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 		cleanup()
 		return nil, err
 	}
-	return m.cacheStatus(rec), nil
+	releaseLVM()
+	st := m.cacheStatus(rec)
+	m.lvmCacheMu.Lock()
+	if m.ssdCacheTelemetry == nil {
+		m.ssdCacheTelemetry = make(map[string]ssdCacheTelemetryEntry)
+	}
+	m.ssdCacheTelemetry[rec.ID] = ssdCacheTelemetryEntry{status: *st, updatedAt: time.Now()}
+	m.lvmCacheMu.Unlock()
+	m.InvalidateOverviewCache()
+	if mode == "readwrite" {
+		go m.watchNewCacheSyncAsync(rec)
+	}
+	return st, nil
 }
 
 func normalizeLVMDevice(raw string) string {
@@ -729,6 +790,46 @@ func cachePartitionsForRecord(rec SSDCacheRecord, disks []system.DiskInfo, cache
 	return selectAuthoritativeCachePartitions(nil, exact, legacy, cacheCount)
 }
 
+func (m *Manager) isCacheMutationActive() bool {
+	if m == nil {
+		return false
+	}
+	if locked, _ := m.lvmLockState(); locked {
+		return true
+	}
+	m.autoReplaceMu.Lock()
+	autoBusy := m.autoReplaceRunning
+	m.autoReplaceMu.Unlock()
+	if autoBusy {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, job := range m.jobs {
+		if strings.HasPrefix(k, "cache:") && job != nil && job.Busy {
+			return true
+		}
+	}
+	return false
+}
+
+func cacheVolExistsInVG(vgName, cacheVolName string) bool {
+	if vgName == "" || cacheVolName == "" {
+		return false
+	}
+	out, err := runCmdOutputTimeout(4*time.Second, "lvm", "lvs", "--all", "--noheadings", "-o", "lv_name", vgName)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.Trim(strings.TrimSpace(line), "[]")
+		if name == cacheVolName || name == cacheVolName+"_cvol" || strings.HasPrefix(name, cacheVolName+"_") {
+			return true
+		}
+	}
+	return false
+}
+
 // reconcileCacheDevices rebinds cache display/removal paths from GPT cache
 // partition labels (with LVM device fallback), so /dev/sdX letter shifts and
 // disk hotplug renumbering do not corrupt the UI or removal.
@@ -765,11 +866,13 @@ func (m *Manager) reconcileCacheDevices(cfg *PoolsConfig, disks []system.DiskInf
 			parts = filteredParts
 		}
 		if len(parts) == 0 {
-			if len(cfg.Caches[i].Disks) > 0 || len(cfg.Caches[i].Partitions) > 0 {
-				cfg.Caches[i].Disks = nil
-				cfg.Caches[i].Partitions = nil
+			if len(cfg.Caches[i].Disks) > 0 || len(cfg.Caches[i].Partitions) > 0 || len(cfg.Caches[i].DiskIDs) > 0 ||
+				cfg.Caches[i].Disks == nil || cfg.Caches[i].Partitions == nil {
 				changed = true
 			}
+			cfg.Caches[i].Disks = []string{}
+			cfg.Caches[i].Partitions = []string{}
+			cfg.Caches[i].DiskIDs = []string{}
 			continue
 		}
 		disksForCache := cacheDisksFromPartitions(parts)
@@ -838,6 +941,18 @@ func (m *Manager) finalizeCacheStatus(st *SSDCacheStatus) *SSDCacheStatus {
 			st.Message += "; " + missingMsg
 		}
 	}
+	if st.ChunkSizeBytes == 0 {
+		st.ChunkSizeBytes = 64 * 1024
+	}
+	if st.Disks == nil {
+		st.Disks = []string{}
+	}
+	if st.DiskIDs == nil {
+		st.DiskIDs = []string{}
+	}
+	if st.Partitions == nil {
+		st.Partitions = []string{}
+	}
 	if st.State == "" {
 		if state := jobDisplayState(st.ActiveJob); state != "" {
 			st.State = state
@@ -845,6 +960,8 @@ func (m *Manager) finalizeCacheStatus(st *SSDCacheStatus) *SSDCacheStatus {
 			st.State = StateHealthy
 		} else if st.Status == "Resyncing" {
 			st.State = StateSyncing
+		} else if st.Status == "Busy" && st.MissingSlots == 0 {
+			st.State = StateSynchronizing
 		} else {
 			st.State = StateDegraded
 		}
@@ -994,8 +1111,20 @@ func (m *Manager) probeCacheStatusBounded(record SSDCacheRecord, timeout time.Du
 	if expected > len(record.Disks) {
 		st.MissingSlots = expected - len(record.Disks)
 	}
-	out, err := runCmdOutputTimeout(timeout, "lvm", "lvs", "--noheadings", "--separator", "|", "-o",
-		"lv_attr,cache_total_blocks,cache_used_blocks,cache_dirty_blocks,cache_read_hits,cache_read_misses,cache_write_hits,cache_write_misses",
+	if st.ChunkSizeBytes == 0 {
+		st.ChunkSizeBytes = 64 * 1024
+	}
+	if st.Disks == nil {
+		st.Disks = []string{}
+	}
+	if st.DiskIDs == nil {
+		st.DiskIDs = []string{}
+	}
+	if st.Partitions == nil {
+		st.Partitions = []string{}
+	}
+	out, err := runCmdOutputTimeout(timeout, "lvm", "lvs", "--noheadings", "--nosuffix", "--units", "b", "--separator", "|", "-o",
+		"lv_attr,chunk_size,cache_total_blocks,cache_used_blocks,cache_dirty_blocks,cache_read_hits,cache_read_misses,cache_write_hits,cache_write_misses",
 		record.OriginLV,
 	)
 	if err != nil {
@@ -1004,19 +1133,23 @@ func (m *Manager) probeCacheStatusBounded(record SSDCacheRecord, timeout time.Du
 		return st, err
 	}
 	fields := strings.Split(strings.TrimSpace(out), "|")
-	if len(fields) < 8 {
+	if len(fields) < 9 {
 		st.Message = "Cache telemetry is unavailable"
 		return st, nil
 	}
 	parse := func(s string) uint64 {
-		v, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+		clean := strings.Split(strings.TrimSpace(s), ".")[0]
+		v, _ := strconv.ParseUint(clean, 10, 64)
 		return v
 	}
-	st.Total = parse(fields[1])
-	st.Used = parse(fields[2])
-	st.Dirty = parse(fields[3])
-	readHits, readMisses := parse(fields[4]), parse(fields[5])
-	writeHits, writeMisses := parse(fields[6]), parse(fields[7])
+	if chunkBytes := parse(fields[1]); chunkBytes >= 32*1024 {
+		st.ChunkSizeBytes = chunkBytes
+	}
+	st.Total = parse(fields[2])
+	st.Used = parse(fields[3])
+	st.Dirty = parse(fields[4])
+	readHits, readMisses := parse(fields[5]), parse(fields[6])
+	writeHits, writeMisses := parse(fields[7]), parse(fields[8])
 	hits, total := readHits+writeHits, readHits+readMisses+writeHits+writeMisses
 	if total > 0 {
 		st.HitRate = float64(hits) * 100 / float64(total)
@@ -1088,7 +1221,7 @@ func (m *Manager) ListSSDCaches() ([]SSDCacheStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	if locked, _ := m.lvmLockState(); !locked {
+	if !m.isCacheMutationActive() {
 		sysInfo := system.CollectSystemInfoCached(2 * time.Second)
 		_ = m.reconcileCacheDevices(&cfg, sysInfo.Disks)
 	}
@@ -1352,6 +1485,9 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 	}
 	if busyOp, busy := m.isDiskBusy(cfg, info.DevPath, info.DiskUUID); busy {
 		return nil, fmt.Errorf("drive %s is currently busy (%s)", diskDev, busyOp)
+	}
+	if err := m.verifyDiskFreeForAllocation(info.DevPath, cfg); err != nil {
+		return nil, err
 	}
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
 	if !md0Members[info.Name] {

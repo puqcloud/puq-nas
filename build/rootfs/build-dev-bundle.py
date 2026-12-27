@@ -179,6 +179,8 @@ def stage_optional_modules(kernel_ext, root_dir, boot_loaded_mods):
         "bochs": ["bochs"],
         "virtio_gpu": ["virtio_gpu"],
         "qxl": ["qxl"],
+        "mgag200": ["mgag200"],
+        "ast": ["ast"],
         "i915": [
             "mei", "mei_me", "mei_hdcp", "mei_pxp", "mei_gsc", "mei_gsc_proxy",
             "intel_vsec", "pmt_class", "pmt_telemetry", "i915",
@@ -236,6 +238,82 @@ def stage_optional_modules(kernel_ext, root_dir, boot_loaded_mods):
     with open(os.path.join(opt_dir, "manifest.json"), "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2)
         mf.write("\n")
+
+
+def build_kmod_metadata(kernel_ext, root_dir):
+    """Create /lib/modules/<kver>/ symlinks and run depmod so libkmod, lspci -nnk, modinfo, and Device Manager work."""
+    mod_roots = glob.glob(os.path.join(kernel_ext, "usr", "lib", "modules", "*"))
+    if not mod_roots:
+        mod_roots = glob.glob(os.path.join(kernel_ext, "lib", "modules", "*"))
+    if not mod_roots:
+        return
+    kdir = mod_roots[0]
+    kver = os.path.basename(kdir)
+    dep_file = os.path.join(kdir, "modules.dep")
+    if not os.path.isfile(dep_file):
+        return
+
+    base_to_rel = {}
+    with open(dep_file, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            mod_rel = line.split(":", 1)[0].strip()
+            if mod_rel.endswith(".xz"):
+                mod_rel_ko = mod_rel[:-3]
+            elif mod_rel.endswith(".zst"):
+                mod_rel_ko = mod_rel[:-4]
+            else:
+                mod_rel_ko = mod_rel
+            base_to_rel[os.path.basename(mod_rel_ko)] = mod_rel_ko
+
+    kver_dir = os.path.join(root_dir, "lib", "modules", kver)
+    os.makedirs(kver_dir, exist_ok=True)
+
+    for src_subdir, is_opt in [(os.path.join(root_dir, "lib", "modules"), False), (os.path.join(root_dir, "lib", "modules", "optional"), True)]:
+        if not os.path.isdir(src_subdir):
+            continue
+        for fname in sorted(os.listdir(src_subdir)):
+            if not fname.endswith(".ko"):
+                continue
+            src_abs = os.path.join(src_subdir, fname)
+            if not os.path.isfile(src_abs):
+                continue
+            rel_in_kver = base_to_rel.get(fname, os.path.join("extra", fname))
+            dst_abs = os.path.join(kver_dir, rel_in_kver)
+            os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+            if not os.path.exists(dst_abs):
+                rel_target = os.path.relpath(src_abs, os.path.dirname(dst_abs))
+                os.symlink(rel_target, dst_abs)
+
+    for meta_name in ("modules.builtin", "modules.builtin.modinfo"):
+        src_meta = os.path.join(kdir, meta_name)
+        if os.path.isfile(src_meta):
+            shutil.copy2(src_meta, os.path.join(kver_dir, meta_name))
+    src_order = os.path.join(kdir, "modules.order")
+    if os.path.isfile(src_order):
+        with open(src_order, "r", encoding="utf-8") as fin, open(os.path.join(kver_dir, "modules.order"), "w", encoding="utf-8") as fout:
+            for line in fin:
+                s = line.strip()
+                if s.endswith(".ko.xz"):
+                    s = s[:-3]
+                elif s.endswith(".ko.zst"):
+                    s = s[:-4]
+                fout.write(s + "\n")
+
+    usr_mod_parent = os.path.join(root_dir, "usr", "lib")
+    os.makedirs(usr_mod_parent, exist_ok=True)
+    usr_mods = os.path.join(usr_mod_parent, "modules")
+    if not os.path.exists(usr_mods) and not os.path.islink(usr_mods):
+        os.symlink("../../lib/modules", usr_mods)
+
+    depmod_bin = shutil.which("depmod") or "/sbin/depmod"
+    subprocess.run([depmod_bin, "-a", "-b", root_dir, kver], check=True)
+    for req_file in ("modules.dep", "modules.dep.bin", "modules.alias", "modules.alias.bin"):
+        req_path = os.path.join(kver_dir, req_file)
+        if not os.path.isfile(req_path) or os.path.getsize(req_path) == 0:
+            raise RuntimeError(f"depmod did not generate {req_path}")
 
 
 def install_busybox(bb_src, target_root, cmds):
@@ -1213,14 +1291,17 @@ exec switch_root /newroot /sbin/init
                 "bfq", "kyber_iosched", "zram", "lz4", "zstd", "tun", "nbd", "drivetemp",
                 "blake2b_generic", "xxhash_generic", "crc32_pclmul", "ghash_clmulni_intel",
                 "chacha_x86_64", "poly1305_x86_64", "aegis128_aesni",
-                "coretemp", "k10temp", "jc42", "acpi_power_meter", "intel_rapl_common", "intel_rapl_msr",
+                "coretemp", "k10temp", "jc42", "intel_rapl_common", "intel_rapl_msr",
+                "button", "evdev", "lpc_ich",
                 "nct6775_core", "nct6775", "nct6683", "it87", "w83627ehf", "w83627hf", "f71882fg",
                 "lm75", "lm78", "lm85", "asus_ec_sensors", "asus_wmi_sensors", "dell_smm_hwmon",
                 "thinkpad_acpi", "hp_wmi", "leds_gpio",
                 "ipmi_msghandler", "ipmi_devintf", "ipmi_si", "ipmi_ssif", "acpi_ipmi",
+                "acpi_power_meter",
             ]
         )
         stage_optional_modules(kernel_ext, root_dir, rootfs_mods)
+        build_kmod_metadata(kernel_ext, root_dir)
         rootfs_insmod = "\n".join(
             (
                 f"insmod /lib/modules/{m}"

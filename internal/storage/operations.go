@@ -570,30 +570,29 @@ func formatScrubCompletionNote(checkedLayers, activeLayers int) string {
 }
 
 func (m *Manager) persistScrubResult(volID, poolID, timestamp, note string) {
-	cfg, err := m.loadConfig()
-	if err != nil {
-		return
-	}
-	changed := false
-	for i := range cfg.Volumes {
-		if cfg.Volumes[i].ID == volID {
-			cfg.Volumes[i].LastScrubAt = timestamp
-			cfg.Volumes[i].LastScrubResult = note
-			changed = true
-		}
-	}
-	if poolID != "" {
-		for i := range cfg.Pools {
-			if cfg.Pools[i].ID == poolID {
-				cfg.Pools[i].LastScrubAt = timestamp
-				cfg.Pools[i].LastScrubResult = note
+	_ = m.updateConfig(func(cfg *PoolsConfig) error {
+		changed := false
+		for i := range cfg.Volumes {
+			if cfg.Volumes[i].ID == volID {
+				cfg.Volumes[i].LastScrubAt = timestamp
+				cfg.Volumes[i].LastScrubResult = note
 				changed = true
 			}
 		}
-	}
-	if changed {
-		_ = m.saveConfig(cfg)
-	}
+		if poolID != "" {
+			for i := range cfg.Pools {
+				if cfg.Pools[i].ID == poolID {
+					cfg.Pools[i].LastScrubAt = timestamp
+					cfg.Pools[i].LastScrubResult = note
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			return errNoReconcileChanges
+		}
+		return nil
+	})
 }
 
 // StartPoolScrub triggers 2-phase Data Scrubbing for all volumes in a pool (or its RAID layers directly).
@@ -994,53 +993,58 @@ func (m *Manager) UpdatePoolSettings(poolID, name string, description, stripeCac
 	if err != nil {
 		return nil, err
 	}
-	idx := -1
-	for i := range cfg.Pools {
-		if cfg.Pools[i].ID == poolID {
-			idx = i
-			break
+	var updated PoolRecord
+	var discardsChanged bool
+	if err := m.updateConfig(func(cfg *PoolsConfig) error {
+		idx := -1
+		for i := range cfg.Pools {
+			if cfg.Pools[i].ID == poolID {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		return nil, fmt.Errorf("pool %q not found", poolID)
-	}
-	oldName := cfg.Pools[idx].Name
-	if clean := strings.TrimSpace(name); clean != "" {
-		cfg.Pools[idx].Name = clean
-		if oldName != "" && oldName != clean && len(cfg.DeactivatedDisks) > 0 {
-			for key, reason := range cfg.DeactivatedDisks {
-				if pName, kind, ok := deactivatedReasonPoolName(reason); ok && pName == oldName {
-					switch kind {
-					case "disconnected":
-						cfg.DeactivatedDisks[key] = "Disconnected from " + clean
-					case "replaced":
-						cfg.DeactivatedDisks[key] = "Replaced in " + clean
-					case "failed":
-						cfg.DeactivatedDisks[key] = strings.Replace(reason, "Failed in "+oldName, "Failed in "+clean, 1)
+		if idx < 0 {
+			return fmt.Errorf("pool %q not found", poolID)
+		}
+		oldName := cfg.Pools[idx].Name
+		if clean := strings.TrimSpace(name); clean != "" {
+			cfg.Pools[idx].Name = clean
+			if oldName != "" && oldName != clean && len(cfg.DeactivatedDisks) > 0 {
+				for key, reason := range cfg.DeactivatedDisks {
+					if pName, kind, ok := deactivatedReasonPoolName(reason); ok && pName == oldName {
+						switch kind {
+						case "disconnected":
+							cfg.DeactivatedDisks[key] = "Disconnected from " + clean
+						case "replaced":
+							cfg.DeactivatedDisks[key] = "Replaced in " + clean
+						case "failed":
+							cfg.DeactivatedDisks[key] = strings.Replace(reason, "Failed in "+oldName, "Failed in "+clean, 1)
+						}
 					}
 				}
 			}
 		}
-	}
-	if description != nil {
-		cfg.Pools[idx].Description = strings.TrimSpace(*description)
-	}
-	if stripeCacheSize != nil {
-		sc := strings.ToLower(strings.TrimSpace(*stripeCacheSize))
-		if sc != "smaller" {
-			sc = "default"
+		if description != nil {
+			cfg.Pools[idx].Description = strings.TrimSpace(*description)
 		}
-		cfg.Pools[idx].StripeCacheSize = sc
-	}
-	discardsChanged := false
-	if allowDiscards != nil && *allowDiscards != cfg.Pools[idx].AllowDiscards {
-		cfg.Pools[idx].AllowDiscards = *allowDiscards
-		discardsChanged = true
-	}
-	if err := m.saveConfig(cfg); err != nil {
+		if stripeCacheSize != nil {
+			sc := strings.ToLower(strings.TrimSpace(*stripeCacheSize))
+			if sc != "smaller" {
+				sc = "default"
+			}
+			cfg.Pools[idx].StripeCacheSize = sc
+		}
+		if allowDiscards != nil && *allowDiscards != cfg.Pools[idx].AllowDiscards {
+			cfg.Pools[idx].AllowDiscards = *allowDiscards
+			discardsChanged = true
+		}
+		updated = cfg.Pools[idx]
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	applyPoolStripeCache(cfg.Pools[idx])
+	cfg, _ = m.loadConfig()
+	applyPoolStripeCache(updated)
 	if discardsChanged {
 		if key, ok := m.rt.MasterKey(); ok {
 			noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
@@ -1050,12 +1054,12 @@ func (m *Manager) UpdatePoolSettings(poolID, name string, description, stripeCac
 				}
 				mapperPath := filepath.Join("/dev/mapper", v.MapperName)
 				if _, err := os.Stat(mapperPath); err == nil {
-					if err := refreshLUKS2Volume(key, noUdevEnv, v.MapperName, cfg.Pools[idx].AllowDiscards); err != nil {
+					if err := refreshLUKS2Volume(key, noUdevEnv, v.MapperName, updated.AllowDiscards); err != nil {
 						return nil, fmt.Errorf("refresh LUKS2 discards on %s: %w", v.Name, err)
 					}
 				}
 				if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); mounted {
-					remountOpt := btrfsRemountOptions(v.AtimeMode, m.effectiveCommitSec(v.CommitIntervalSec), cfg.Pools[idx].AllowDiscards)
+					remountOpt := btrfsRemountOptions(v.AtimeMode, m.effectiveCommitSec(v.CommitIntervalSec), updated.AllowDiscards)
 					if err := runCmd("", nil, "mount", "-o", remountOpt, v.MountPath); err != nil {
 						return nil, fmt.Errorf("remount discards on %s: %w", v.Name, err)
 					}
@@ -1063,73 +1067,75 @@ func (m *Manager) UpdatePoolSettings(poolID, name string, description, stripeCac
 			}
 		}
 	}
-	cp := cfg.Pools[idx]
-	return &cp, nil
+	return &updated, nil
 }
 
 // UpdateVolume updates volume properties, remounts atime/commit policy if needed, and optionally expands capacity online.
 func (m *Manager) UpdateVolume(volID string, req UpdateVolumeRequest) error {
-	cfg, err := m.loadConfig()
-	if err != nil {
-		return err
-	}
-	idx := -1
-	for i := range cfg.Volumes {
-		if cfg.Volumes[i].ID == volID {
-			idx = i
-			break
+	var updated VolumeRecord
+	var oldAtime, newAtime string
+	var oldCommit, newCommit int
+	var allowDiscards bool
+
+	if err := m.updateConfig(func(cfg *PoolsConfig) error {
+		idx := -1
+		for i := range cfg.Volumes {
+			if cfg.Volumes[i].ID == volID {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		return fmt.Errorf("volume %q not found", volID)
-	}
-	v := &cfg.Volumes[idx]
-	if clean := strings.TrimSpace(req.Name); clean != "" {
-		v.Name = clean
-	}
-	if req.Description != nil {
-		v.Description = strings.TrimSpace(*req.Description)
-	}
-	if req.LowCapacityThresholdPct != nil {
-		pct := *req.LowCapacityThresholdPct
-		if pct < 0 {
-			pct = 0
-		} else if pct > 50 {
-			pct = 50
+		if idx < 0 {
+			return fmt.Errorf("volume %q not found", volID)
 		}
-		v.LowCapacityThresholdPct = pct
-	}
-	oldAtime := normalizeAtimeMode(v.AtimeMode)
-	newAtime := oldAtime
-	if strings.TrimSpace(req.AtimeMode) != "" {
-		newAtime = normalizeAtimeMode(req.AtimeMode)
-		v.AtimeMode = newAtime
-	}
-	oldCommit, _ := normalizeCommitIntervalSec(v.CommitIntervalSec)
-	newCommit := oldCommit
-	if req.CommitIntervalSec != nil {
-		parsedCommit, err := normalizeCommitIntervalSec(*req.CommitIntervalSec)
-		if err != nil {
-			return err
+		v := &cfg.Volumes[idx]
+		if clean := strings.TrimSpace(req.Name); clean != "" {
+			v.Name = clean
 		}
-		newCommit = parsedCommit
-		v.CommitIntervalSec = newCommit
-	}
-	allowDiscards := false
-	for _, p := range cfg.Pools {
-		if p.ID == v.PoolID {
-			allowDiscards = p.AllowDiscards
-			break
+		if req.Description != nil {
+			v.Description = strings.TrimSpace(*req.Description)
 		}
-	}
-	if err := m.saveConfig(cfg); err != nil {
+		if req.LowCapacityThresholdPct != nil {
+			pct := *req.LowCapacityThresholdPct
+			if pct < 0 {
+				pct = 0
+			} else if pct > 50 {
+				pct = 50
+			}
+			v.LowCapacityThresholdPct = pct
+		}
+		oldAtime = normalizeAtimeMode(v.AtimeMode)
+		newAtime = oldAtime
+		if strings.TrimSpace(req.AtimeMode) != "" {
+			newAtime = normalizeAtimeMode(req.AtimeMode)
+			v.AtimeMode = newAtime
+		}
+		oldCommit, _ = normalizeCommitIntervalSec(v.CommitIntervalSec)
+		newCommit = oldCommit
+		if req.CommitIntervalSec != nil {
+			parsedCommit, err := normalizeCommitIntervalSec(*req.CommitIntervalSec)
+			if err != nil {
+				return err
+			}
+			newCommit = parsedCommit
+			v.CommitIntervalSec = newCommit
+		}
+		for _, p := range cfg.Pools {
+			if p.ID == v.PoolID {
+				allowDiscards = p.AllowDiscards
+				break
+			}
+		}
+		updated = *v
+		return nil
+	}); err != nil {
 		return err
 	}
 	if newAtime != oldAtime || newCommit != oldCommit {
-		if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); mounted {
+		if mounted, _, _, _ := inspectBtrfsMount(updated.MountPath); mounted {
 			remountOpt := btrfsRemountOptions(newAtime, m.effectiveCommitSec(newCommit), allowDiscards)
-			if err := runCmd("", nil, "mount", "-o", remountOpt, v.MountPath); err != nil {
-				return fmt.Errorf("remount %s (%s): %w", v.Name, remountOpt, err)
+			if err := runCmd("", nil, "mount", "-o", remountOpt, updated.MountPath); err != nil {
+				return fmt.Errorf("remount %s (%s): %w", updated.Name, remountOpt, err)
 			}
 		}
 	}
@@ -1204,6 +1210,18 @@ func (m *Manager) RemoveVolume(volID string) error {
 	m.setDeletingVolume(volID, true)
 	defer m.setDeletingVolume(volID, false)
 
+	vol := cfg.Volumes[idx]
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+
+	if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
+		if err := unmountSubtreeMounts(vol.MountPath, false, false); err != nil {
+			return fmt.Errorf("volume %s (%s) has busy nested mount: %w", vol.Name, vol.MountPath, err)
+		}
+		if err := unmountSubtreeMounts(vol.MountPath, true, false); err != nil {
+			return fmt.Errorf("unmount volume %s: %w", vol.MountPath, err)
+		}
+	}
+
 	for _, cache := range cfg.Caches {
 		if cache.VolumeID == volID {
 			if err := m.removeSSDCacheWithRecord(cache.ID, cache, cfg, nil); err != nil {
@@ -1224,15 +1242,8 @@ func (m *Manager) RemoveVolume(volID string) error {
 			if idx < 0 {
 				return fmt.Errorf("volume %q disappeared after cache removal", volID)
 			}
+			vol = cfg.Volumes[idx]
 			break
-		}
-	}
-	vol := cfg.Volumes[idx]
-	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-
-	if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
-		if err := runCmd("", nil, "umount", vol.MountPath); err != nil {
-			return fmt.Errorf("unmount volume %s: %w", vol.MountPath, err)
 		}
 	}
 	_ = os.Remove(vol.MountPath)
@@ -1256,11 +1267,21 @@ func (m *Manager) RemoveVolume(volID string) error {
 		}
 	}
 
-	cfg.Volumes = append(cfg.Volumes[:idx], cfg.Volumes[idx+1:]...)
-	if err := m.saveConfig(cfg); err != nil {
+	var remainVols []VolumeRecord
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		kept := make([]VolumeRecord, 0, len(latest.Volumes))
+		for _, v := range latest.Volumes {
+			if v.ID != volID {
+				kept = append(kept, v)
+			}
+		}
+		latest.Volumes = kept
+		remainVols = append([]VolumeRecord(nil), kept...)
+		return nil
+	}); err != nil {
 		return err
 	}
-	m.purgeSharedFoldersNotInVolumes(cfg.Volumes)
+	m.purgeSharedFoldersNotInVolumes(remainVols)
 	return nil
 }
 
@@ -1315,6 +1336,16 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		m.setDeletingVolume(cv.ID, true)
 		defer m.setDeletingVolume(cv.ID, false)
 	}
+	for _, vol := range childVols {
+		if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
+			if err := unmountSubtreeMounts(vol.MountPath, false, false); err != nil {
+				return fmt.Errorf("volume %s (%s) has busy nested mount: %w", vol.Name, vol.MountPath, err)
+			}
+			if err := unmountSubtreeMounts(vol.MountPath, true, false); err != nil {
+				return fmt.Errorf("unmount volume %s: %w", vol.Name, err)
+			}
+		}
+	}
 	var poolCaches []SSDCacheRecord
 	sysForCaches := system.CollectSystemInfo()
 	for _, cache := range cfg.Caches {
@@ -1348,11 +1379,6 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
 	for _, vol := range childVols {
-		if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
-			if err := runCmd("", nil, "umount", vol.MountPath); err != nil {
-				return fmt.Errorf("unmount volume %s: %w", vol.Name, err)
-			}
-		}
 		_ = os.Remove(vol.MountPath)
 
 		mapperPath := filepath.Join("/dev/mapper", vol.MapperName)
@@ -1417,41 +1443,70 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		_ = runCmd("", nil, "partx", "-d", "--nr", "3:128", disk)
 	}
 
-	cfg.Pools = append(cfg.Pools[:idx], cfg.Pools[idx+1:]...)
-	filteredSpares := make([]HotSpareRecord, 0, len(cfg.HotSpares))
-	for _, hs := range cfg.HotSpares {
-		if len(hs.PoolIDs) == 0 && hs.PoolID == "" {
-			filteredSpares = append(filteredSpares, hs)
-			continue
-		}
-		kept := make([]string, 0, len(hs.PoolIDs))
-		for _, pid := range hs.PoolIDs {
-			if pid != poolID {
-				kept = append(kept, pid)
+	var remainVols []VolumeRecord
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		pIdx := -1
+		for i := range latest.Pools {
+			if latest.Pools[i].ID == poolID {
+				pIdx = i
+				break
 			}
 		}
-		hs.PoolIDs = kept
-		hs.PoolID = ""
-		if len(kept) == 0 && len(hs.CacheIDs) == 0 {
-			continue
+		if pIdx >= 0 {
+			latest.Pools = append(latest.Pools[:pIdx], latest.Pools[pIdx+1:]...)
 		}
-		filteredSpares = append(filteredSpares, hs)
-	}
-	cfg.HotSpares = filteredSpares
-	if len(cfg.DeactivatedDisks) > 0 {
-		sysDisks := system.CollectSystemInfoCached(2 * time.Second).Disks
-		for key, reason := range cfg.DeactivatedDisks {
-			if pName, _, ok := deactivatedReasonPoolName(reason); ok && pName == pool.Name {
-				if !isDeactivatedKeyPresent(key, sysDisks) {
-					delete(cfg.DeactivatedDisks, key)
+		keptVols := make([]VolumeRecord, 0, len(latest.Volumes))
+		for _, v := range latest.Volumes {
+			if v.PoolID != poolID {
+				keptVols = append(keptVols, v)
+			}
+		}
+		latest.Volumes = keptVols
+		remainVols = append([]VolumeRecord(nil), keptVols...)
+
+		keptCaches := make([]SSDCacheRecord, 0, len(latest.Caches))
+		for _, c := range latest.Caches {
+			if c.PoolID != poolID {
+				keptCaches = append(keptCaches, c)
+			}
+		}
+		latest.Caches = keptCaches
+
+		filteredSpares := make([]HotSpareRecord, 0, len(latest.HotSpares))
+		for _, hs := range latest.HotSpares {
+			if len(hs.PoolIDs) == 0 && hs.PoolID == "" {
+				filteredSpares = append(filteredSpares, hs)
+				continue
+			}
+			kept := make([]string, 0, len(hs.PoolIDs))
+			for _, pid := range hs.PoolIDs {
+				if pid != poolID {
+					kept = append(kept, pid)
+				}
+			}
+			hs.PoolIDs = kept
+			hs.PoolID = ""
+			if len(kept) == 0 && len(hs.CacheIDs) == 0 {
+				continue
+			}
+			filteredSpares = append(filteredSpares, hs)
+		}
+		latest.HotSpares = filteredSpares
+		if len(latest.DeactivatedDisks) > 0 {
+			sysDisks := system.CollectSystemInfoCached(2 * time.Second).Disks
+			for key, reason := range latest.DeactivatedDisks {
+				if pName, _, ok := deactivatedReasonPoolName(reason); ok && pName == pool.Name {
+					if !isDeactivatedKeyPresent(key, sysDisks) {
+						delete(latest.DeactivatedDisks, key)
+					}
 				}
 			}
 		}
-	}
-	if err := m.saveConfig(cfg); err != nil {
+		return nil
+	}); err != nil {
 		return err
 	}
-	m.purgeSharedFoldersNotInVolumes(cfg.Volumes)
+	m.purgeSharedFoldersNotInVolumes(remainVols)
 	return nil
 }
 
@@ -1493,10 +1548,6 @@ func (m *Manager) GetSettings() (StorageSettings, error) {
 
 // UpdateSettings saves Data Scrubbing schedule and MD resync limits to pools.json and procfs.
 func (m *Manager) UpdateSettings(in StorageSettings) (StorageSettings, error) {
-	cfg, err := m.loadConfig()
-	if err != nil {
-		return StorageSettings{}, err
-	}
 	if in.ScrubSchedule.Enabled {
 		if in.ScrubSchedule.Frequency == "" {
 			in.ScrubSchedule.Frequency = "monthly"
@@ -1507,9 +1558,12 @@ func (m *Manager) UpdateSettings(in StorageSettings) (StorageSettings, error) {
 	} else {
 		in.ScrubSchedule.NextRun = ""
 	}
-	norm := normalizeStorageSettings(in, cfg.Pools)
-	cfg.Settings = norm
-	if err := m.saveConfig(cfg); err != nil {
+	var norm StorageSettings
+	if err := m.updateConfig(func(cfg *PoolsConfig) error {
+		norm = normalizeStorageSettings(in, cfg.Pools)
+		cfg.Settings = norm
+		return nil
+	}); err != nil {
 		return StorageSettings{}, err
 	}
 	applyRAIDSpeedLimits(norm.SpeedLimitMinKB, norm.SpeedLimitMaxKB)
@@ -1641,6 +1695,8 @@ func (m *Manager) AssignHotSpare(diskDev string, poolIDs, cacheIDs []string) (*H
 		return nil, fmt.Errorf("drive %s is already used by an SSD cache", diskDev)
 	}
 	sysInfo := system.CollectSystemInfo()
+	livePVs := m.probeLiveLVMPVs()
+	_, _ = reconcilePoolsWithLiveStorage(&cfg, sysInfo.Disks, sysInfo.Arrays, livePVs, "/sys")
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
 	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
 	for _, d := range sysInfo.Disks {
@@ -1697,6 +1753,8 @@ func (m *Manager) UpdateHotSpare(diskDev string, poolIDs, cacheIDs []string) (*H
 		return nil, err
 	}
 	sysInfo := system.CollectSystemInfo()
+	livePVs := m.probeLiveLVMPVs()
+	_, _ = reconcilePoolsWithLiveStorage(&cfg, sysInfo.Disks, sysInfo.Arrays, livePVs, "/sys")
 	resolveHotSpareRecords(&cfg, sysInfo.Disks)
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
 	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
@@ -1828,6 +1886,8 @@ func (m *Manager) ListHotSpares() ([]HotSpareView, error) {
 		return nil, err
 	}
 	sysInfo := system.CollectSystemInfo()
+	livePVs := m.probeLiveLVMPVs()
+	_, _ = reconcilePoolsWithLiveStorage(&cfg, sysInfo.Disks, sysInfo.Arrays, livePVs, "/sys")
 	resolveHotSpareRecords(&cfg, sysInfo.Disks)
 	return buildHotSpareViews(cfg, sysInfo.Disks), nil
 }

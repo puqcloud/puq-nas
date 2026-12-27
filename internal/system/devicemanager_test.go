@@ -292,3 +292,75 @@ func TestDeviceCollectorSyntheticSysfs(t *testing.T) {
 		t.Fatalf("unexpected formatted report:\n%s", txt)
 	}
 }
+
+func TestDeviceManagerModaliasOptionalInitFailedAndXeonUncore(t *testing.T) {
+	tmp := t.TempDir()
+	sysRoot := filepath.Join(tmp, "sys")
+	procRoot := filepath.Join(tmp, "proc")
+	modsRoot := filepath.Join(tmp, "lib/modules")
+	krel := "6.12.117+deb13-amd64"
+
+	_ = os.MkdirAll(filepath.Join(procRoot, "sys/kernel"), 0o755)
+	_ = os.WriteFile(filepath.Join(procRoot, "sys/kernel/osrelease"), []byte(krel+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "cpuinfo"), []byte("model name\t: Intel Xeon E5-2470 v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "meminfo"), []byte("MemTotal: 8192000 kB\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(procRoot, "modules"), []byte("broken_nic 16384 0 - Live 0x0\n"), 0o644)
+
+	_ = os.MkdirAll(filepath.Join(modsRoot, krel), 0o755)
+	_ = os.MkdirAll(filepath.Join(modsRoot, "optional"), 0o755)
+	_ = os.WriteFile(filepath.Join(modsRoot, krel, "modules.alias"), []byte(
+		"alias pci:v0000102Bd00000534sv*sd*bc*sc*i* mgag200\n"+
+			"alias pci:v000010ECd00008168sv*sd*bc*sc*i* broken_nic\n",
+	), 0o644)
+	optMan := filepath.Join(modsRoot, "optional/manifest.json")
+	_ = os.WriteFile(optMan, []byte(`{"kernel_release":"`+krel+`","drivers":{"mgag200":["/lib/modules/optional/mgag200.ko"]}}`), 0o644)
+
+	mkPCI := func(slot, vid, did, classHex, modalias string) {
+		d := filepath.Join(sysRoot, "bus/pci/devices", slot)
+		_ = os.MkdirAll(d, 0o755)
+		_ = os.WriteFile(filepath.Join(d, "vendor"), []byte("0x"+vid+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "device"), []byte("0x"+did+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "class"), []byte("0x"+classHex+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "modalias"), []byte(modalias+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(d, "enable"), []byte("1\n"), 0o644)
+	}
+
+	// 1. Matrox G200eR2 -> optional_available (no problem)
+	mkPCI("0000:06:00.0", "102b", "0534", "030000", "pci:v0000102Bd00000534sv00001028sd000004E0bc03sc00i00")
+	// 2. Xeon uncore bus 3f -> system function (no problem)
+	mkPCI("0000:3f:13.1", "8086", "0e34", "110100", "pci:v00008086d00000E34sv00008086sd00000000bc11sc01i00")
+	// 3. Loaded module broken_nic with unbound sysfs driver -> init_failed (problem)
+	mkPCI("0000:02:00.0", "10ec", "8168", "020000", "pci:v000010ECd00008168sv00001028sd000004E0bc02sc00i00")
+
+	c := NewDeviceCollector()
+	inv := c.Collect(DeviceProbeOptions{
+		SysRoot:              sysRoot,
+		ProcRoot:             procRoot,
+		DevRoot:              filepath.Join(tmp, "dev"),
+		ModulesRoot:          modsRoot,
+		OptionalManifestPath: optMan,
+		ForceRefresh:         true,
+	})
+	find := func(id string) *SystemDevice {
+		for _, cat := range inv.Categories {
+			for i := range cat.Devices {
+				if cat.Devices[i].ID == id {
+					return &cat.Devices[i]
+				}
+			}
+		}
+		return nil
+	}
+	mga := find("pci:0000:06:00.0")
+	if mga == nil || mga.Status != "optional_available" || mga.HasProblem {
+		t.Fatalf("expected optional_available without problem for Matrox, got %+v", mga)
+	}
+	uncore := find("pci:0000:3f:13.1")
+	if uncore == nil || uncore.Status != "working" || uncore.HasProblem {
+		t.Fatalf("expected working system function for Xeon uncore, got %+v", uncore)
+	}
+	broken := find("pci:0000:02:00.0")
+	if broken == nil || broken.Status != "init_failed" || !broken.HasProblem {
+		t.Fatalf("expected init_failed with problem for broken_nic, got %+v", broken)
+	}
+}

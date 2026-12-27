@@ -1519,7 +1519,10 @@ onBeforeUnmount(() => {
             <div class="mt-1 text-base font-semibold font-mono tabular-nums">
               <template v-if="sensorsSnap?.summary.total_power_w !== undefined">{{ sensorsSnap.summary.total_power_w.toFixed(1) }} W</template>
               <template v-else-if="sensorsSnap?.summary.inlet_temp_c !== undefined">{{ sensorsSnap.summary.inlet_temp_c.toFixed(1) }} °C</template>
-              <template v-else>—</template>
+              <template v-else>No data</template>
+            </div>
+            <div v-if="sensorsSnap?.summary.power_source" class="mt-0.5 text-[10px] text-slate-400 truncate">
+              {{ sensorsSnap.summary.power_source }}
             </div>
           </div>
           <div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">

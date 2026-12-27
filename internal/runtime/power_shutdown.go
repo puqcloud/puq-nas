@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"github.com/puqcloud/puq-nas/internal/system/fancontrol"
@@ -495,17 +496,49 @@ func finalizeMD0CleanReadOnly(md0Dir string) {
 }
 
 // StartACPIAndCADPowerListener disables hard Ctrl+Alt+Del reset (routing CAD to PID 1 SIGINT)
-// and monitors Linux /dev/input/event* for physical/ACPI power button presses (KEY_POWER=116).
+// and monitors Linux /dev/input/event* for physical/ACPI power button presses (KEY_POWER=116),
+// including input devices registered dynamically after daemon startup.
 func StartACPIAndCADPowerListener(stopCh <-chan struct{}, md0Dir string) {
 	if os.Geteuid() != 0 {
 		return
 	}
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_CAD_OFF)
 
-	evPaths, _ := filepath.Glob("/dev/input/event*")
-	for _, evPath := range evPaths {
-		go watchPowerButtonEventDevice(evPath, stopCh, md0Dir)
-	}
+	go func() {
+		var mu sync.Mutex
+		watched := make(map[string]bool)
+		scan := func() {
+			evPaths, _ := filepath.Glob("/dev/input/event*")
+			for _, evPath := range evPaths {
+				mu.Lock()
+				already := watched[evPath]
+				if !already {
+					watched[evPath] = true
+				}
+				mu.Unlock()
+				if already {
+					continue
+				}
+				go func(p string) {
+					watchPowerButtonEventDevice(p, stopCh, md0Dir)
+					mu.Lock()
+					delete(watched, p)
+					mu.Unlock()
+				}(evPath)
+			}
+		}
+		scan()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				scan()
+			}
+		}
+	}()
 }
 
 func watchPowerButtonEventDevice(evPath string, stopCh <-chan struct{}, md0Dir string) {

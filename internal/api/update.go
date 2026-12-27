@@ -346,7 +346,7 @@ func flashBootUSBImageDetailed(imgPath string, onDetail func(update.FlashProgres
 }
 
 func (s *Server) handleSystemOnlineUpdateStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireSession(w, r, false); !ok {
+	if _, ok := s.requireAdminSession(w, r); !ok {
 		return
 	}
 	if s.updater == nil {
@@ -445,7 +445,7 @@ func (s *Server) handleSystemOnlineUpdateDownloadAll(w http.ResponseWriter, r *h
 }
 
 func (s *Server) handleBootUSBProgress(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireSession(w, r, false); !ok {
+	if _, ok := s.requireAdminSession(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.getBootUSBProgress())

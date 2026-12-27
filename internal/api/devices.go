@@ -250,7 +250,7 @@ func readMD0MemberNames(mdstatPath string) map[string]bool {
 			if idx := strings.IndexByte(tok, '['); idx > 0 {
 				dev := tok[:idx]
 				dev = strings.TrimRight(dev, "0123456789")
-				if strings.HasSuffix(dev, "p") && strings.HasPrefix(dev, "nvme") {
+				if strings.HasSuffix(dev, "p") && len(dev) > 1 && dev[len(dev)-2] >= '0' && dev[len(dev)-2] <= '9' {
 					dev = strings.TrimSuffix(dev, "p")
 				}
 				if dev != "" {

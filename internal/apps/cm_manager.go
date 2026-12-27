@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -560,19 +562,22 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 		if len(parsed.Services) == 0 {
 			return CMProjectDetail{}, errors.New("compose.yaml must define at least one service under services:")
 		}
-		if verr := validateVisualDevices(parsed); verr != nil {
-			return CMProjectDetail{}, verr
+		if err := validateVisualDevices(parsed); err != nil {
+			return CMProjectDetail{}, err
+		}
+		if err := validateComposeSecurityPolicy(parsed); err != nil {
+			return CMProjectDetail{}, err
 		}
 	} else {
 		if strings.TrimSpace(req.ComposeYAML) == "" && (req.Visual == nil || len(req.Visual.Services) == 0) {
 			return CMProjectDetail{}, errors.New("compose.yaml content or visual services are required")
 		}
-		if err := os.MkdirAll(projDir, 0o755); err != nil {
-			return CMProjectDetail{}, fmt.Errorf("create project directory: %w", err)
-		}
 		if req.Visual != nil && len(req.Visual.Services) > 0 {
 			if verr := validateVisualDevices(*req.Visual); verr != nil {
 				return CMProjectDetail{}, verr
+			}
+			if serr := validateComposeSecurityPolicy(*req.Visual); serr != nil {
+				return CMProjectDetail{}, serr
 			}
 			yamlContent = RenderVisualToComposeYAML(name, *req.Visual)
 		} else {
@@ -595,6 +600,12 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 			if verr := validateVisualDevices(parsed); verr != nil {
 				return CMProjectDetail{}, verr
 			}
+			if serr := validateComposeSecurityPolicy(parsed); serr != nil {
+				return CMProjectDetail{}, serr
+			}
+		}
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			return CMProjectDetail{}, fmt.Errorf("create project directory: %w", err)
 		}
 		if err := os.WriteFile(composePath, []byte(yamlContent), 0o644); err != nil {
 			return CMProjectDetail{}, fmt.Errorf("write compose.yaml: %w", err)
@@ -650,6 +661,9 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 		if verr := validateVisualDevices(*visual); verr != nil {
 			return CMProjectDetail{}, verr
 		}
+		if serr := validateComposeSecurityPolicy(*visual); serr != nil {
+			return CMProjectDetail{}, serr
+		}
 		composeYAML = RenderVisualToComposeYAML(proj.Name, *visual)
 	}
 	if strings.TrimSpace(composeYAML) == "" {
@@ -671,6 +685,9 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 	}
 	if verr := validateVisualDevices(parsed); verr != nil {
 		return CMProjectDetail{}, verr
+	}
+	if serr := validateComposeSecurityPolicy(parsed); serr != nil {
+		return CMProjectDetail{}, serr
 	}
 	if err := os.WriteFile(proj.ComposeFile, []byte(strings.TrimSpace(composeYAML)+"\n"), 0o644); err != nil {
 		return CMProjectDetail{}, fmt.Errorf("save compose.yaml: %w", err)
@@ -1778,6 +1795,9 @@ func (m *Manager) SaveRegistry(reg CMRegistry, actor string) (CMRegistry, error)
 	if reg.Name == "" || reg.URL == "" {
 		return CMRegistry{}, errors.New("registry name and URL are required")
 	}
+	if err := validateCMRegistryURL(reg.URL); err != nil {
+		return CMRegistry{}, err
+	}
 	reg.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	m.cmMu.Lock()
@@ -1793,8 +1813,13 @@ func (m *Manager) SaveRegistry(reg CMRegistry, actor string) (CMRegistry, error)
 		found := false
 		for i := range m.cmRegistries {
 			if m.cmRegistries[i].ID == reg.ID {
+				sameEndpoint := sameRegistryOrigin(m.cmRegistries[i].URL, reg.URL)
 				if reg.Password == "" || reg.Password == "********" {
-					reg.Password = m.cmRegistries[i].Password
+					if sameEndpoint {
+						reg.Password = m.cmRegistries[i].Password
+					} else {
+						reg.Password = ""
+					}
 				}
 				reg.BuiltIn = m.cmRegistries[i].BuiltIn
 				if reg.Active {
@@ -2028,8 +2053,12 @@ func (m *Manager) CreateUserNetwork(ctx context.Context, req CreateUserNetworkRe
 		return "", errors.New("Docker Engine is not available")
 	}
 	name := strings.TrimSpace(req.Name)
-	if name == "" || strings.HasPrefix(name, "puqapp-") {
+	if !isValidCMNetworkName(name) || strings.HasPrefix(name, "puqapp-") {
 		return "", errors.New("invalid network name")
+	}
+	switch strings.ToLower(name) {
+	case "bridge", "host", "none", "ingress":
+		return "", errors.New("reserved network name cannot be used")
 	}
 	driver := strings.TrimSpace(req.Driver)
 	if driver == "" {
@@ -2044,6 +2073,14 @@ func (m *Manager) CreateUserNetwork(ctx context.Context, req CreateUserNetworkRe
 	}
 	var ipam *docker.NetworkIPAM
 	if strings.TrimSpace(req.Subnet) != "" {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(req.Subnet)); err != nil {
+			return "", fmt.Errorf("invalid subnet CIDR %q", req.Subnet)
+		}
+		if gw := strings.TrimSpace(req.Gateway); gw != "" {
+			if _, err := netip.ParseAddr(gw); err != nil {
+				return "", fmt.Errorf("invalid gateway IP %q", req.Gateway)
+			}
+		}
 		ipam = &docker.NetworkIPAM{
 			Driver: "default",
 			Config: []docker.NetworkIPAMConfig{{
@@ -2201,6 +2238,69 @@ func validateVisualDevices(model CMVisualModel) error {
 	return nil
 }
 
+func validateComposeSecurityPolicy(model CMVisualModel) error {
+	dangerousCaps := map[string]bool{
+		"SYS_ADMIN": true, "SYS_MODULE": true, "SYS_RAWIO": true, "SYS_PTRACE": true,
+		"SYS_BOOT": true, "MAC_ADMIN": true, "MAC_OVERRIDE": true, "DAC_READ_SEARCH": true, "ALL": true,
+	}
+	for _, svc := range model.Services {
+		if svc.Privileged {
+			return fmt.Errorf("service %s: privileged mode is forbidden in Container Manager", svc.Name)
+		}
+		for _, ns := range []struct{ kind, val string }{{"pid", svc.PidMode}, {"ipc", svc.IpcMode}} {
+			if strings.EqualFold(strings.TrimSpace(ns.val), "host") {
+				return fmt.Errorf("service %s: %s: host namespace is forbidden in Container Manager", svc.Name, ns.kind)
+			}
+		}
+		for _, capName := range svc.CapAdd {
+			normCap := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(capName)), "CAP_")
+			if dangerousCaps[normCap] {
+				return fmt.Errorf("service %s: capability %s is forbidden in Container Manager", svc.Name, capName)
+			}
+		}
+		for _, mnt := range svc.Volumes {
+			src := strings.TrimSpace(mnt.Source)
+			if src == "" {
+				continue
+			}
+			isBind := strings.EqualFold(strings.TrimSpace(mnt.Type), "bind") ||
+				strings.HasPrefix(src, "/") || strings.HasPrefix(src, ".") ||
+				strings.HasPrefix(src, "~") || strings.Contains(src, "/")
+			if !isBind {
+				continue
+			}
+			if strings.Contains(src, "..") {
+				return fmt.Errorf("service %s volume %q: path traversal is not allowed", svc.Name, src)
+			}
+			clean := filepath.Clean(src)
+			low := strings.ToLower(clean)
+			if strings.Contains(low, "docker.sock") {
+				return fmt.Errorf("service %s volume %q: mounting docker.sock is forbidden", svc.Name, src)
+			}
+			if (clean == "/etc/localtime" || clean == "/usr/share/zoneinfo") && mnt.ReadOnly {
+				continue
+			}
+			if strings.HasPrefix(clean, "/mnt/puq-docker-vdisks/") {
+				if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+					if !strings.HasPrefix(resolved, "/mnt/puq-docker-vdisks/") {
+						return fmt.Errorf("service %s volume %q: symlink escapes allowed storage", svc.Name, src)
+					}
+				}
+				continue
+			}
+			if _, err := ValidateUserProjectPath(clean); err != nil {
+				return fmt.Errorf("service %s volume %q: %w", svc.Name, src, err)
+			}
+			if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+				if _, rErr := ValidateUserProjectPath(resolved); rErr != nil {
+					return fmt.Errorf("service %s volume %q: symlink escapes allowed storage", svc.Name, src)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Helper for parsing integer strings safely.
 func parseIntOrZero(s string) int {
 	v, _ := strconv.Atoi(strings.TrimSpace(s))
@@ -2209,3 +2309,76 @@ func parseIntOrZero(s string) int {
 
 // unused helper placeholder to keep storage import cleanly used if needed
 var _ = storage.RoleDockerEngine
+
+var cmNetNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+
+func isValidCMNetworkName(name string) bool {
+	return cmNetNameRe.MatchString(name)
+}
+
+func validateCMRegistryURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid registry URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("registry URL must use https://")
+	}
+	if u.User != nil {
+		return errors.New("registry URL must not embed credentials")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("registry URL hostname is required")
+	}
+	lowHost := strings.ToLower(host)
+	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") || strings.HasSuffix(lowHost, ".local") {
+		return fmt.Errorf("registry host %q is not allowed", host)
+	}
+	if p := u.Port(); p != "" {
+		portNum, perr := strconv.Atoi(p)
+		if perr != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("invalid registry port %q", p)
+		}
+	}
+	checkIP := func(ip netip.Addr) error {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			return fmt.Errorf("registry IP %s is not allowed", ip.String())
+		}
+		return nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return checkIP(addr)
+	}
+	if ips, err := net.LookupIP(host); err == nil {
+		for _, ip := range ips {
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				if err := checkIP(addr); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func sameRegistryOrigin(a, b string) bool {
+	ua, ea := url.Parse(strings.TrimSpace(a))
+	ub, eb := url.Parse(strings.TrimSpace(b))
+	if ea != nil || eb != nil {
+		return false
+	}
+	portOf := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Hostname(), ub.Hostname()) &&
+		portOf(ua) == portOf(ub)
+}

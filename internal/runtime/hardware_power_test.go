@@ -89,4 +89,18 @@ func TestHardwarePowerConfigValidationAndApply(t *testing.T) {
 	if !st2.Hibernation.ActiveSyncPaused || len(hdparmCalls) != 0 {
 		t.Fatalf("expected spindown paused during RAID resync, paused=%v calls=%+v", st2.Hibernation.ActiveSyncPaused, hdparmCalls)
 	}
+
+	// BUG-T-055: Reject virtual/loopback/traversal WoL NICs and traversal LED keys.
+	for _, badNIC := range []string{"lo", "docker0", "../eth0", "bogus99"} {
+		if _, err := normalizeHardwarePowerConfigWithSysRoot(HardwarePowerConfig{
+			WoLEnabledInterfaces: []string{badNIC},
+		}, sysRoot); err == nil {
+			t.Fatalf("expected error for invalid WoL NIC %q", badNIC)
+		}
+	}
+	if _, err := normalizeHardwarePowerConfigWithSysRoot(HardwarePowerConfig{
+		LEDBrightness: map[string]int{"../../etc/passwd": 1},
+	}, sysRoot); err == nil {
+		t.Fatalf("expected error for traversal LED key")
+	}
 }

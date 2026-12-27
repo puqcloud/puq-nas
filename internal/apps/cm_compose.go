@@ -450,8 +450,51 @@ func parseComposeConfigJSON(projectName string, raw []byte) (CMVisualModel, erro
 			NetworkMode:   asString(s["network_mode"]),
 			CPUSet:        asString(s["cpuset"]),
 			User:          asString(s["user"]),
+			Privileged:    asBool(s["privileged"]),
+			ReadOnlyRoot:  asBool(s["read_only"]),
+			PidsLimit:     asInt64(s["pids_limit"]),
+			ShmSize:       formatComposeShmSize(s["shm_size"]),
+			PidMode:       asString(s["pid"]),
+			IpcMode:       asString(s["ipc"]),
 			Environment:   make(map[string]string),
 			Labels:        make(map[string]string),
+		}
+		if epSlice, ok := s["entrypoint"].([]any); ok {
+			var parts []string
+			for _, p := range epSlice {
+				parts = append(parts, asString(p))
+			}
+			vs.Entrypoint = strings.Join(parts, " ")
+		} else if epStr := asString(s["entrypoint"]); epStr != "" {
+			vs.Entrypoint = epStr
+		}
+		if capAdd, ok := s["cap_add"].([]any); ok {
+			for _, c := range capAdd {
+				if cs := strings.TrimSpace(asString(c)); cs != "" {
+					vs.CapAdd = append(vs.CapAdd, cs)
+				}
+			}
+		}
+		if capDrop, ok := s["cap_drop"].([]any); ok {
+			for _, c := range capDrop {
+				if cs := strings.TrimSpace(asString(c)); cs != "" {
+					vs.CapDrop = append(vs.CapDrop, cs)
+				}
+			}
+		}
+		if secOpt, ok := s["security_opt"].([]any); ok {
+			for _, so := range secOpt {
+				if sos := strings.TrimSpace(asString(so)); sos != "" {
+					vs.SecurityOpt = append(vs.SecurityOpt, sos)
+				}
+			}
+		}
+		if logMap, ok := s["logging"].(map[string]any); ok {
+			vs.LogDriver = asString(logMap["driver"])
+			if opts, ok := logMap["options"].(map[string]any); ok {
+				vs.LogMaxSize = asString(opts["max-size"])
+				vs.LogMaxFile = asString(opts["max-file"])
+			}
 		}
 		if cmdSlice, ok := s["command"].([]any); ok {
 			var parts []string
@@ -737,7 +780,15 @@ func parseComposeFallbackYAML(raw string) CMVisualModel {
 					case "user":
 						currentSvc.User = val
 					case "privileged":
-						currentSvc.Privileged = val == "true"
+						currentSvc.Privileged = strings.EqualFold(val, "true")
+					case "read_only":
+						currentSvc.ReadOnlyRoot = strings.EqualFold(val, "true")
+					case "pids_limit":
+						currentSvc.PidsLimit = asInt64(val)
+					case "pid":
+						currentSvc.PidMode = val
+					case "ipc":
+						currentSvc.IpcMode = val
 					}
 				}
 				continue
@@ -745,6 +796,12 @@ func parseComposeFallbackYAML(raw string) CMVisualModel {
 			if indent >= 6 && strings.HasPrefix(trimmed, "- ") {
 				item := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 				switch subSection {
+				case "cap_add":
+					currentSvc.CapAdd = append(currentSvc.CapAdd, item)
+				case "cap_drop":
+					currentSvc.CapDrop = append(currentSvc.CapDrop, item)
+				case "security_opt":
+					currentSvc.SecurityOpt = append(currentSvc.SecurityOpt, item)
 				case "ports":
 					parts := strings.Split(item, ":")
 					if len(parts) == 2 {
@@ -775,6 +832,15 @@ func parseComposeFallbackYAML(raw string) CMVisualModel {
 				k, v, _ := strings.Cut(trimmed, ":")
 				val := unquoteYAML(strings.TrimSpace(v))
 				switch subSection {
+				case "logging":
+					switch strings.TrimSpace(k) {
+					case "driver":
+						currentSvc.LogDriver = val
+					case "max-size":
+						currentSvc.LogMaxSize = val
+					case "max-file":
+						currentSvc.LogMaxFile = val
+					}
 				case "environment":
 					currentSvc.Environment[strings.TrimSpace(k)] = val
 				case "labels":
@@ -896,4 +962,35 @@ func asBool(v any) bool {
 		return b
 	}
 	return false
+}
+
+func formatComposeShmSize(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		n := int64(x)
+		if n <= 0 {
+			return ""
+		}
+		if n%(1024*1024) == 0 {
+			return fmt.Sprintf("%dm", n/(1024*1024))
+		}
+		if n%1024 == 0 {
+			return fmt.Sprintf("%dk", n/1024)
+		}
+		return strconv.FormatInt(n, 10)
+	case int64:
+		if x <= 0 {
+			return ""
+		}
+		if x%(1024*1024) == 0 {
+			return fmt.Sprintf("%dm", x/(1024*1024))
+		}
+		return strconv.FormatInt(x, 10)
+	default:
+		return ""
+	}
 }

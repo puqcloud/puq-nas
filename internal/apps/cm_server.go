@@ -235,6 +235,12 @@ func (s *Server) handleCMProjectImportInspect(w http.ResponseWriter, r *http.Req
 		writeAppError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if strings.TrimSpace(req.SourcePath) != "" {
+		if err := s.mgr.authorizeCMPath(cmActor(r), isAdminRequest(r), req.SourcePath, false); err != nil {
+			writeCMError(w, err)
+			return
+		}
+	}
 	preview, err := s.mgr.InspectProjectImport(r.Context(), req)
 	if err != nil {
 		writeAppError(w, http.StatusBadRequest, err.Error())
@@ -251,6 +257,12 @@ func (s *Server) handleCMProjectImport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAppError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if strings.TrimSpace(req.SourcePath) != "" {
+		if err := s.mgr.authorizeCMPath(cmActor(r), isAdminRequest(r), req.SourcePath, false); err != nil {
+			writeCMError(w, err)
+			return
+		}
 	}
 	detail, err := s.mgr.ImportUserProject(r.Context(), req, cmActor(r))
 	if err != nil {
@@ -559,7 +571,7 @@ func (s *Server) handleCMFSList(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
-	entries, err := s.mgr.ListCMBrowseDir(r.Context(), r.URL.Query().Get("path"))
+	entries, err := s.mgr.ListCMBrowseDir(r.Context(), cmActor(r), isAdminRequest(r), r.URL.Query().Get("path"))
 	if err != nil {
 		writeCMError(w, err)
 		return
@@ -573,13 +585,18 @@ func (s *Server) handleCMFSMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		ParentPath string `json:"parent_path"`
+		Path       string `json:"path"`
 		Name       string `json:"name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
 		writeAppError(w, http.StatusBadRequest, "invalid mkdir payload")
 		return
 	}
-	ent, err := s.mgr.CreateCMBrowseDir(r.Context(), body.ParentPath, body.Name)
+	parentPath := strings.TrimSpace(body.ParentPath)
+	if parentPath == "" {
+		parentPath = strings.TrimSpace(body.Path)
+	}
+	ent, err := s.mgr.CreateCMBrowseDir(r.Context(), cmActor(r), isAdminRequest(r), parentPath, body.Name)
 	if err != nil {
 		writeCMError(w, err)
 		return

@@ -321,14 +321,14 @@ func DefaultCatalog() []CatalogItem {
 			DebianFirmwareSubdirs: []string{"amdgpu"},
 		},
 		{
-			ID:           "virtio-qemu-guest",
-			Name:         "VirtIO GPU & QEMU Virtual Display Driver Pack",
-			Version:      "6.12-trixie",
-			Category:     "virtualization",
-			Vendor:       "Linux Kernel / VirtIO",
-			Description:  "Enables on-demand VirtIO GPU, Bochs VGA (1234:1111), and QXL DRM kernel modules (/dev/dri/card*) for virtualized testbeds and headless VM consoles.",
-			SPDXLicense:  "GPL-2.0-only",
-			RequiresEULA: true,
+			ID:               "virtio-qemu-guest",
+			Name:             "VirtIO GPU & QEMU Virtual Display Driver Pack",
+			Version:          "6.12-trixie",
+			Category:         "virtualization",
+			Vendor:           "Linux Kernel / VirtIO",
+			Description:      "Enables on-demand VirtIO GPU, Bochs VGA (1234:1111), and QXL DRM kernel modules (/dev/dri/card*) for virtualized testbeds and headless VM consoles.",
+			SPDXLicense:      "GPL-2.0-only",
+			RequiresEULA:     true,
 			EULAText: `LINUX KERNEL VIRTIO / DRM MODULE ACTIVATION NOTICE
 
 1. The virtio_gpu, bochs, and qxl kernel modules are free software licensed under GNU GPL v2.0-only from Debian 13 trixie main.
@@ -337,6 +337,20 @@ func DefaultCatalog() []CatalogItem {
 			CDIDevice:        "puqnas.io/gpu=all",
 			ModuleKeys:       []string{"drm_prereqs", "bochs", "virtio_gpu", "qxl"},
 			MatchDeviceIDs:   []string{"1234:1111", "1af4:1050", "1b36:0100"},
+			MatchClassPrefix: "03",
+		},
+		{
+			ID:               "server-bmc-display",
+			Name:             "Server BMC Display Driver Pack (Matrox G200e / ASPEED)",
+			Version:          "6.12-trixie",
+			Category:         "gpu",
+			Vendor:           "Matrox / ASPEED (Linux Kernel DRM)",
+			Description:      "Enables on-demand mgag200 (Matrox G200e) and ast (ASPEED BMC) DRM kernel drivers for server management VGA controllers.",
+			SPDXLicense:      "GPL-2.0-only",
+			RequiresEULA:     false,
+			InstallMode:      InstallModeBuiltin,
+			ModuleKeys:       []string{"drm_prereqs", "mgag200", "ast"},
+			MatchVendors:     []string{"102b", "1a03"},
 			MatchClassPrefix: "03",
 		},
 		{

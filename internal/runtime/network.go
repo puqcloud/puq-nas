@@ -397,9 +397,30 @@ func ValidateNetworkConfig(in NetworkConfig) (NetworkConfig, error) {
 			} else {
 				cfg.DefaultGatewayInterface = ""
 			}
-		} else if curIface := ifaceByName[cfg.DefaultGatewayInterface]; curIface != nil && curIface.IPv4Mode == "none" {
-			cfg.DefaultGatewayInterface = ""
+		} else if curIface := ifaceByName[cfg.DefaultGatewayInterface]; curIface != nil {
+			if curIface.IPv4Mode == "none" {
+				cfg.DefaultGatewayInterface = ""
+			} else if curIface.Kind == "bridge" && len(curIface.Slaves) == 0 {
+				return cfg, fmt.Errorf("bridge %q without member interfaces cannot be used as default gateway interface", curIface.Name)
+			}
 		}
+	}
+	physicalCount := 0
+	physicalL3Count := 0
+	for i := range cfg.Interfaces {
+		ic := &cfg.Interfaces[i]
+		if ic.Kind == "bridge" && len(ic.Slaves) == 0 && (ic.IPv4Mode == "dhcp" || ic.SetDefaultGateway) {
+			return cfg, fmt.Errorf("bridge %q without member interfaces cannot use DHCP or be default gateway", ic.Name)
+		}
+		if ic.Kind == "physical" {
+			physicalCount++
+			if ic.IPv4Mode != "none" || slaveToMaster[ic.Name] != "" {
+				physicalL3Count++
+			}
+		}
+	}
+	if physicalCount > 0 && physicalL3Count == 0 {
+		return cfg, errors.New("at least one physical network interface must remain configured or attached to a bridge/bond")
 	}
 	if cfg.DefaultGatewayInterface == "" {
 		for i := range cfg.Interfaces {
@@ -752,6 +773,26 @@ func (m *Manager) GetNetworkOverview() (NetworkOverview, error) {
 	m.mu.Unlock()
 
 	ifaces, routes, defGW, defDev, v6GW := collectLiveInterfaces(cfg)
+	liveByName := make(map[string]LiveInterfaceInfo, len(ifaces))
+	for _, li := range ifaces {
+		liveByName[li.Name] = li
+	}
+	for i := range cfg.Interfaces {
+		ic := &cfg.Interfaces[i]
+		if (ic.Kind == "bridge" || ic.Kind == "bond") && len(ic.Slaves) == 0 {
+			if li, ok := liveByName[ic.Name]; ok && len(li.Config.Slaves) > 0 {
+				ic.Slaves = append([]string(nil), li.Config.Slaves...)
+			}
+		}
+	}
+	enslavedInCfg := buildSlaveMasterMap(cfg.Interfaces)
+	for i := range cfg.Interfaces {
+		ic := &cfg.Interfaces[i]
+		if enslavedInCfg[ic.Name] != "" && !ic.VLANEnabled {
+			ic.IPv4Mode = "none"
+			ic.SetDefaultGateway = false
+		}
+	}
 	if cfg.DefaultGatewayInterface == "" && defDev != "" {
 		cfg.DefaultGatewayInterface = defDev
 	}
@@ -1321,6 +1362,9 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 			curSlaves, _ := readLiveVirtualDetails(iface.Name, "bridge")
 			for _, old := range curSlaves {
 				if system.IsInternalContainerInterface(old, "/sys") {
+					continue
+				}
+				if iface.Name == defaultGWDev && len(iface.Slaves) == 0 {
 					continue
 				}
 				if !slices.Contains(iface.Slaves, old) {

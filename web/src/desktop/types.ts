@@ -695,6 +695,7 @@ export interface SSDCacheRecord {
   disks: string[]
   partitions: string[]
   size_bytes: number
+  chunk_size_bytes?: number
   created_at: string
 }
 
@@ -2377,6 +2378,8 @@ export interface SensorReading {
   category: string
   source: string
   chip?: string
+  source_detail?: string
+  measured_at?: string
   unit: string
   value: number
   has_numeric: boolean
@@ -2405,6 +2408,8 @@ export interface SensorSummary {
   system_temp_c?: number
   inlet_temp_c?: number
   total_power_w?: number
+  power_source?: string
+  power_measured_at?: string
   active_fan_count: number
   min_fan_rpm?: number
   max_fan_rpm?: number

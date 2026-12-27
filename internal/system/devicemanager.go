@@ -5,10 +5,12 @@ package system
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -141,14 +143,16 @@ type DeviceInventory struct {
 
 // DeviceProbeOptions configures sysfs/procfs paths and optional disk status hints.
 type DeviceProbeOptions struct {
-	SysRoot      string
-	ProcRoot     string
-	DevRoot      string
-	PCIIDsPath   string
-	USBIDsPath   string
-	DiskHints    map[string]DiskStatusHint
-	ForceRefresh bool
-	RescanHook   func(context.Context) error
+	SysRoot              string
+	ProcRoot             string
+	DevRoot              string
+	ModulesRoot          string
+	OptionalManifestPath string
+	PCIIDsPath           string
+	USBIDsPath           string
+	DiskHints            map[string]DiskStatusHint
+	ForceRefresh         bool
+	RescanHook           func(context.Context) error
 }
 
 // DeviceCollector caches hardware ID tables and short-lived sysfs snapshots.
@@ -190,12 +194,14 @@ var (
 	fallbackPCIVendors = map[string]string{
 		"1000": "Broadcom / LSI",
 		"1022": "Advanced Micro Devices, Inc. [AMD]",
+		"102b": "Matrox Electronics Systems Ltd.",
 		"10de": "NVIDIA Corporation",
 		"10ec": "Realtek Semiconductor Co., Ltd.",
 		"1234": "QEMU Virtual Graphics",
 		"14e4": "Broadcom Inc.",
 		"15ad": "VMware",
 		"15b3": "Mellanox Technologies",
+		"1a03": "ASPEED Technology, Inc.",
 		"1af4": "Red Hat, Inc. (VirtIO)",
 		"1b21": "ASMedia Technology Inc.",
 		"1b36": "Red Hat, Inc. (QEMU PCI)",
@@ -463,13 +469,15 @@ func collectRawSnapshot(opts DeviceProbeOptions, pciDB, usbDB *idsDatabase) *dev
 	}
 
 	procMods := readProcModules(filepath.Join(opts.ProcRoot, "modules"))
+	aliasIdx := loadModaliasIndex(opts)
+	optionalMods := loadOptionalModulesSet(opts)
 	devices := make([]SystemDevice, 0, 48)
 
 	// 1. System & Processors
 	devices = append(devices, collectSystemCoreDevices(opts)...)
 
 	// 2. PCI Devices (parse first so Network Adapters & Storage Controllers can merge backing PCI slots)
-	pciDevices, pciBySlot := collectPCIDevices(opts, pciDB, procMods)
+	pciDevices, pciBySlot := collectPCIDevices(opts, pciDB, procMods, aliasIdx, optionalMods)
 	consumedPCISlots := make(map[string]bool)
 
 	// 3. Network Adapters (/sys/class/net/*) + unbound 02xxxx PCI NICs
@@ -801,6 +809,109 @@ func lookupPCINames(db *idsDatabase, vid, did, svid, sdid, classHex string) (vNa
 	return
 }
 
+type modaliasRule struct {
+	pattern string
+	module  string
+}
+
+type modaliasIndex struct {
+	pciRules []modaliasRule
+}
+
+func loadModaliasIndex(opts DeviceProbeOptions) modaliasIndex {
+	modsRoot := opts.ModulesRoot
+	if modsRoot == "" {
+		modsRoot = "/lib/modules"
+	}
+	var aliasPath string
+	if krel := readTrimmedFile(filepath.Join(opts.ProcRoot, "sys/kernel/osrelease")); krel != "" {
+		cand := filepath.Join(modsRoot, krel, "modules.alias")
+		if _, err := os.Stat(cand); err == nil {
+			aliasPath = cand
+		}
+	}
+	if aliasPath == "" {
+		if matches, _ := filepath.Glob(filepath.Join(modsRoot, "*", "modules.alias")); len(matches) > 0 {
+			aliasPath = matches[0]
+		}
+	}
+	if aliasPath == "" {
+		return modaliasIndex{}
+	}
+	f, err := os.Open(aliasPath)
+	if err != nil {
+		return modaliasIndex{}
+	}
+	defer f.Close()
+	var idx modaliasIndex
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "alias ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		pat := fields[1]
+		mod := normalizeModName(fields[2])
+		if strings.HasPrefix(pat, "pci:") {
+			idx.pciRules = append(idx.pciRules, modaliasRule{pattern: pat, module: mod})
+		}
+	}
+	return idx
+}
+
+func (idx modaliasIndex) matchPCI(modalias string) string {
+	if modalias == "" || len(idx.pciRules) == 0 {
+		return ""
+	}
+	for _, r := range idx.pciRules {
+		if ok, _ := path.Match(r.pattern, modalias); ok {
+			return r.module
+		}
+	}
+	return ""
+}
+
+func loadOptionalModulesSet(opts DeviceProbeOptions) map[string]bool {
+	out := make(map[string]bool)
+	manPath := opts.OptionalManifestPath
+	if manPath == "" {
+		manPath = "/lib/modules/optional/manifest.json"
+	}
+	raw, err := os.ReadFile(manPath)
+	if err == nil {
+		var parsed struct {
+			Drivers map[string][]string `json:"drivers"`
+		}
+		if json.Unmarshal(raw, &parsed) == nil {
+			for _, list := range parsed.Drivers {
+				for _, p := range list {
+					base := filepath.Base(p)
+					base = strings.TrimSuffix(base, ".ko.zst")
+					base = strings.TrimSuffix(base, ".ko.xz")
+					base = strings.TrimSuffix(base, ".ko")
+					if base != "" {
+						out[normalizeModName(base)] = true
+					}
+				}
+			}
+		}
+	}
+	if modsRoot := opts.ModulesRoot; modsRoot == "" {
+		modsRoot = "/lib/modules"
+	} else if ents, err := os.ReadDir(filepath.Join(modsRoot, "optional")); err == nil {
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".ko") {
+				out[normalizeModName(strings.TrimSuffix(e.Name(), ".ko"))] = true
+			}
+		}
+	}
+	return out
+}
+
 func isPassivePCIClass(classHex string) bool {
 	if len(classHex) < 4 {
 		return false
@@ -810,10 +921,21 @@ func isPassivePCIClass(classHex string) bool {
 	switch prefix4 {
 	case "0600", "0601", "0602", "0603", "0604", "0680",
 		"0500", "0800", "0801", "0802", "0803", "0880",
-		"0780", "0c05", "0c80", "1180":
+		"0780", "0c05", "0c80", "1100", "1101", "1180":
 		return true
 	}
-	return prefix2 == "05" || prefix2 == "06"
+	return prefix2 == "05" || prefix2 == "06" || prefix2 == "08" || prefix2 == "11"
+}
+
+func isPassiveSystemPCIDevice(vid, did, classHex, slot string) bool {
+	if isPassivePCIClass(classHex) {
+		return true
+	}
+	// Intel Xeon uncore / IMC / QPI registers typically reside on high PCI buses (0x3f, 0x7f, 0xff).
+	if vid == "8086" && (strings.Contains(slot, ":3f:") || strings.Contains(slot, ":7f:") || strings.Contains(slot, ":ff:")) {
+		return true
+	}
+	return false
 }
 
 func classifyPCICategory(classHex string) string {
@@ -839,7 +961,7 @@ func classifyPCICategory(classHex string) string {
 	}
 }
 
-func collectPCIDevices(opts DeviceProbeOptions, pciDB *idsDatabase, procMods map[string]procModuleMeta) ([]SystemDevice, map[string]SystemDevice) {
+func collectPCIDevices(opts DeviceProbeOptions, pciDB *idsDatabase, procMods map[string]procModuleMeta, aliasIdx modaliasIndex, optionalMods map[string]bool) ([]SystemDevice, map[string]SystemDevice) {
 	pciDir := filepath.Join(opts.SysRoot, "bus/pci/devices")
 	entries, err := os.ReadDir(pciDir)
 	if err != nil {
@@ -907,18 +1029,66 @@ func collectPCIDevices(opts DeviceProbeOptions, pciDB *idsDatabase, procMods map
 		brokenParity := readTrimmedFile(filepath.Join(devDir, "broken_parity_status"))
 
 		if driverName == "" {
-			if isPassivePCIClass(classHex) {
-				drvInfo = DeviceDriverInfo{
-					Name:    "pci-core",
-					Version: "Built-in / version unavailable",
-					Origin:  "pci-core",
-					State:   "Built-in",
-				}
-			} else if brokenParity == "1" {
+			matchedMod := aliasIdx.matchPCI(modalias)
+			if brokenParity == "1" {
 				status = "error"
 				statusLabel = "Error"
 				hasProblem = true
 				problemReason = fmt.Sprintf("PCI parity error reported on device %s:%s.", vid, did)
+			} else if matchedMod != "" {
+				if _, loaded := procMods[matchedMod]; loaded {
+					status = "init_failed"
+					statusLabel = "Init failed"
+					hasProblem = true
+					drvInfo = DeviceDriverInfo{
+						Name:   matchedMod,
+						Module: matchedMod,
+						Origin: "loadable (in-tree)",
+						State:  "Initialization failed",
+					}
+					problemReason = fmt.Sprintf("Kernel module %s is loaded, but device initialization did not bind (%s:%s).", matchedMod, vid, did)
+				} else if optionalMods[matchedMod] {
+					status = "optional_available"
+					statusLabel = "Optional driver"
+					hasProblem = false
+					drvInfo = DeviceDriverInfo{
+						Name:   matchedMod,
+						Module: matchedMod,
+						Origin: "optional",
+						State:  "Available as optional",
+					}
+				} else if isPassiveSystemPCIDevice(vid, did, classHex, slot) {
+					status = "working"
+					statusLabel = "System function"
+					hasProblem = false
+					drvInfo = DeviceDriverInfo{
+						Name:    "kernel-system",
+						Version: "No standalone driver required",
+						Origin:  "built-in",
+						State:   "Built-in / System",
+					}
+				} else {
+					status = "no_driver"
+					statusLabel = "No driver"
+					hasProblem = true
+					drvInfo = DeviceDriverInfo{
+						Name:   matchedMod,
+						Module: matchedMod,
+						Origin: "unloaded",
+						State:  "Unbound",
+					}
+					problemReason = fmt.Sprintf("Matching kernel module %s is not active for %s:%s.", matchedMod, vid, did)
+				}
+			} else if isPassiveSystemPCIDevice(vid, did, classHex, slot) {
+				status = "working"
+				statusLabel = "System function"
+				hasProblem = false
+				drvInfo = DeviceDriverInfo{
+					Name:    "kernel-system",
+					Version: "No standalone driver required",
+					Origin:  "built-in",
+					State:   "Built-in / System",
+				}
 			} else if enableFlag == "0" {
 				status = "disabled"
 				statusLabel = "Disabled"
@@ -926,9 +1096,9 @@ func collectPCIDevices(opts DeviceProbeOptions, pciDB *idsDatabase, procMods map
 				problemReason = fmt.Sprintf("Device is disabled or has no active driver. Vendor/Device ID: %s:%s.", vid, did)
 			} else {
 				status = "no_driver"
-				statusLabel = "No driver"
+				statusLabel = "No matching driver"
 				hasProblem = true
-				problemReason = fmt.Sprintf("No kernel driver is bound to this device. Vendor/Device ID: %s:%s.", vid, did)
+				problemReason = fmt.Sprintf("No matching kernel driver alias found for %s:%s.", vid, did)
 			}
 		} else if brokenParity == "1" {
 			status = "error"
@@ -952,9 +1122,19 @@ func collectPCIDevices(opts DeviceProbeOptions, pciDB *idsDatabase, procMods map
 
 		res := readPCIResources(devDir)
 		var related *DeviceRelatedLink
-		if cat == DeviceCatDisplayGPU {
+		if status == "optional_available" {
 			related = &DeviceRelatedLink{
-				Note: "Out-of-tree and proprietary GPU drivers are managed separately via the upcoming Driver Manager on the System Applications volume (read-only inspection mode).",
+				AppID:   "control-panel",
+				Section: "drivers",
+				Label:   "Open Driver Manager",
+				Note:    "This device has an optional driver staged in /lib/modules/optional and can be activated via Control Panel -> Driver Manager.",
+			}
+		} else if cat == DeviceCatDisplayGPU {
+			related = &DeviceRelatedLink{
+				AppID:   "control-panel",
+				Section: "drivers",
+				Label:   "Open Driver Manager",
+				Note:    "Out-of-tree, optional, and server BMC GPU drivers are managed in Control Panel -> Driver Manager.",
 			}
 		}
 

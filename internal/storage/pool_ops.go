@@ -620,7 +620,9 @@ func (m *Manager) RepairPool(poolID string, targetDisks []string) (*PoolRecord, 
 	}
 
 	for _, dev := range cleanTargets {
-		_ = wipeDataPartitions(dev)
+		if err := wipeDataPartitions(dev); err != nil {
+			return nil, err
+		}
 	}
 
 	var repairedMDs []string
@@ -809,7 +811,9 @@ func (m *Manager) ReplaceDrive(poolID, sourceDisk, targetDisk string) (*PoolReco
 			targetDisk, repairableDiskDataBytes(tgtInfo)/(1024*1024), requiredBytes/(1024*1024))
 	}
 
-	_ = wipeDataPartitions(targetDisk)
+	if err := wipeDataPartitions(targetDisk); err != nil {
+		return nil, err
+	}
 
 	var touchedMDs []string
 	for li := range pool.Layers {
@@ -908,7 +912,9 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 		cands = append(cands, DiskCandidate{DevPath: dev, SizeBytes: info.SizeBytes, MediaType: info.MediaType})
 	}
 	for _, dev := range diskDevs {
-		_ = wipeDataPartitions(dev)
+		if err := wipeDataPartitions(dev); err != nil {
+			return nil, err
+		}
 	}
 
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
@@ -983,8 +989,8 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 		planType = "raid1"
 	} else if len(cands) < 4 && (planType == "puq-hr2" || planType == "raid6") {
 		return nil, errors.New("expanding multi-layer PUQ-HR2 / RAID 6 with a new slice requires at least 4 free drives")
-	} else if len(cands) == 1 {
-		return nil, errors.New("adding a single drive requires a single-layer RAID 1/5/6/PUQ-HR pool; select 2+ drives to add a new slice")
+	} else if len(cands) == 1 && planType != "jbod" {
+		return nil, errors.New("adding a single drive requires a single-layer RAID 1/5/6/PUQ-HR or JBOD pool; select 2+ drives to add a new slice")
 	}
 	subPlan, err := PlanPool(planType, cands)
 	if err != nil {
@@ -993,6 +999,7 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 	nextMD := nextFreeMDNumber()
 	nextLayerIdx := len(pool.Layers) + 1
 	pvDevs := []string{}
+	var syncingMDs []string
 	for _, lp := range subPlan.Layers {
 		sliceMiB := lp.SliceBytes / (1024 * 1024)
 		parts := make([]string, 0, len(lp.Disks))
@@ -1017,6 +1024,7 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 		mdDev := fmt.Sprintf("/dev/md%d", nextMD)
 		nextMD++
 		mdName := fmt.Sprintf("%s_l%d", pool.ID, nextLayerIdx)
+		isRedundant := len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10")
 		args := []string{
 			"--create", mdDev,
 			"--level=" + lp.MDLevel,
@@ -1024,10 +1032,14 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 			"--metadata=1.2",
 			"--homehost=puqnas",
 			"--name=" + mdName,
-			"--assume-clean", "--force", "--run",
 		}
-		if len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10") {
+		if !isRedundant {
+			args = append(args, "--assume-clean")
+		}
+		args = append(args, "--force", "--run")
+		if isRedundant {
 			args = append(args, "--bitmap=internal")
+			syncingMDs = append(syncingMDs, mdDev)
 		}
 		args = append(args, parts...)
 		if err := runCmd("", nil, "mdadm", args...); err != nil {
@@ -1063,6 +1075,9 @@ func (m *Manager) AddDriveToPool(poolID string, diskDevs []string, autoExpandVol
 		if volID := m.singleVolumeIDLocked(cfg, pool.ID); volID != "" {
 			_ = m.ExpandVolume(volID, 0, true)
 		}
+	}
+	if len(syncingMDs) > 0 {
+		m.watchMDProgressAsync(pool.ID, pool.Name, "resync", "Resyncing RAID array", 1, 1, syncingMDs, nil)
 	}
 	cp := *pool
 	return &cp, nil
@@ -1139,7 +1154,9 @@ func (m *Manager) ChangeRAIDType(poolID, targetRAID string, addDisks []string, a
 		}
 	}
 	for _, dev := range addDisks {
-		_ = wipeDataPartitions(dev)
+		if err := wipeDataPartitions(dev); err != nil {
+			return nil, err
+		}
 	}
 
 	_ = os.MkdirAll(mdGrowBackupDir, 0o700)
@@ -1740,6 +1757,7 @@ func (m *Manager) ExpandPoolCapacity(poolID string, autoExpandVolume bool) (*Poo
 				mdDev := fmt.Sprintf("/dev/md%d", nextMD)
 				nextMD++
 				mdName := fmt.Sprintf("%s_l%d", targetP.ID, nextIdx)
+				isRedundant := len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10")
 				args := []string{
 					"--create", mdDev,
 					"--level=" + lp.MDLevel,
@@ -1747,8 +1765,13 @@ func (m *Manager) ExpandPoolCapacity(poolID string, autoExpandVolume bool) (*Poo
 					"--metadata=1.2",
 					"--homehost=puqnas",
 					"--name=" + mdName,
-					"--assume-clean", "--force", "--run",
-					"--bitmap=internal",
+				}
+				if !isRedundant {
+					args = append(args, "--assume-clean")
+				}
+				args = append(args, "--force", "--run")
+				if isRedundant {
+					args = append(args, "--bitmap=internal")
 				}
 				args = append(args, parts...)
 				if err := runCmd("", nil, "mdadm", args...); err != nil {

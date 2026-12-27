@@ -41,6 +41,8 @@ type MDLayerRecord struct {
 	MDLevel    string   `json:"md_level"`
 	SliceBytes uint64   `json:"slice_bytes"`
 	Partitions []string `json:"partitions"`
+	PartUUIDs  []string `json:"part_uuids,omitempty"`
+	PVUUIDs    []string `json:"pv_uuids,omitempty"`
 }
 
 // PoolRecord persists a configured LVM + mdadm Storage Pool inside vault.luks.
@@ -52,6 +54,7 @@ type PoolRecord struct {
 	StripeCacheSize  string          `json:"stripe_cache_size,omitempty"`
 	AllowDiscards    bool            `json:"allow_discards"`
 	Disks            []string        `json:"disks"`
+	DiskIDs          []string        `json:"disk_ids,omitempty"`
 	VGName           string          `json:"vg_name"`
 	Layers           []MDLayerRecord `json:"layers"`
 	TotalUsableBytes uint64          `json:"total_usable_bytes"`
@@ -220,6 +223,7 @@ type StorageDiskView struct {
 	FreeDataBytes  uint64 `json:"free_data_bytes"`
 	InSystemRAID   bool   `json:"in_system_raid"`
 	USBMode        string `json:"usb_mode,omitempty"`
+	ConflictReason string `json:"conflict_reason,omitempty"`
 }
 
 // VolumeUsageInfo summarizes structured `btrfs filesystem usage -b` output and subvolumes.
@@ -413,6 +417,7 @@ type Manager struct {
 	vgBytesCache      map[string]vgBytesEntry
 	ssdCacheTelemetry map[string]ssdCacheTelemetryEntry
 	foreignProbeCache map[string]foreignProbeEntry
+	livePVProbeHook   func() map[string]livePVInfo
 
 	autoMountMu  sync.Mutex
 	deletingVols map[string]bool
@@ -602,9 +607,29 @@ func (m *Manager) loadConfigUnlocked() (PoolsConfig, error) {
 	return cfg, nil
 }
 
+func acquirePoolsConfigFlock() func() {
+	if _, err := os.Stat("/run/puqnas"); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile("/run/puqnas/pools-config.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return func() {}
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}
+}
+
 func (m *Manager) saveConfig(cfg PoolsConfig) error {
 	m.cfgMu.Lock()
 	defer m.cfgMu.Unlock()
+	unlockFlock := acquirePoolsConfigFlock()
+	defer unlockFlock()
 	return m.saveConfigUnlocked(cfg)
 }
 
@@ -622,16 +647,20 @@ func (m *Manager) saveConfigUnlocked(cfg PoolsConfig) error {
 
 func (m *Manager) updateConfig(fn func(*PoolsConfig) error) error {
 	m.cfgMu.Lock()
+	unlockFlock := acquirePoolsConfigFlock()
 	cfg, err := m.loadConfigUnlocked()
 	if err != nil {
+		unlockFlock()
 		m.cfgMu.Unlock()
 		return err
 	}
 	if err := fn(&cfg); err != nil {
+		unlockFlock()
 		m.cfgMu.Unlock()
 		return err
 	}
 	err = m.saveConfigUnlocked(cfg)
+	unlockFlock()
 	m.cfgMu.Unlock()
 	if err == nil {
 		m.InvalidateOverviewCache()
@@ -665,12 +694,71 @@ func (m *Manager) Plan(raidType string, diskDevs []string) (*PoolPlan, error) {
 	return PlanPool(raidType, cands)
 }
 
-// reconcilePoolsWithLiveMD updates stored pool/layer disk membership when kernel /dev/sdX
-// device letters shift across reboots or hotplug events, and clears stale DeactivatedDisks entries
-// for disks actively serving online data arrays.
-func reconcilePoolsWithLiveMD(cfg *PoolsConfig, arrays []system.MDArrayInfo) bool {
+type livePVInfo struct {
+	PVName   string
+	PVUUID   string
+	VGName   string
+	SizeByte uint64
+	FreeByte uint64
+}
+
+func parseLiveLVMPVs(out string) map[string]livePVInfo {
+	res := make(map[string]livePVInfo)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "|")
+		if len(fields) < 5 {
+			continue
+		}
+		pvName := strings.TrimSpace(fields[0])
+		if pvName == "" || strings.Contains(strings.ToLower(pvName), "unknown") {
+			continue
+		}
+		pvName = filepath.Clean(pvName)
+		pvUUID := strings.TrimSpace(fields[1])
+		vgName := strings.TrimSpace(fields[2])
+		sz, _ := strconv.ParseUint(strings.Split(strings.TrimSpace(fields[3]), ".")[0], 10, 64)
+		fr, _ := strconv.ParseUint(strings.Split(strings.TrimSpace(fields[4]), ".")[0], 10, 64)
+		res[pvName] = livePVInfo{
+			PVName:   pvName,
+			PVUUID:   pvUUID,
+			VGName:   vgName,
+			SizeByte: sz,
+			FreeByte: fr,
+		}
+	}
+	return res
+}
+
+func (m *Manager) probeLiveLVMPVs() map[string]livePVInfo {
+	if m != nil && m.livePVProbeHook != nil {
+		return m.livePVProbeHook()
+	}
+	if m != nil {
+		if locked, _ := m.lvmLockState(); locked {
+			return nil
+		}
+	}
+	out, err := runCmdOutputTimeout(2500*time.Millisecond, "lvm", "pvs", "--readonly", "--noheadings", "--nosuffix", "--units", "b", "--separator", "|", "-o", "pv_name,pv_uuid,vg_name,pv_size,pv_free")
+	if err != nil {
+		return nil
+	}
+	return parseLiveLVMPVs(out)
+}
+
+func isReservedCacheOrSpareLabel(label string) bool {
+	return strings.HasPrefix(label, "PUQNAS-CACHE") || strings.HasPrefix(label, "PUQNAS-SPARE")
+}
+
+// reconcilePoolsWithLiveStorage updates stored pool/layer disk membership when kernel /dev/sdX
+// device letters shift across reboots or hotplug events — covering both MD RAID layers and
+// MD-less basic/jbod layers via live LVM PVs, dm-slave dependencies, GPT PARTLABEL/PARTUUID,
+// and canonical DiskUUIDs. It also reports any split-brain disk conflicts.
+func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, arrays []system.MDArrayInfo, livePVs map[string]livePVInfo, sysRoot string) (bool, map[string]string) {
 	if cfg == nil || len(cfg.Pools) == 0 {
-		return false
+		return false, nil
+	}
+	if sysRoot == "" {
+		sysRoot = "/sys"
 	}
 	arrByName := make(map[string]system.MDArrayInfo, len(arrays))
 	arrByUUID := make(map[string]system.MDArrayInfo, len(arrays))
@@ -680,57 +768,232 @@ func reconcilePoolsWithLiveMD(cfg *PoolsConfig, arrays []system.MDArrayInfo) boo
 			arrByUUID[strings.TrimSpace(arr.UUID)] = arr
 		}
 	}
+
+	_, byDev := diskLookupMaps(disks)
+	byPartLabel := make(map[string][]gptPartitionEntry)
+	byPartUUID := make(map[string]gptPartitionEntry)
+	entryByPath := make(map[string]gptPartitionEntry)
+	for _, d := range disks {
+		if d.IsBootUSB || d.DevPath == "" {
+			continue
+		}
+		for _, e := range readAllGPTPartitionsWithSysRoot(d.DevPath, sysRoot) {
+			if e.PartNum < 3 {
+				continue
+			}
+			entryByPath[e.PartPath] = e
+			if e.PartUUID != "" {
+				byPartUUID[e.PartUUID] = e
+			}
+			if e.Label != "" {
+				byPartLabel[e.Label] = append(byPartLabel[e.Label], e)
+			}
+		}
+	}
+
+	pvsByVG := make(map[string][]livePVInfo)
+	pvByUUID := make(map[string]livePVInfo)
+	for _, pv := range livePVs {
+		if pv.PVUUID != "" {
+			pvByUUID[pv.PVUUID] = pv
+		}
+		if pv.VGName == "" {
+			continue
+		}
+		if ent, ok := entryByPath[pv.PVName]; ok && isReservedCacheOrSpareLabel(ent.Label) {
+			continue
+		}
+		pvsByVG[pv.VGName] = append(pvsByVG[pv.VGName], pv)
+	}
+
 	changed := false
 	liveActiveDataDisks := make(map[string]bool)
+	diskConflicts := make(map[string]string)
 
 	for pi := range cfg.Pools {
 		p := &cfg.Pools[pi]
 		poolHasLiveLayer := false
 		poolDiskSet := make(map[string]bool)
 
+		dmPartsForPool := dmSlavePartitionsForVG(sysRoot, p.VGName)
+		vgPartSet := make(map[string]bool)
+		var vgDataParts []string
+		for _, pv := range pvsByVG[p.VGName] {
+			if _, pNum := partitionDiskAndNumber(pv.PVName); pNum >= 3 {
+				if !vgPartSet[pv.PVName] {
+					vgPartSet[pv.PVName] = true
+					vgDataParts = append(vgDataParts, pv.PVName)
+				}
+			}
+		}
+		for _, dp := range dmPartsForPool {
+			if ent, ok := entryByPath[dp]; ok && isReservedCacheOrSpareLabel(ent.Label) {
+				continue
+			}
+			if !vgPartSet[dp] {
+				vgPartSet[dp] = true
+				vgDataParts = append(vgDataParts, dp)
+			}
+		}
+		sort.Strings(vgDataParts)
+
 		for li := range p.Layers {
 			layer := &p.Layers[li]
-			if layer.MDDev == "" {
+			if layer.MDDev != "" {
+				arr, ok := arrByName[filepath.Base(layer.MDDev)]
+				if !ok && strings.TrimSpace(layer.UUID) != "" {
+					arr, ok = arrByUUID[strings.TrimSpace(layer.UUID)]
+					if ok && layer.MDDev != "/dev/"+arr.Name {
+						layer.MDDev = "/dev/" + arr.Name
+						changed = true
+					}
+				}
+				if !ok {
+					continue
+				}
+				partSet := make(map[string]bool, len(arr.Members))
+				liveParts := make([]string, 0, len(arr.Members))
+				for _, member := range arr.Members {
+					if strings.Contains(member, "(F)") {
+						continue
+					}
+					partName := member
+					if idx := strings.Index(member, "["); idx > 0 {
+						partName = member[:idx]
+					}
+					if partName == "" {
+						continue
+					}
+					partDev := filepath.Join("/dev", partName)
+					if !partSet[partDev] {
+						partSet[partDev] = true
+						liveParts = append(liveParts, partDev)
+					}
+					if diskDev, _ := partitionDiskAndNumber(partDev); diskDev != "" {
+						poolDiskSet[diskDev] = true
+					}
+				}
+				if len(liveParts) > 0 {
+					poolHasLiveLayer = true
+					sort.Strings(liveParts)
+					if !equalStringSlice(layer.Partitions, liveParts) {
+						layer.Partitions = liveParts
+						changed = true
+					}
+					var partUUIDs []string
+					for _, lp := range liveParts {
+						if ent, ok := entryByPath[lp]; ok && ent.PartUUID != "" {
+							partUUIDs = append(partUUIDs, ent.PartUUID)
+						}
+					}
+					if len(partUUIDs) > 0 && !equalStringSlice(layer.PartUUIDs, partUUIDs) {
+						layer.PartUUIDs = partUUIDs
+						changed = true
+					}
+				}
 				continue
 			}
-			arr, ok := arrByName[filepath.Base(layer.MDDev)]
-			if !ok && strings.TrimSpace(layer.UUID) != "" {
-				arr, ok = arrByUUID[strings.TrimSpace(layer.UUID)]
-				if ok && layer.MDDev != "/dev/"+arr.Name {
-					layer.MDDev = "/dev/" + arr.Name
+
+			// MD-less layer (MDLevel == "basic", used by both single-disk basic and multi-disk jbod pools).
+			expectedLabel := fmt.Sprintf("PUQ-%s-L%d", p.ID, layer.Index)
+			var matchedParts []string
+			matchedSet := make(map[string]bool)
+			addMatch := func(part string) {
+				if part == "" || matchedSet[part] {
+					return
+				}
+				matchedSet[part] = true
+				matchedParts = append(matchedParts, part)
+			}
+
+			// 1. Match by persisted PVUUID against live LVM PVs.
+			for _, pvu := range layer.PVUUIDs {
+				if pv, ok := pvByUUID[pvu]; ok && (pv.VGName == "" || pv.VGName == p.VGName) {
+					addMatch(pv.PVName)
+				}
+			}
+			// 2. Match within VG's live data PVs/dm-slaves by PartUUID, GPT label, or single-layer identity.
+			if len(matchedParts) == 0 && len(vgDataParts) > 0 {
+				partUUIDSet := make(map[string]bool, len(layer.PartUUIDs))
+				for _, u := range layer.PartUUIDs {
+					partUUIDSet[u] = true
+				}
+				for _, vp := range vgDataParts {
+					if ent, ok := entryByPath[vp]; ok {
+						if partUUIDSet[ent.PartUUID] || ent.Label == expectedLabel {
+							addMatch(vp)
+						}
+					}
+				}
+				if len(matchedParts) == 0 && len(p.Layers) == 1 && len(vgDataParts) == 1 {
+					addMatch(vgDataParts[0])
+				}
+			}
+			// 3. Fallback when LVM VG is not yet activated: match by persisted PartUUID or GPT PARTLABEL.
+			if len(matchedParts) == 0 {
+				for _, u := range layer.PartUUIDs {
+					if ent, ok := byPartUUID[u]; ok {
+						addMatch(ent.PartPath)
+					}
+				}
+			}
+			if len(matchedParts) == 0 {
+				if ents := byPartLabel[expectedLabel]; len(ents) == 1 {
+					addMatch(ents[0].PartPath)
+				} else if len(ents) > 1 {
+					msg := fmt.Sprintf("Duplicate GPT label %s found across multiple drives for pool %s", expectedLabel, p.Name)
+					for _, ent := range ents {
+						if dd, _ := partitionDiskAndNumber(ent.PartPath); dd != "" {
+							diskConflicts[dd] = msg
+						}
+					}
+				}
+			}
+
+			// Detect split-brain: another drive holds active kernel/LVM ownership for the same pool label
+			// while a different drive actually backs p.VGName.
+			if len(matchedParts) > 0 {
+				for _, ent := range byPartLabel[expectedLabel] {
+					if !matchedSet[ent.PartPath] {
+						if holders := kernelPartitionHolders(sysRoot, ent.PartPath); len(holders) > 0 {
+							msg := fmt.Sprintf("Conflicting active partitions with label %s for pool %s", expectedLabel, p.Name)
+							if dd, _ := partitionDiskAndNumber(ent.PartPath); dd != "" {
+								diskConflicts[dd] = msg
+							}
+							for _, mp := range matchedParts {
+								if dd, _ := partitionDiskAndNumber(mp); dd != "" {
+									diskConflicts[dd] = msg
+								}
+							}
+						}
+					}
+				}
+				poolHasLiveLayer = true
+				sort.Strings(matchedParts)
+				if !equalStringSlice(layer.Partitions, matchedParts) {
+					layer.Partitions = matchedParts
 					changed = true
 				}
-			}
-			if !ok {
-				continue
-			}
-			partSet := make(map[string]bool, len(arr.Members))
-			liveParts := make([]string, 0, len(arr.Members))
-			for _, member := range arr.Members {
-				if strings.Contains(member, "(F)") {
-					continue
+				var partUUIDs []string
+				var pvUUIDs []string
+				for _, mp := range matchedParts {
+					diskDev, _ := partitionDiskAndNumber(mp)
+					if diskDev != "" {
+						poolDiskSet[diskDev] = true
+					}
+					if ent, ok := entryByPath[mp]; ok && ent.PartUUID != "" {
+						partUUIDs = append(partUUIDs, ent.PartUUID)
+					}
+					if pv, ok := livePVs[mp]; ok && pv.PVUUID != "" {
+						pvUUIDs = append(pvUUIDs, pv.PVUUID)
+					}
 				}
-				partName := member
-				if idx := strings.Index(member, "["); idx > 0 {
-					partName = member[:idx]
+				if len(partUUIDs) > 0 && !equalStringSlice(layer.PartUUIDs, partUUIDs) {
+					layer.PartUUIDs = partUUIDs
+					changed = true
 				}
-				if partName == "" {
-					continue
-				}
-				partDev := filepath.Join("/dev", partName)
-				if !partSet[partDev] {
-					partSet[partDev] = true
-					liveParts = append(liveParts, partDev)
-				}
-				if diskDev, _ := partitionDiskAndNumber(partDev); diskDev != "" {
-					poolDiskSet[diskDev] = true
-				}
-			}
-			if len(liveParts) > 0 {
-				poolHasLiveLayer = true
-				sort.Strings(liveParts)
-				if !equalStringSlice(layer.Partitions, liveParts) {
-					layer.Partitions = liveParts
+				if len(pvUUIDs) > 0 && !equalStringSlice(layer.PVUUIDs, pvUUIDs) {
+					layer.PVUUIDs = pvUUIDs
 					changed = true
 				}
 			}
@@ -748,6 +1011,18 @@ func reconcilePoolsWithLiveMD(cfg *PoolsConfig, arrays []system.MDArrayInfo) boo
 				changed = true
 			}
 		}
+		if len(disks) > 0 && len(p.Disks) > 0 {
+			var diskIDs []string
+			for _, dPath := range p.Disks {
+				if d, ok := byDev[dPath]; ok && d.DiskUUID != "" {
+					diskIDs = append(diskIDs, canonicalHotSpareDiskID(d.DiskUUID))
+				}
+			}
+			if len(diskIDs) > 0 && !equalStringSlice(p.DiskIDs, diskIDs) {
+				p.DiskIDs = diskIDs
+				changed = true
+			}
+		}
 	}
 
 	if len(cfg.DeactivatedDisks) > 0 {
@@ -758,7 +1033,163 @@ func reconcilePoolsWithLiveMD(cfg *PoolsConfig, arrays []system.MDArrayInfo) boo
 			}
 		}
 	}
+	return changed, diskConflicts
+}
+
+// reconcilePoolsWithLiveMD preserves compatibility for callers/tests without disk inventory or LVM PV map.
+func reconcilePoolsWithLiveMD(cfg *PoolsConfig, arrays []system.MDArrayInfo) bool {
+	changed, _ := reconcilePoolsWithLiveStorage(cfg, nil, arrays, nil, "")
 	return changed
+}
+
+func verifyDiskDataPartitionsFree(diskDev string, cfg PoolsConfig, livePVs map[string]livePVInfo, sysRoot string) error {
+	if diskDev == "" {
+		return nil
+	}
+	if sysRoot == "" {
+		sysRoot = "/sys"
+	}
+	if part, holders := diskActiveDataHolders(sysRoot, diskDev); len(holders) > 0 {
+		return fmt.Errorf("drive %s partition %s has active kernel holder(s) (%s)", diskDev, part, strings.Join(holders, ", "))
+	}
+	poolByLabel := make(map[string]string, len(cfg.Pools)*2)
+	for _, p := range cfg.Pools {
+		for _, l := range p.Layers {
+			poolByLabel[fmt.Sprintf("PUQ-%s-L%d", p.ID, l.Index)] = p.Name
+		}
+		poolByLabel["PUQ-"+p.ID+"-L"] = p.Name
+	}
+	cacheByLabel := make(map[string]string, len(cfg.Caches))
+	for _, c := range cfg.Caches {
+		cacheByLabel[cachePartitionLabel(c.ID)] = c.ID
+	}
+
+	checkedParts := make(map[string]bool)
+	for _, ent := range readAllGPTPartitionsWithSysRoot(diskDev, sysRoot) {
+		if ent.PartNum < 3 {
+			continue
+		}
+		checkedParts[ent.PartPath] = true
+		if pv, ok := livePVs[ent.PartPath]; ok && pv.VGName != "" {
+			return fmt.Errorf("drive %s partition %s is an active LVM physical volume in %s", diskDev, ent.PartPath, pv.VGName)
+		}
+		if pName, ok := poolByLabel[ent.Label]; ok {
+			return fmt.Errorf("drive %s partition %s carries active pool label %s (%s)", diskDev, ent.PartPath, ent.Label, pName)
+		}
+		if cID, ok := cacheByLabel[ent.Label]; ok {
+			return fmt.Errorf("drive %s partition %s carries active SSD cache label %s (%s)", diskDev, ent.PartPath, ent.Label, cID)
+		}
+	}
+	for pvPath, pv := range livePVs {
+		if pv.VGName == "" || checkedParts[pvPath] {
+			continue
+		}
+		if pDisk, pNum := partitionDiskAndNumber(pvPath); pNum >= 3 && pDisk == diskDev {
+			return fmt.Errorf("drive %s partition %s is an active LVM physical volume in %s", diskDev, pvPath, pv.VGName)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) verifyDiskFreeForAllocation(diskDev string, cfg PoolsConfig) error {
+	livePVs := m.probeLiveLVMPVs()
+	return verifyDiskDataPartitionsFree(diskDev, cfg, livePVs, "/sys")
+}
+
+func poolDataPVPaths(p PoolRecord) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, layer := range p.Layers {
+		if layer.MDDev != "" {
+			if !seen[layer.MDDev] {
+				seen[layer.MDDev] = true
+				out = append(out, layer.MDDev)
+			}
+			continue
+		}
+		for _, part := range layer.Partitions {
+			if part != "" && !seen[part] {
+				seen[part] = true
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+func existingBlockPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func computePoolDataVGBytesFromPVS(p PoolRecord, caches []SSDCacheRecord, livePVs map[string]livePVInfo) (total, free uint64, ok bool) {
+	if p.VGName == "" || len(livePVs) == 0 {
+		return 0, 0, false
+	}
+	dataSet := make(map[string]bool)
+	for _, pv := range poolDataPVPaths(p) {
+		dataSet[filepath.Clean(pv)] = true
+	}
+	cacheSet := make(map[string]bool)
+	for _, c := range caches {
+		if c.PoolID != p.ID && c.VGName != p.VGName {
+			continue
+		}
+		for _, part := range c.Partitions {
+			cacheSet[filepath.Clean(part)] = true
+		}
+	}
+
+	matched := 0
+	for pvPath, pv := range livePVs {
+		if pv.VGName != p.VGName {
+			continue
+		}
+		cleanPV := filepath.Clean(pvPath)
+		if cacheSet[cleanPV] {
+			continue
+		}
+		if !dataSet[cleanPV] {
+			// If dataSet is non-empty and this PV is a partition not listed as data, skip cache/spare partitions.
+			if _, pNum := partitionDiskAndNumber(cleanPV); pNum >= 3 {
+				if dPath, _ := partitionDiskAndNumber(cleanPV); dPath != "" {
+					skip := false
+					for _, ent := range readAllGPTPartitions(dPath) {
+						if ent.PartPath == cleanPV && isReservedCacheOrSpareLabel(ent.Label) {
+							skip = true
+							break
+						}
+					}
+					if skip {
+						continue
+					}
+				}
+			}
+			if len(dataSet) > 0 && !strings.HasPrefix(filepath.Base(cleanPV), "md") {
+				continue
+			}
+		}
+		total += pv.SizeByte
+		free += pv.FreeByte
+		matched++
+	}
+	return total, free, matched > 0
+}
+
+func (m *Manager) queryPoolDataVGBytes(p PoolRecord, caches []SSDCacheRecord) (total, free uint64) {
+	livePVs := m.probeLiveLVMPVs()
+	if tot, fr, ok := computePoolDataVGBytesFromPVS(p, caches, livePVs); ok {
+		return tot, fr
+	}
+	return queryVGBytes(p.VGName)
 }
 
 func canonicalHotSpareDiskID(id string) string {
@@ -1231,11 +1662,16 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 	}
 
 	sysInfo := system.CollectSystemInfo()
+	livePVs := m.probeLiveLVMPVs()
+	var diskConflicts map[string]string
 	reconcileCfg := func(target *PoolsConfig) bool {
-		changed := reconcilePoolsWithLiveMD(target, sysInfo.Arrays)
+		changed, conflicts := reconcilePoolsWithLiveStorage(target, sysInfo.Disks, sysInfo.Arrays, livePVs, "/sys")
+		if len(conflicts) > 0 {
+			diskConflicts = conflicts
+		}
 		// Reconcile SSD caches BEFORE hot spares so shifted cache disks are not
 		// falsely misread during hot spare deduplication.
-		if locked, _ := m.lvmLockState(); !locked {
+		if !m.isCacheMutationActive() {
 			changed = m.reconcileCacheDevices(target, sysInfo.Disks) || changed
 		}
 		changed = resolveHotSpareRecords(target, sysInfo.Disks) || changed
@@ -1252,6 +1688,8 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 	}
 
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	md1Members := extractMDMemberDisks(sysInfo.Arrays, "md1")
+	hasMD1 := hasMD1Array(sysInfo.Arrays)
 	poolNamesByID := make(map[string]string, len(cfg.Pools))
 	for _, p := range cfg.Pools {
 		poolNamesByID[p.ID] = p.Name
@@ -1315,7 +1753,6 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 	}
 
 	// Auto-promote any USB disk that is already part of system RAID (md0/md1) or pools/caches/hotspares to Internal Storage.
-	md1Members := extractMDMemberDisks(sysInfo.Arrays, "md1")
 	usbInternalDirty := false
 	for _, d := range sysInfo.Disks {
 		if d.IsBootUSB || d.BusType != "USB" {
@@ -1358,7 +1795,7 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 		}
 		dv := StorageDiskView{
 			DiskInfo:     d,
-			InSystemRAID: md0Members[d.Name],
+			InSystemRAID: isDiskFullyInSystemRAID(d.Name, md0Members, md1Members, hasMD1),
 		}
 		if d.BusType == "USB" {
 			if isUSBInternal(d, cfg) {
@@ -1376,6 +1813,11 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 			} else {
 				dv.AllocationRole = "External Device"
 			}
+			dv.FreeDataBytes = 0
+		} else if reason, hasConflict := diskConflicts[d.DevPath]; hasConflict {
+			dv.Status = "Conflict"
+			dv.ConflictReason = reason
+			dv.AllocationRole = "Storage Conflict"
 			dv.FreeDataBytes = 0
 		} else if reason, deact := isDiskDeactivated(cfg, d); deact {
 			dv.Status = "Deactivated"
@@ -1411,6 +1853,11 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 			dv.PoolName = poolNamesByID[cache.PoolID]
 			dv.AllocationRole = cacheGroupByDisk[d.DevPath]
 			dv.FreeDataBytes = 0
+		} else if freeErr := verifyDiskDataPartitionsFree(d.DevPath, cfg, livePVs, "/sys"); freeErr != nil {
+			dv.Status = "Conflict"
+			dv.ConflictReason = freeErr.Error()
+			dv.AllocationRole = "In Use (LVM/DM Conflict)"
+			dv.FreeDataBytes = 0
 		} else {
 			dv.FreeDataBytes = AvailableDataBytes(d.SizeBytes)
 			dv.AllocationRole = "-"
@@ -1422,6 +1869,9 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 			} else {
 				dv.Status = "Small / Reserved"
 			}
+		}
+		if dv.USBMode != "external" && !dv.InSystemRAID && md0Members[d.Name] && hasMD1 && !md1Members[d.Name] && dv.Status != "Deactivated" && dv.Status != "Not Initialized" {
+			unsynced = append(unsynced, d.DevPath)
 		}
 		diskViews = append(diskViews, dv)
 	}
@@ -1502,7 +1952,14 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 	poolViews := make([]PoolView, 0, len(cfg.Pools))
 	poolViewByID := make(map[string]PoolView, len(cfg.Pools))
 	for _, p := range cfg.Pools {
-		tot, free, deg, errTxt := m.queryVGBytesCached(p.VGName)
+		var tot, free uint64
+		var deg bool
+		var errTxt string
+		if pTot, pFree, ok := computePoolDataVGBytesFromPVS(p, cfg.Caches, livePVs); ok {
+			tot, free = pTot, pFree
+		} else {
+			tot, free, deg, errTxt = m.queryVGBytesCached(p.VGName)
+		}
 		if deg {
 			collectorDegraded = true
 		}
@@ -1542,7 +1999,7 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 			if cv.PoolID != p.ID {
 				continue
 			}
-			if cv.Status == "Locked" && cv.MissingSlots == 0 {
+			if (cv.Status == "Locked" || cv.Status == "Busy") && cv.MissingSlots == 0 {
 				continue
 			}
 			cacheJobBusy := cv.ActiveJob != nil && cv.ActiveJob.Busy
@@ -1872,6 +2329,9 @@ func (m *Manager) requireInitializedActiveDiskEx(devPath string, cfg PoolsConfig
 	if busyOp, busy := m.isDiskBusy(cfg, info.DevPath, info.DiskUUID); busy {
 		return system.DiskInfo{}, fmt.Errorf("drive %s is currently busy (%s)", devPath, busyOp)
 	}
+	if err := m.verifyDiskFreeForAllocation(info.DevPath, cfg); err != nil {
+		return system.DiskInfo{}, err
+	}
 	return info, nil
 }
 
@@ -1884,6 +2344,10 @@ func rollbackCreatedPool(vgName string, layers []MDLayerRecord, disks []string) 
 		if layer.MDDev != "" {
 			_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", layer.MDDev)
 			_ = runCmd("", nil, "mdadm", "--stop", layer.MDDev)
+		} else {
+			for _, part := range layer.Partitions {
+				_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
+			}
 		}
 	}
 	for _, d := range disks {
@@ -1934,13 +2398,16 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 	defer releaseLVM()
 
 	for _, diskDev := range req.Disks {
-		_ = wipeDataPartitions(diskDev)
+		if err := wipeDataPartitions(diskDev); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	poolID := shortRandomID("p")
 	vgName := "puqvg_" + poolID
 	layers := make([]MDLayerRecord, 0, len(plan.Layers))
 	pvDevs := make([]string, 0, len(plan.Layers))
+	var syncingMDs []string
 	nextMD := nextFreeMDNumber()
 	rolledBack := false
 	rollback := func() {
@@ -1976,6 +2443,7 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 		mdDev := fmt.Sprintf("/dev/md%d", nextMD)
 		nextMD++
 		mdName := fmt.Sprintf("%s_l%d", poolID, lp.Index)
+		isRedundant := len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10")
 		args := []string{
 			"--create", mdDev,
 			"--level=" + lp.MDLevel,
@@ -1983,10 +2451,14 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 			"--metadata=1.2",
 			"--homehost=puqnas",
 			"--name=" + mdName,
-			"--assume-clean", "--force", "--run",
 		}
-		if len(parts) >= 2 && (lp.MDLevel == "raid1" || lp.MDLevel == "raid5" || lp.MDLevel == "raid6" || lp.MDLevel == "raid10") {
+		if !isRedundant {
+			args = append(args, "--assume-clean")
+		}
+		args = append(args, "--force", "--run")
+		if isRedundant {
 			args = append(args, "--bitmap=internal")
+			syncingMDs = append(syncingMDs, mdDev)
 		}
 		args = append(args, parts...)
 		if err := runCmd("", nil, "mdadm", args...); err != nil {
@@ -2018,12 +2490,19 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 		return nil, nil, fmt.Errorf("vgcreate %s: %w", vgName, err)
 	}
 
+	diskIDs := make([]string, 0, len(req.Disks))
+	for _, dPath := range req.Disks {
+		if d, ok := byDev[dPath]; ok && d.DiskUUID != "" {
+			diskIDs = append(diskIDs, canonicalHotSpareDiskID(d.DiskUUID))
+		}
+	}
 	poolRec := PoolRecord{
 		ID:               poolID,
 		Name:             poolName,
 		RAIDType:         plan.RAIDType,
 		AllowDiscards:    req.AllowDiscards,
 		Disks:            append([]string(nil), req.Disks...),
+		DiskIDs:          diskIDs,
 		VGName:           vgName,
 		Layers:           layers,
 		TotalUsableBytes: plan.TotalUsableBytes,
@@ -2037,7 +2516,7 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 		if vName == "" {
 			vName = "Volume 1"
 		}
-		vol, err := m.provisionEncryptedBtrfsVolume(poolRec, vName, req.VolumeSizeMiB, req.VolumeSizeMiB == 0, passphrase)
+		vol, err := m.provisionEncryptedBtrfsVolume(poolRec, nil, vName, req.VolumeSizeMiB, req.VolumeSizeMiB == 0, passphrase)
 		if err != nil {
 			rollback()
 			return nil, nil, err
@@ -2054,6 +2533,9 @@ func (m *Manager) CreatePool(req CreatePoolRequest) (*PoolRecord, *VolumeRecord,
 	}); err != nil {
 		rollback()
 		return nil, nil, fmt.Errorf("persist pools.json: %w", err)
+	}
+	if len(syncingMDs) > 0 {
+		m.watchMDProgressAsync(poolRec.ID, poolRec.Name, "resync", "Resyncing RAID array", 1, 1, syncingMDs, nil)
 	}
 	return &poolRec, volRec, nil
 }
@@ -2089,19 +2571,21 @@ func (m *Manager) CreateVolume(req CreateVolumeRequest) (*VolumeRecord, error) {
 	if vName == "" {
 		vName = fmt.Sprintf("Volume %d", len(cfg.Volumes)+1)
 	}
-	vol, err := m.provisionEncryptedBtrfsVolume(*pool, vName, req.SizeMiB, req.UseMax || req.SizeMiB == 0, passphrase)
+	vol, err := m.provisionEncryptedBtrfsVolume(*pool, cfg.Caches, vName, req.SizeMiB, req.UseMax || req.SizeMiB == 0, passphrase)
 	if err != nil {
 		return nil, err
 	}
-	cfg.Volumes = append(cfg.Volumes, *vol)
-	if err := m.saveConfig(cfg); err != nil {
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		latest.Volumes = append(latest.Volumes, *vol)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return vol, nil
 }
 
-func (m *Manager) provisionEncryptedBtrfsVolume(pool PoolRecord, name string, sizeMiB uint64, useMax bool, passphrase string) (*VolumeRecord, error) {
-	_, freeBytes := queryVGBytes(pool.VGName)
+func (m *Manager) provisionEncryptedBtrfsVolume(pool PoolRecord, caches []SSDCacheRecord, name string, sizeMiB uint64, useMax bool, passphrase string) (*VolumeRecord, error) {
+	_, freeBytes := m.queryPoolDataVGBytes(pool, caches)
 	if freeBytes <= pool.DRBDReserveBytes+MinSliceBytes {
 		return nil, errors.New("insufficient free VG space after 128 MiB DRBD metadata reserve")
 	}
@@ -2133,7 +2617,9 @@ func (m *Manager) provisionEncryptedBtrfsVolume(pool PoolRecord, name string, si
 	sizeMBArg := fmt.Sprintf("%dM", targetBytes/(1024*1024))
 
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-	if err := runCmd("", noUdevEnv, "lvm", "lvcreate", "-y", "-L", sizeMBArg, "-n", lvName, pool.VGName); err != nil {
+	lvArgs := []string{"lvcreate", "-y", "-L", sizeMBArg, "-n", lvName, pool.VGName}
+	lvArgs = append(lvArgs, existingBlockPaths(poolDataPVPaths(pool))...)
+	if err := runCmd("", noUdevEnv, "lvm", lvArgs...); err != nil {
 		return nil, fmt.Errorf("lvcreate %s: %w", lvPath, err)
 	}
 	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", pool.VGName)
@@ -2237,7 +2723,7 @@ func (m *Manager) ExpandVolume(volID string, addMiB uint64, useMax bool) error {
 	}
 	defer releaseLVM()
 
-	_, freeBytes := queryVGBytes(pool.VGName)
+	_, freeBytes := m.queryPoolDataVGBytes(*pool, cfg.Caches)
 	if freeBytes <= pool.DRBDReserveBytes+SliceAlignBytes {
 		return errors.New("no expandable capacity left above 128 MiB DRBD reserve")
 	}
@@ -2266,7 +2752,9 @@ func (m *Manager) ExpandVolume(volID string, addMiB uint64, useMax bool) error {
 	}()
 
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-	if err := runCmd("", noUdevEnv, "lvm", "lvextend", "-y", fmt.Sprintf("-L+%dM", addBytes/(1024*1024)), vol.LVPath); err != nil {
+	extArgs := []string{"lvextend", "-y", fmt.Sprintf("-L+%dM", addBytes/(1024*1024)), vol.LVPath}
+	extArgs = append(extArgs, existingBlockPaths(poolDataPVPaths(*pool))...)
+	if err := runCmd("", noUdevEnv, "lvm", extArgs...); err != nil {
 		return fmt.Errorf("lvextend: %w", err)
 	}
 	if err := runCmd(passphrase, noUdevEnv, "cryptsetup", "resize", vol.MapperName); err != nil {
@@ -2276,8 +2764,15 @@ func (m *Manager) ExpandVolume(volID string, addMiB uint64, useMax bool) error {
 		return fmt.Errorf("btrfs resize max: %w", err)
 	}
 
-	cfg.Volumes[volIdx].SizeBytes += addBytes
-	if err := m.saveConfig(cfg); err != nil {
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		for i := range latest.Volumes {
+			if latest.Volumes[i].ID == volID {
+				latest.Volumes[i].SizeBytes += addBytes
+				break
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	m.emitChange("volume_expanded", "info", fmt.Sprintf("Storage — Expanded %s", vol.Name), fmt.Sprintf("The system successfully expanded %s.", vol.Name))
@@ -3007,9 +3502,27 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 	}
 	sysInfo := system.CollectSystemInfo()
 	md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
+	md1Members := extractMDMemberDisks(sysInfo.Arrays, "md1")
+	hasMD1 := hasMD1Array(sysInfo.Arrays)
 	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
 	for _, d := range sysInfo.Disks {
 		byDev[d.DevPath] = d
+	}
+	inUseDisk := make(map[string]bool)
+	for _, p := range cfg.Pools {
+		for _, pd := range p.Disks {
+			inUseDisk[pd] = true
+		}
+	}
+	for _, c := range cfg.Caches {
+		for _, cd := range c.Disks {
+			inUseDisk[cd] = true
+		}
+	}
+	for _, hs := range cfg.HotSpares {
+		if hs.DiskDev != "" {
+			inUseDisk[hs.DiskDev] = true
+		}
 	}
 
 	var targets []string
@@ -3024,7 +3537,7 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 			if _, deact := isDiskDeactivated(cfg, d); deact {
 				continue
 			}
-			if !md0Members[d.Name] {
+			if !isDiskFullyInSystemRAID(d.Name, md0Members, md1Members, hasMD1) {
 				targets = append(targets, d.DevPath)
 			}
 		}
@@ -3057,7 +3570,7 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 			if _, deact := isDiskDeactivated(cfg, info); deact {
 				return fmt.Errorf("drive %s is deactivated; activate it first", dev)
 			}
-			if md0Members[info.Name] {
+			if isDiskFullyInSystemRAID(info.Name, md0Members, md1Members, hasMD1) {
 				return fmt.Errorf("drive %s is already synchronized with system RAID", dev)
 			}
 			targets = append(targets, dev)
@@ -3077,18 +3590,21 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 	p1List := make([]string, 0, len(targets))
 	p2List := make([]string, 0, len(targets))
 	for _, diskDev := range targets {
+		info := byDev[diskDev]
 		p1 := boot.PartitionPath(diskDev, 1)
 		p2 := boot.PartitionPath(diskDev, 2)
-		nums, _ := listGPTPartitionNumbers(diskDev)
-		hasP1, hasP2 := false, false
-		for _, n := range nums {
-			if n == 1 {
-				hasP1 = true
-			} else if n == 2 {
-				hasP2 = true
+		needMD0 := !md0Members[info.Name]
+		needMD1 := hasMD1 && !md1Members[info.Name]
+
+		if needMD0 && !inUseDisk[diskDev] && !hasValidPUQSystemLayout(diskDev) {
+			for pNum := 1; pNum <= 8; pNum++ {
+				part := boot.PartitionPath(diskDev, pNum)
+				if _, err := os.Stat(part); err == nil {
+					_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", part)
+					_ = runCmd("", nil, "wipefs", "-a", part)
+				}
 			}
-		}
-		if !hasP1 || !hasP2 {
+			_ = runCmd("", nil, "partx", "-d", "--nr", "1:128", diskDev)
 			_ = runCmd("", nil, "wipefs", "-a", diskDev)
 			_ = runCmd("", nil, "sgdisk", "--zap-all", diskDev)
 			if err := runCmd("", nil, "sgdisk",
@@ -3102,15 +3618,44 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 			if err := runCmd("", nil, "partx", "-a", "--nr", "1:2", diskDev); err != nil {
 				_ = runCmd("", nil, "partx", "-u", diskDev)
 			}
+			if err := waitDeviceExists(p1, 5*time.Second); err != nil {
+				m.setSystemSyncJob(nil, nil)
+				return err
+			}
 			if err := waitDeviceExists(p2, 5*time.Second); err != nil {
 				m.setSystemSyncJob(nil, nil)
 				return err
 			}
+		} else {
+			if needMD0 {
+				if err := runCmd("", nil, "partx", "-a", "--nr", "1:1", diskDev); err != nil {
+					_ = runCmd("", nil, "partx", "-u", diskDev)
+				}
+				if err := waitDeviceExists(p1, 5*time.Second); err != nil {
+					m.setSystemSyncJob(nil, nil)
+					return err
+				}
+			}
+			if needMD1 {
+				if err := runCmd("", nil, "partx", "-a", "--nr", "2:2", diskDev); err != nil {
+					_ = runCmd("", nil, "partx", "-u", diskDev)
+				}
+				if err := waitDeviceExists(p2, 5*time.Second); err != nil {
+					m.setSystemSyncJob(nil, nil)
+					return err
+				}
+			}
 		}
-		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p1)
-		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
-		p1List = append(p1List, p1)
-		p2List = append(p2List, p2)
+		if needMD0 {
+			_ = runCmd("", nil, "wipefs", "-a", p1)
+			_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p1)
+			p1List = append(p1List, p1)
+		}
+		if needMD1 {
+			_ = runCmd("", nil, "wipefs", "-a", p2)
+			_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
+			p2List = append(p2List, p2)
+		}
 	}
 
 	if err := growAndAddMDMany("/dev/md0", p1List); err != nil {
@@ -3122,6 +3667,7 @@ func (m *Manager) SyncSystemRAIDBatch(diskDevs []string) error {
 		return fmt.Errorf("sync md1: %w", err)
 	}
 
+	m.InvalidateOverviewCache()
 	m.watchSystemMDProgressAsync(targets)
 	return nil
 }
@@ -3176,8 +3722,15 @@ func growAndAddMDMany(mdDev string, parts []string) error {
 	liveCount := countLiveMDMembers(mdDev)
 	targetSlots := computeSystemMDTargetDevices(curSlots, liveCount, len(parts))
 	for _, p := range parts {
-		if err := runCmd("", nil, "mdadm", mdDev, "--add", p); err != nil {
-			return fmt.Errorf("add %s to %s: %w", p, mdDev, err)
+		var addErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if addErr = runCmd("", nil, "mdadm", mdDev, "--add", p); addErr == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if addErr != nil {
+			return fmt.Errorf("add %s to %s: %w", p, mdDev, addErr)
 		}
 	}
 	if targetSlots != curSlots {
@@ -3329,6 +3882,28 @@ func inspectBtrfsMount(mountPath string) (mounted bool, total, used, free uint64
 	return true, total, used, free
 }
 
+func hasMD1Array(arrays []system.MDArrayInfo) bool {
+	for _, a := range arrays {
+		if a.Name == "md1" {
+			return true
+		}
+	}
+	if _, err := os.Stat("/sys/block/md1/md"); err == nil {
+		return true
+	}
+	return false
+}
+
+func isDiskFullyInSystemRAID(diskName string, md0Members, md1Members map[string]bool, hasMD1 bool) bool {
+	if !md0Members[diskName] {
+		return false
+	}
+	if hasMD1 && !md1Members[diskName] {
+		return false
+	}
+	return true
+}
+
 func extractMDMemberDisks(arrays []system.MDArrayInfo, target string) map[string]bool {
 	res := make(map[string]bool)
 	for _, a := range arrays {
@@ -3336,11 +3911,14 @@ func extractMDMemberDisks(arrays []system.MDArrayInfo, target string) map[string
 			continue
 		}
 		for _, m := range a.Members {
+			if strings.Contains(m, "(F)") {
+				continue
+			}
 			if idx := strings.Index(m, "["); idx > 0 {
 				part := m[:idx]
-				disk := strings.TrimRight(part, "0123456789")
-				disk = strings.TrimSuffix(disk, "p")
-				res[disk] = true
+				if diskDev, _ := partitionDiskAndNumber(filepath.Join("/dev", part)); diskDev != "" {
+					res[filepath.Base(diskDev)] = true
+				}
 			}
 		}
 	}
@@ -3444,6 +4022,9 @@ func (m *Manager) healMissingMD1Members(sysInfo system.SystemInfo, withJob bool)
 		if md1Members[filepath.Base(p2)] {
 			continue
 		}
+		if _, err := os.Stat(p2); err != nil && hasValidPUQSystemLayout(d.DevPath) {
+			_ = runCmd("", nil, "partx", "-a", "--nr", "2:2", d.DevPath)
+		}
 		if _, err := os.Stat(p2); err == nil {
 			missingP2 = append(missingP2, p2)
 			targetDisks = append(targetDisks, d.DevPath)
@@ -3465,21 +4046,21 @@ func (m *Manager) healMissingMD1Members(sysInfo system.SystemInfo, withJob bool)
 		m.emitJobProgress("system")
 	}
 
-	_ = runCmd("", nil, "mdadm", "--readwrite", "/dev/md1")
-	_ = runCmd("", nil, "mdadm", "--grow", "/dev/md1", "--bitmap=internal")
-	_ = runCmd("", nil, "mdadm", "/dev/md1", "--fail", "detached")
-	_ = runCmd("", nil, "mdadm", "/dev/md1", "--remove", "detached")
-
+	var addFresh []string
 	for _, p2 := range missingP2 {
 		if err := runCmd("", nil, "mdadm", "--manage", "/dev/md1", "--re-add", p2); err == nil {
 			continue
 		}
+		_ = runCmd("", nil, "wipefs", "-a", p2)
 		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
-		if err := runCmd("", nil, "mdadm", "--manage", "/dev/md1", "--add", p2); err != nil {
+		addFresh = append(addFresh, p2)
+	}
+	if len(addFresh) > 0 {
+		if err := growAndAddMDMany("/dev/md1", addFresh); err != nil {
 			if withJob {
 				m.setSystemSyncJob(nil, nil)
 			}
-			return false, fmt.Errorf("re-add %s to /dev/md1: %w", p2, err)
+			return false, fmt.Errorf("re-add /dev/md1 members: %w", err)
 		}
 	}
 	if withJob {

@@ -111,6 +111,7 @@ func (m *Manager) tryAutoReplace() {
 
 	spares := ov.HotSpares
 	sysInfo := system.CollectSystemInfo()
+	livePVs := m.probeLiveLVMPVs()
 	byID, byDev := diskLookupMaps(sysInfo.Disks)
 	meta := make(map[string]hotSpareDiskMeta, len(spares))
 	for _, hs := range spares {
@@ -132,7 +133,9 @@ func (m *Manager) tryAutoReplace() {
 	blocked := make(map[string]bool, len(ov.Disks))
 	for _, d := range ov.Disks {
 		mediaByDev[d.DevPath] = d.MediaType
-		if d.IsBootUSB || d.PoolID != "" || d.Status == "SSD Cache" {
+		if d.IsBootUSB || d.PoolID != "" || d.Status == "SSD Cache" || d.Status == "Conflict" {
+			blocked[d.DevPath] = true
+		} else if verifyDiskDataPartitionsFree(d.DevPath, cfg, livePVs, "/sys") != nil {
 			blocked[d.DevPath] = true
 		}
 	}
@@ -258,106 +261,140 @@ func (m *Manager) tryAutoReplace() {
 				return false
 			}, reqSpareBytes, "FLASH")
 			for _, hs := range candidates {
-				m.InvalidateSSDCacheTelemetry()
-				m.setCacheJob(cache.ID, &PoolJobStatus{
-					Operation:  "repair",
-					Label:      "Repairing SSD Cache",
-					Percent:    0,
-					Step:       1,
-					TotalSteps: 1,
-					Busy:       true,
-				})
-				m.emitJobProgress(cache.PoolID)
-				stop := make(chan struct{})
-				go m.pollCacheRepairProgress(cache.ID, cache.SSDCacheRecord, stop)
-				repErr := m.replaceCacheWithSpare(cache, hs.DiskDev)
-				close(stop)
-				if repErr != nil {
-					m.setCacheJob(cache.ID, nil)
-					m.emitJobProgress(cache.PoolID)
-					m.emitAutoReplaceFailure("cache:"+cache.ID, "SSD cache Auto Replacement failed",
-						fmt.Sprintf("Could not use %s for cache %s: %v", hs.DiskDev, cache.ID, repErr))
-					continue
+				if m.tryAutoReplaceOneCache(cache, hs) {
+					return
 				}
-
-				sys2 := system.CollectSystemInfo()
-				byID2, byDev2 := diskLookupMaps(sys2.Disks)
-				noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-				_ = runCmd("", noUdevEnv, "lvm", "vgreduce", "--removemissing", cache.VGName)
-				if live := liveCachePartitions(cache.SSDCacheRecord); len(live) > 0 {
-					liveSet := make(map[string]bool, len(live))
-					for _, p := range live {
-						liveSet[p] = true
-					}
-					candidatesParts := scanCachePartitionLabels(sys2.Disks, cachePartitionLabel(cache.ID))
-					if len(cfg.Caches) == 1 {
-						candidatesParts = mergeUniqueStrings(candidatesParts, scanCachePartitionLabels(sys2.Disks, "PUQNAS-CACHE"))
-					}
-					for _, part := range candidatesParts {
-						if !liveSet[part] {
-							cleanupCacheSparePartition(cache.VGName, part, true)
-						}
-					}
-				}
-				fresh := system.CollectSystemInfo()
-				var cfg2 PoolsConfig
-				_ = m.updateConfig(func(latest *PoolsConfig) error {
-					sparesKept := make([]HotSpareRecord, 0, len(latest.HotSpares))
-					for _, recHS := range latest.HotSpares {
-						if recHS.DiskDev == hs.DiskDev || (hs.DiskID != "" && recHS.DiskID != "" && canonicalHotSpareDiskID(recHS.DiskID) == canonicalHotSpareDiskID(hs.DiskID)) {
-							continue
-						}
-						if d, ok := resolveHotSpareDisk(recHS, byID2, byDev2); ok && d.DevPath == hs.DiskDev {
-							continue
-						}
-						sparesKept = append(sparesKept, recHS)
-					}
-					latest.HotSpares = sparesKept
-					_ = m.reconcileCacheDevices(latest, fresh.Disks)
-					for i := range latest.Caches {
-						if latest.Caches[i].ID != cache.ID {
-							continue
-						}
-						cs := m.cacheStatus(latest.Caches[i])
-						if !m.cacheRAIDNeedsRepair(*cs) && cs.Status == "Healthy" {
-							latest.Caches[i].ExpectedDisks = len(latest.Caches[i].Disks)
-						} else if latest.Caches[i].ExpectedDisks < cache.ExpectedDisks {
-							latest.Caches[i].ExpectedDisks = cache.ExpectedDisks
-						}
-					}
-					pruneResolvedDeactivatedDisks(latest, fresh.Disks, fresh.Arrays)
-					cfg2 = *latest
-					return nil
-				})
-				if key, ok := m.rt.MasterKey(); ok {
-					for _, vol := range cfg2.Volumes {
-						if vol.ID == cache.VolumeID {
-							_ = m.mountVolumeRecord(cfg2, vol, key)
-							break
-						}
-					}
-				}
-				waitCacheSyncComplete(cache.SSDCacheRecord, 25*time.Minute, func(pct float64) {
-					m.updateCacheJobPercent(cache.ID, pct)
-					m.emitJobProgress(cache.PoolID)
-				})
-				m.InvalidateSSDCacheTelemetry()
-				for _, c := range cfg2.Caches {
-					if c.ID == cache.ID {
-						_, _, _ = m.cacheStatusCached(c)
-						break
-					}
-				}
-				m.setCacheJob(cache.ID, nil)
-				m.InvalidateOverviewCache()
-				m.emitJobProgress(cache.PoolID)
-				m.clearAutoReplaceFailure("cache:" + cache.ID)
-				m.emitChange("auto_replace_cache_started", "info", "SSD cache Auto Replacement completed",
-					fmt.Sprintf("Hot Spare %s replaced a failed cache SSD in %s.", hs.DiskDev, cache.ID))
-				return
 			}
 		}
 	}
+}
+
+func (m *Manager) tryAutoReplaceOneCache(cache SSDCacheStatus, hs HotSpareRecord) bool {
+	releaseLVM, lvmErr := m.beginLVMOp(cache.VGName, "Auto-Replacing SSD Cache")
+	if lvmErr != nil {
+		return false
+	}
+	defer releaseLVM()
+
+	freshCfg, err := m.loadConfig()
+	if err != nil {
+		return false
+	}
+	var liveRec *SSDCacheRecord
+	for i := range freshCfg.Caches {
+		if freshCfg.Caches[i].ID == cache.ID {
+			cp := freshCfg.Caches[i]
+			liveRec = &cp
+			break
+		}
+	}
+	if liveRec == nil {
+		return false
+	}
+	if cur := m.cacheJob(cache.ID); cur != nil && cur.Busy {
+		return false
+	}
+	if !isOriginLVCached(liveRec.OriginLV) || !cacheVolExistsInVG(liveRec.VGName, liveRec.CacheVolName) {
+		return false
+	}
+
+	m.InvalidateSSDCacheTelemetry()
+	m.setCacheJob(cache.ID, &PoolJobStatus{
+		Operation:  "repair",
+		Label:      "Repairing SSD Cache",
+		Percent:    0,
+		Step:       1,
+		TotalSteps: 1,
+		Busy:       true,
+	})
+	m.emitJobProgress(cache.PoolID)
+	stop := make(chan struct{})
+	go m.pollCacheRepairProgress(cache.ID, *liveRec, stop)
+	repErr := m.replaceCacheWithSpare(cache, hs.DiskDev)
+	close(stop)
+	if repErr != nil {
+		m.setCacheJob(cache.ID, nil)
+		m.emitJobProgress(cache.PoolID)
+		m.emitAutoReplaceFailure("cache:"+cache.ID, "SSD cache Auto Replacement failed",
+			fmt.Sprintf("Could not use %s for cache %s: %v", hs.DiskDev, cache.ID, repErr))
+		return false
+	}
+
+	sys2 := system.CollectSystemInfo()
+	byID2, byDev2 := diskLookupMaps(sys2.Disks)
+	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	_ = runCmd("", noUdevEnv, "lvm", "vgreduce", "--removemissing", cache.VGName)
+	if live := liveCachePartitions(*liveRec); len(live) > 0 {
+		liveSet := make(map[string]bool, len(live))
+		for _, p := range live {
+			liveSet[p] = true
+		}
+		candidatesParts := scanCachePartitionLabels(sys2.Disks, cachePartitionLabel(cache.ID))
+		if len(freshCfg.Caches) == 1 {
+			candidatesParts = mergeUniqueStrings(candidatesParts, scanCachePartitionLabels(sys2.Disks, "PUQNAS-CACHE"))
+		}
+		for _, part := range candidatesParts {
+			if !liveSet[part] {
+				cleanupCacheSparePartition(cache.VGName, part, true)
+			}
+		}
+	}
+	fresh := system.CollectSystemInfo()
+	var cfg2 PoolsConfig
+	_ = m.updateConfig(func(latest *PoolsConfig) error {
+		sparesKept := make([]HotSpareRecord, 0, len(latest.HotSpares))
+		for _, recHS := range latest.HotSpares {
+			if recHS.DiskDev == hs.DiskDev || (hs.DiskID != "" && recHS.DiskID != "" && canonicalHotSpareDiskID(recHS.DiskID) == canonicalHotSpareDiskID(hs.DiskID)) {
+				continue
+			}
+			if d, ok := resolveHotSpareDisk(recHS, byID2, byDev2); ok && d.DevPath == hs.DiskDev {
+				continue
+			}
+			sparesKept = append(sparesKept, recHS)
+		}
+		latest.HotSpares = sparesKept
+		_ = m.reconcileCacheDevices(latest, fresh.Disks)
+		for i := range latest.Caches {
+			if latest.Caches[i].ID != cache.ID {
+				continue
+			}
+			cs := m.cacheStatus(latest.Caches[i])
+			if !m.cacheRAIDNeedsRepair(*cs) && cs.Status == "Healthy" {
+				latest.Caches[i].ExpectedDisks = len(latest.Caches[i].Disks)
+			} else if latest.Caches[i].ExpectedDisks < cache.ExpectedDisks {
+				latest.Caches[i].ExpectedDisks = cache.ExpectedDisks
+			}
+		}
+		pruneResolvedDeactivatedDisks(latest, fresh.Disks, fresh.Arrays)
+		cfg2 = *latest
+		return nil
+	})
+	if key, ok := m.rt.MasterKey(); ok {
+		for _, vol := range cfg2.Volumes {
+			if vol.ID == cache.VolumeID {
+				_ = m.mountVolumeRecord(cfg2, vol, key)
+				break
+			}
+		}
+	}
+	waitCacheSyncComplete(*liveRec, 25*time.Minute, func(pct float64) {
+		m.updateCacheJobPercent(cache.ID, pct)
+		m.emitJobProgress(cache.PoolID)
+	})
+	m.InvalidateSSDCacheTelemetry()
+	for _, c := range cfg2.Caches {
+		if c.ID == cache.ID {
+			_, _, _ = m.cacheStatusCached(c)
+			break
+		}
+	}
+	m.setCacheJob(cache.ID, nil)
+	m.InvalidateOverviewCache()
+	m.emitJobProgress(cache.PoolID)
+	m.clearAutoReplaceFailure("cache:" + cache.ID)
+	m.emitChange("auto_replace_cache_started", "info", "SSD cache Auto Replacement completed",
+		fmt.Sprintf("Hot Spare %s replaced a failed cache SSD in %s.", hs.DiskDev, cache.ID))
+	return true
 }
 
 func (m *Manager) cacheRAIDNeedsRepair(cache SSDCacheStatus) bool {
@@ -422,12 +459,24 @@ func cacheRepairLVTargets(cache SSDCacheStatus) []string {
 	return append(prioritized, others...)
 }
 
+func cacheStagingLabel(cacheID string) string {
+	suffix := strings.TrimPrefix(cacheID, "cache-")
+	label := "PUQNAS-SPARE-" + suffix
+	if len(label) > 36 {
+		label = label[:36]
+	}
+	return label
+}
+
 func (m *Manager) replaceCacheWithSpare(cache SSDCacheStatus, spareDev string) error {
 	spare, err := resolveDiskByNameOrPath(spareDev)
 	if err != nil {
 		return err
 	}
 	if cfg, cfgErr := m.loadConfig(); cfgErr == nil {
+		if err := m.verifyDiskFreeForAllocation(spare.DevPath, cfg); err != nil {
+			return err
+		}
 		cleanupOrphanCacheAndBenchPartitions(cfg, spare.DevPath)
 	}
 	cleanupStaleCachePartitions(cache.VGName, spare.DevPath)
@@ -440,7 +489,7 @@ func (m *Manager) replaceCacheWithSpare(cache SSDCacheStatus, spareDev string) e
 	} else if AvailableDataBytes(spare.SizeBytes) < perDiskBytes {
 		return fmt.Errorf("spare %s is smaller than cache slice", spareDev)
 	}
-	part, err := appendGPTPartition(spare.DevPath, sizeMiB, cachePartitionLabel(cache.ID))
+	part, err := appendGPTPartition(spare.DevPath, sizeMiB, cacheStagingLabel(cache.ID))
 	if err != nil {
 		return fmt.Errorf("create spare cache partition: %w", err)
 	}
@@ -466,6 +515,9 @@ func (m *Manager) replaceCacheWithSpare(cache SSDCacheStatus, spareDev string) e
 		}
 		// Explicitly specify the SSD partition PV so LVM never allocates a cache RAID leg onto an HDD pool PV.
 		if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "--repair", "--force", "-y", cache.VGName+"/"+lv, part); err == nil {
+			if _, pNum := partitionDiskAndNumber(part); pNum >= 3 {
+				_ = runCmd("", nil, "sgdisk", "-c", fmt.Sprintf("%d:%s", pNum, cachePartitionLabel(cache.ID)), spare.DevPath)
+			}
 			return nil
 		} else {
 			lastErr = err

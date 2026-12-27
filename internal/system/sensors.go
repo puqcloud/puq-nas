@@ -25,6 +25,8 @@ type SensorReading struct {
 	Category          string   `json:"category"` // "cpu" | "drive" | "gpu" | "system" | "memory" | "fan" | "voltage" | "power" | "psu"
 	Source            string   `json:"source"`   // "hwmon" | "thermal" | "drivetemp" | "smartctl" | "gpu" | "ipmi" | "rapl"
 	Chip              string   `json:"chip,omitempty"`
+	SourceDetail      string   `json:"source_detail,omitempty"`
+	MeasuredAt        string   `json:"measured_at,omitempty"`
 	Unit              string   `json:"unit"` // "C" | "RPM" | "%" | "V" | "W" | "state"
 	Value             float64  `json:"value"`
 	HasNumeric        bool     `json:"has_numeric"`
@@ -53,9 +55,11 @@ type SensorSummary struct {
 	MaxDriveTempC  *float64 `json:"max_drive_temp_c,omitempty"`
 	MaxGPUTempC    *float64 `json:"max_gpu_temp_c,omitempty"`
 	SystemTempC    *float64 `json:"system_temp_c,omitempty"`
-	InletTempC     *float64 `json:"inlet_temp_c,omitempty"`
-	TotalPowerW    *float64 `json:"total_power_w,omitempty"`
-	ActiveFanCount int      `json:"active_fan_count"`
+	InletTempC      *float64 `json:"inlet_temp_c,omitempty"`
+	TotalPowerW     *float64 `json:"total_power_w,omitempty"`
+	PowerSource     string   `json:"power_source,omitempty"`
+	PowerMeasuredAt string   `json:"power_measured_at,omitempty"`
+	ActiveFanCount  int      `json:"active_fan_count"`
 	MinFanRPM      *int     `json:"min_fan_rpm,omitempty"`
 	MaxFanRPM      *int     `json:"max_fan_rpm,omitempty"`
 	FanMode        string   `json:"fan_mode"`
@@ -121,6 +125,8 @@ type SensorCollector struct {
 	cachedIPMIRec []IPMISDRRecord
 	lastBMCInfoAt time.Time
 	cachedBMC     *BMCInfo
+	dcmiSupported *bool
+	lastDCMICheck time.Time
 
 	history map[string][]SensorHistoryPoint
 	last    SensorsSnapshot
@@ -208,15 +214,17 @@ func (c *SensorCollector) Collect(ctx context.Context, forceDiskPoll bool, fanMo
 		}
 		if g.PowerWatts > 0 {
 			powers = append(powers, SensorReading{
-				ID:         fmt.Sprintf("gpu:%d:power", g.Index),
-				Name:       fmt.Sprintf("GPU %d Power", g.Index),
-				Category:   "power",
-				Source:     "gpu",
-				Chip:       g.Driver,
-				Unit:       "W",
-				Value:      roundOneDecimal(g.PowerWatts),
-				HasNumeric: true,
-				Status:     "normal",
+				ID:           fmt.Sprintf("gpu:%d:power", g.Index),
+				Name:         fmt.Sprintf("GPU %d Power", g.Index),
+				Category:     "power",
+				Source:       "gpu",
+				Chip:         g.Driver,
+				SourceDetail: "GPU Telemetry",
+				MeasuredAt:   now.Format(time.RFC3339),
+				Unit:         "W",
+				Value:        roundOneDecimal(g.PowerWatts),
+				HasNumeric:   true,
+				Status:       "normal",
 			})
 		}
 		if g.FanPercent > 0 {
@@ -498,16 +506,22 @@ func (c *SensorCollector) scanHwmon(blockHwmonDirs map[string]bool) (temps, fans
 						label = fmt.Sprintf("%s Power %s", hw.chip, idxStr)
 					}
 				}
+				srcDetail := "hwmon (" + hw.chip + ")"
+				if hw.chip == "acpi_power_meter" || strings.Contains(hw.chip, "power_meter") {
+					srcDetail = "ACPI Power Meter"
+				}
 				powers = append(powers, SensorReading{
-					ID:         fmt.Sprintf("hwmon:%s:power%s", chipKey, idxStr),
-					Name:       label,
-					Category:   "power",
-					Source:     "hwmon",
-					Chip:       hw.chip,
-					Unit:       "W",
-					Value:      roundOneDecimal(uw / 1e6),
-					HasNumeric: true,
-					Status:     "normal",
+					ID:           fmt.Sprintf("hwmon:%s:power%s", chipKey, idxStr),
+					Name:         label,
+					Category:     "power",
+					Source:       "hwmon",
+					Chip:         hw.chip,
+					SourceDetail: srcDetail,
+					MeasuredAt:   time.Now().UTC().Format(time.RFC3339),
+					Unit:         "W",
+					Value:        roundOneDecimal(uw / 1e6),
+					HasNumeric:   true,
+					Status:       "normal",
 				})
 
 			case strings.HasPrefix(fn, "in") && strings.HasSuffix(fn, "_input"):
@@ -574,15 +588,17 @@ func (c *SensorCollector) scanRAPL(now time.Time) []SensorReading {
 				watts := float64(uj-prev.energyUJ) / 1e6 / dt
 				if watts >= 0 && watts < 2000 {
 					out = append(out, SensorReading{
-						ID:         "rapl:" + strings.ReplaceAll(name, ":", "_"),
-						Name:       domainName,
-						Category:   "power",
-						Source:     "rapl",
-						Chip:       "intel_rapl",
-						Unit:       "W",
-						Value:      roundOneDecimal(watts),
-						HasNumeric: true,
-						Status:     "normal",
+						ID:           "rapl:" + strings.ReplaceAll(name, ":", "_"),
+						Name:         domainName,
+						Category:     "power",
+						Source:       "rapl",
+						Chip:         "intel_rapl",
+						SourceDetail: "Intel RAPL",
+						MeasuredAt:   now.Format(time.RFC3339),
+						Unit:         "W",
+						Value:        roundOneDecimal(watts),
+						HasNumeric:   true,
+						Status:       "normal",
 					})
 				}
 			}
@@ -729,8 +745,60 @@ func (c *SensorCollector) collectIPMI(ctx context.Context, now time.Time) (temps
 	needBMC := c.cachedBMC == nil || now.Sub(c.lastBMCInfoAt) >= 5*time.Minute
 	prevRecs := append([]IPMISDRRecord(nil), c.cachedIPMIRec...)
 	prevBMC := c.cachedBMC
+	dcmiSup := c.dcmiSupported
+	needDCMI := dcmiSup == nil || *dcmiSup || now.Sub(c.lastDCMICheck) >= 5*time.Minute
 	c.ipmiForceFull = false
 	c.mu.Unlock()
+
+	measuredTS := now.Format(time.RFC3339)
+
+	// Probe IPMI DCMI power reading (preferred BMC chassis power source when ACPI Power Meter is unavailable).
+	dcmiOK := false
+	if needDCMI {
+		if dcmiOut, dErr := c.opts.IPMIRunner(ctx, "-I", "open", "dcmi", "power", "reading"); dErr == nil {
+			if instW, avgW, ipmiTS, ok := ParseIPMIDCMIPower(dcmiOut); ok {
+				dcmiOK = true
+				supported := true
+				c.mu.Lock()
+				c.dcmiSupported = &supported
+				c.lastDCMICheck = now
+				c.mu.Unlock()
+				stateParts := []string{"active"}
+				if avgW > 0 {
+					stateParts = append(stateParts, fmt.Sprintf("avg %.0f W", avgW))
+				}
+				if ipmiTS != "" {
+					stateParts = append(stateParts, ipmiTS)
+				}
+				powers = append(powers, SensorReading{
+					ID:           "ipmi:dcmi_power",
+					Name:         "System Power (IPMI DCMI)",
+					Category:     "power",
+					Source:       "ipmi",
+					Chip:         "ipmi_dcmi",
+					SourceDetail: "IPMI DCMI",
+					MeasuredAt:   measuredTS,
+					Unit:         "W",
+					Value:        roundOneDecimal(instW),
+					HasNumeric:   true,
+					TextState:    strings.Join(stateParts, " · "),
+					Status:       "normal",
+				})
+			} else {
+				supported := false
+				c.mu.Lock()
+				c.dcmiSupported = &supported
+				c.lastDCMICheck = now
+				c.mu.Unlock()
+			}
+		} else {
+			supported := false
+			c.mu.Lock()
+			c.dcmiSupported = &supported
+			c.lastDCMICheck = now
+			c.mu.Unlock()
+		}
+	}
 
 	var recs []IPMISDRRecord
 	if needFull {
@@ -744,11 +812,25 @@ func (c *SensorCollector) collectIPMI(ctx context.Context, now time.Time) (temps
 			recs = prevRecs
 		}
 	} else {
-		// Fast poll: only temperatures (1 ipmitool call per fast tick).
+		// Fast poll: temperatures + (if DCMI unavailable and SDR has a Watt sensor) SDR Current/power sensors.
 		fastMap := make(map[string]IPMISDRRecord)
 		if out, err := c.opts.IPMIRunner(ctx, "sdr", "type", "temperature"); err == nil && strings.TrimSpace(out) != "" {
 			for _, r := range ParseIPMISDRList(out) {
 				fastMap[r.SensorID] = r
+			}
+		}
+		hasSDRWattPower := false
+		for _, pr := range prevRecs {
+			if pr.Category == "power" && pr.Unit == "W" {
+				hasSDRWattPower = true
+				break
+			}
+		}
+		if !dcmiOK && hasSDRWattPower {
+			if out, err := c.opts.IPMIRunner(ctx, "sdr", "type", "Current"); err == nil && strings.TrimSpace(out) != "" {
+				for _, r := range ParseIPMISDRList(out) {
+					fastMap[r.SensorID] = r
+				}
 			}
 		}
 		if len(prevRecs) == 0 {
@@ -798,6 +880,7 @@ func (c *SensorCollector) collectIPMI(ctx context.Context, now time.Time) (temps
 			Name:       "IPMI " + r.Name,
 			Source:     "ipmi",
 			Chip:       "ipmi_sdr",
+			MeasuredAt: measuredTS,
 			Unit:       r.Unit,
 			Value:      roundOneDecimal(r.Value),
 			HasNumeric: r.HasNumeric,
@@ -816,6 +899,7 @@ func (c *SensorCollector) collectIPMI(ctx context.Context, now time.Time) (temps
 			fans = append(fans, sr)
 		case "power":
 			sr.Category = "power"
+			sr.SourceDetail = "IPMI SDR"
 			powers = append(powers, sr)
 		case "voltage":
 			sr.Category = "voltage"
@@ -1053,19 +1137,37 @@ func computeSensorSummary(snap *SensorsSnapshot) {
 			}
 		}
 	}
-	for _, p := range snap.Power {
-		if !p.HasNumeric {
+	var bestPower *SensorReading
+	bestPowerPrio := 99
+	for i := range snap.Power {
+		p := &snap.Power[i]
+		if !p.HasNumeric || p.Unit != "W" || p.Value <= 0 {
 			continue
 		}
-		if strings.Contains(strings.ToLower(p.Name), "system") || p.Source == "ipmi" || p.Chip == "acpi_power_meter" {
-			powerSum = roundOneDecimal(p.Value)
-			hasPower = true
-			break
+		prio := 5
+		switch {
+		case p.Chip == "acpi_power_meter" || strings.Contains(p.Chip, "power_meter"):
+			prio = 1
+		case p.Chip == "ipmi_dcmi":
+			prio = 2
+		case p.Source == "ipmi":
+			prio = 3
+		case p.Source == "rapl" || strings.Contains(strings.ToLower(p.Name), "package"):
+			prio = 4
+		}
+		if bestPower == nil || prio < bestPowerPrio {
+			bestPower = p
+			bestPowerPrio = prio
 		}
 	}
-	if !hasPower && len(snap.Power) > 0 && snap.Power[0].HasNumeric {
-		powerSum = roundOneDecimal(snap.Power[0].Value)
+	if bestPower != nil {
+		powerSum = roundOneDecimal(bestPower.Value)
 		hasPower = true
+		snap.Summary.PowerSource = bestPower.SourceDetail
+		if snap.Summary.PowerSource == "" {
+			snap.Summary.PowerSource = bestPower.Source
+		}
+		snap.Summary.PowerMeasuredAt = bestPower.MeasuredAt
 	}
 
 	var minRPM, maxRPM *int

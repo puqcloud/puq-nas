@@ -38,7 +38,9 @@ const poolMediaClass = computed(() => {
 })
 
 const requiredSliceBytes = computed(() => {
-  if (!props.pool || props.pool.layers.length !== 1) return 256 * 1024 * 1024
+  if (!props.pool) return 256 * 1024 * 1024
+  if (props.pool.raid_type?.toLowerCase() === 'jbod') return 256 * 1024 * 1024
+  if (props.pool.layers.length !== 1) return 256 * 1024 * 1024
   return props.pool.layers[0].slice_bytes
 })
 

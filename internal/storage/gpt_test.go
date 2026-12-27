@@ -69,3 +69,52 @@ func TestReadGPTLabeledPartitionsAndDecode(t *testing.T) {
 		t.Fatalf("expected empty map for malformed entrySize, got %+v", bad)
 	}
 }
+
+func TestHasValidPUQSystemLayout(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "gpt-sys-layout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	const blockSize = 512
+	hdr := make([]byte, blockSize)
+	copy(hdr[:8], []byte("EFI PART"))
+	binary.LittleEndian.PutUint64(hdr[72:80], 2)
+	binary.LittleEndian.PutUint32(hdr[80:84], 128)
+	binary.LittleEndian.PutUint32(hdr[84:88], 128)
+	if _, err := f.WriteAt(hdr, blockSize); err != nil {
+		t.Fatal(err)
+	}
+
+	writeEntries := func(p1Sectors, p2Sectors uint64, p1Label, p2Label string) {
+		entries := make([]byte, 128*128)
+		e1 := entries[0:128]
+		e1[0] = 1
+		binary.LittleEndian.PutUint64(e1[32:40], 2048)
+		binary.LittleEndian.PutUint64(e1[40:48], 2048+p1Sectors-1)
+		copy(e1[56:128], encodeUTF16LE(p1Label))
+
+		e2 := entries[128:256]
+		e2[0] = 1
+		binary.LittleEndian.PutUint64(e2[32:40], 2048+p1Sectors)
+		binary.LittleEndian.PutUint64(e2[40:48], 2048+p1Sectors+p2Sectors-1)
+		copy(e2[56:128], encodeUTF16LE(p2Label))
+
+		if _, err := f.WriteAt(entries, 2*blockSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Foreign Windows layout: 499 MiB Recovery + 100 MiB ESP -> must return false.
+	writeEntries(499*2048, 100*2048, "Basic data partition", "EFI system partition")
+	if hasValidPUQSystemLayoutWithBlockSize(f.Name(), blockSize) {
+		t.Fatal("expected foreign Windows GPT layout to return false")
+	}
+
+	// Valid PUQ-NAS layout: 10 GiB PUQ-SYS + 2 GiB PUQ-SWAP -> must return true.
+	writeEntries(10*1024*2048, 2*1024*2048, "PUQ-SYS", "PUQ-SWAP")
+	if !hasValidPUQSystemLayoutWithBlockSize(f.Name(), blockSize) {
+		t.Fatal("expected valid PUQ-SYS + PUQ-SWAP GPT layout to return true")
+	}
+}

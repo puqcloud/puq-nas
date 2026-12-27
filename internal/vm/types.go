@@ -320,8 +320,10 @@ type VMFirewallRule struct {
 	Protocol  string `json:"protocol,omitempty"` // "tcp" | "udp" | "icmp" | ""
 	Source    string `json:"source,omitempty"`
 	Dest      string `json:"dest,omitempty"`
-	SPort     string `json:"sport,omitempty"`
-	DPort     string `json:"dport,omitempty"`
+	SPort      string `json:"sport,omitempty"`
+	DPort      string `json:"dport,omitempty"`
+	SourcePort string `json:"source_port,omitempty"`
+	DestPort   string `json:"dest_port,omitempty"`
 	Log       bool   `json:"log,omitempty"`
 	Comment   string `json:"comment,omitempty"`
 }

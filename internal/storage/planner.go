@@ -277,13 +277,17 @@ func PlanPool(raidType string, disks []DiskCandidate) (*PoolPlan, error) {
 		plan.Notes = "Single-disk Basic pool without redundancy."
 
 	case "jbod":
-		if len(items) == 1 {
-			plan.Layers = []LayerPlan{{Index: 1, MDLevel: "basic", SliceBytes: items[0].avail, Disks: devNames, UsableBytes: items[0].avail}}
-			plan.TotalUsableBytes = items[0].avail
-		} else {
-			plan.Layers = []LayerPlan{{Index: 1, MDLevel: "linear", SliceBytes: totalRaw, Disks: devNames, UsableBytes: totalRaw}}
-			plan.TotalUsableBytes = totalRaw
+		plan.Layers = make([]LayerPlan, 0, len(items))
+		for i, it := range items {
+			plan.Layers = append(plan.Layers, LayerPlan{
+				Index:       i + 1,
+				MDLevel:     "basic",
+				SliceBytes:  it.avail,
+				Disks:       []string{it.dev},
+				UsableBytes: it.avail,
+			})
 		}
+		plan.TotalUsableBytes = totalRaw
 		plan.Notes = "JBOD linear concatenation without redundancy."
 
 	default:

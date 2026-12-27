@@ -3,11 +3,164 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 )
+
+var fwAliasNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// ValidateVMFirewallConfig validates firewall options, aliases, ipsets, and rules to prevent nftables syntax injection.
+func ValidateVMFirewallConfig(fw VMFirewallConfig) error {
+	for _, pol := range []struct{ field, val string }{
+		{"input_policy", fw.Options.InputPolicy},
+		{"output_policy", fw.Options.OutputPolicy},
+	} {
+		if v := strings.TrimSpace(pol.val); v != "" {
+			switch strings.ToUpper(v) {
+			case "ACCEPT", "DROP", "REJECT":
+			default:
+				return fmt.Errorf("invalid %s %q", pol.field, pol.val)
+			}
+		}
+	}
+	aliasSet := make(map[string]bool, len(fw.Aliases))
+	for _, a := range fw.Aliases {
+		name := strings.TrimSpace(a.Name)
+		if !fwAliasNameRe.MatchString(name) {
+			return fmt.Errorf("invalid firewall alias name %q", a.Name)
+		}
+		if err := validateFWAddrOrCIDR(a.CIDR); err != nil {
+			return fmt.Errorf("alias %q: %w", name, err)
+		}
+		aliasSet[name] = true
+	}
+	ipsetSet := make(map[string]bool, len(fw.IPSets))
+	for _, s := range fw.IPSets {
+		name := strings.TrimSpace(s.Name)
+		if !fwAliasNameRe.MatchString(name) {
+			return fmt.Errorf("invalid firewall ipset name %q", s.Name)
+		}
+		for _, cidr := range s.CIDRs {
+			if err := validateFWAddrOrCIDR(cidr); err != nil {
+				return fmt.Errorf("ipset %q: %w", name, err)
+			}
+		}
+		ipsetSet[name] = true
+	}
+	for i, r := range fw.Rules {
+		act := strings.ToUpper(strings.TrimSpace(r.Action))
+		if act != "ACCEPT" && act != "DROP" && act != "REJECT" {
+			return fmt.Errorf("rule %d: invalid action %q", i+1, r.Action)
+		}
+		dir := strings.ToUpper(strings.TrimSpace(r.Direction))
+		if dir != "IN" && dir != "OUT" {
+			return fmt.Errorf("rule %d: invalid direction %q", i+1, r.Direction)
+		}
+		proto := strings.ToLower(strings.TrimSpace(r.Protocol))
+		switch proto {
+		case "", "all", "tcp", "udp", "icmp", "icmpv6":
+		default:
+			return fmt.Errorf("rule %d: unsupported protocol %q", i+1, r.Protocol)
+		}
+		if err := validateFWAddrRef(r.Source, aliasSet, ipsetSet); err != nil {
+			return fmt.Errorf("rule %d source: %w", i+1, err)
+		}
+		if err := validateFWAddrRef(r.Dest, aliasSet, ipsetSet); err != nil {
+			return fmt.Errorf("rule %d dest: %w", i+1, err)
+		}
+		if proto == "icmp" || proto == "icmpv6" {
+			if strings.TrimSpace(r.SPort) != "" || strings.TrimSpace(r.DPort) != "" {
+				return fmt.Errorf("rule %d: ports are not allowed with protocol %s", i+1, proto)
+			}
+		}
+		if err := validateFWPorts(r.SPort); err != nil {
+			return fmt.Errorf("rule %d sport: %w", i+1, err)
+		}
+		if err := validateFWPorts(r.SourcePort); err != nil {
+			return fmt.Errorf("rule %d source_port: %w", i+1, err)
+		}
+		if err := validateFWPorts(r.DPort); err != nil {
+			return fmt.Errorf("rule %d dport: %w", i+1, err)
+		}
+		if err := validateFWPorts(r.DestPort); err != nil {
+			return fmt.Errorf("rule %d dest_port: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func validateFWAddrRef(val string, aliases, ipsets map[string]bool) error {
+	v := strings.TrimSpace(val)
+	if v == "" || strings.EqualFold(v, "all") {
+		return nil
+	}
+	if aliases[v] || ipsets[v] {
+		return nil
+	}
+	return validateFWAddrOrCIDR(v)
+}
+
+func validateFWAddrOrCIDR(val string) error {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return errors.New("address cannot be empty")
+	}
+	if strings.ContainsAny(v, " \t\r\n;{}#\"'") {
+		return fmt.Errorf("invalid characters in address %q", val)
+	}
+	if _, err := netip.ParseAddr(v); err == nil {
+		return nil
+	}
+	if _, err := netip.ParsePrefix(v); err == nil {
+		return nil
+	}
+	return fmt.Errorf("invalid IP or CIDR %q", val)
+}
+
+func validateFWPorts(val string) error {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return nil
+	}
+	if strings.ContainsAny(v, " \t\r\n;{}#\"'") {
+		return fmt.Errorf("invalid characters in port specification %q", val)
+	}
+	for _, tok := range strings.Split(v, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return fmt.Errorf("empty port token in %q", val)
+		}
+		sep := ""
+		if strings.Contains(tok, "-") {
+			sep = "-"
+		} else if strings.Contains(tok, ":") {
+			sep = ":"
+		}
+		if sep != "" {
+			parts := strings.Split(tok, sep)
+			if len(parts) != 2 {
+				return fmt.Errorf("invalid port range %q", tok)
+			}
+			p1, err1 := strconv.Atoi(parts[0])
+			p2, err2 := strconv.Atoi(parts[1])
+			if err1 != nil || err2 != nil || p1 < 1 || p1 > 65535 || p2 < 1 || p2 > 65535 || p1 > p2 {
+				return fmt.Errorf("port range %q out of bounds (1-65535)", tok)
+			}
+		} else {
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("port %q out of bounds (1-65535)", tok)
+			}
+		}
+	}
+	return nil
+}
 
 // BuildVMFirewallNFT generates an atomic nftables script for all VMs with firewall enabled,
 // isolated in table bridge puqnas_vm_fw (never touching host inet puqnas_fw or Docker tables).

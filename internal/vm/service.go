@@ -387,6 +387,11 @@ func (m *Manager) Handler() http.Handler {
 
 	// Overview & Settings & Logs
 	mux.HandleFunc("GET /api/v1/vms/overview", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
 		writeJSON(w, http.StatusOK, m.Overview(r.Context()))
 	})
 	mux.HandleFunc("GET /api/v1/vms/settings", func(w http.ResponseWriter, _ *http.Request) {
@@ -518,6 +523,11 @@ func (m *Manager) Handler() http.Handler {
 		writeJSON(w, http.StatusCreated, ds)
 	})
 	mux.HandleFunc("GET /api/v1/vms/datastores/{id}/contents", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
 		contents, err := m.InspectDatastoreContents(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeError(w, http.StatusNotFound, err.Error())
@@ -629,7 +639,12 @@ func (m *Manager) Handler() http.Handler {
 		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 	})
 	mux.HandleFunc("DELETE /api/v1/vms/images", m.handleImageDelete)
-	mux.HandleFunc("GET /api/v1/vms/host-nics", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/vms/host-nics", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"nics": listHostNICs("/sys")})
 	})
 	mux.HandleFunc("POST /api/v1/vms/disks/inspect", func(w http.ResponseWriter, r *http.Request) {
@@ -738,7 +753,12 @@ func (m *Manager) Handler() http.Handler {
 	})
 
 	// Host PCI & USB devices for hardware picker
-	mux.HandleFunc("GET /api/v1/vms/host-devices", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/v1/vms/host-devices", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices": m.ListHostDevices(),
 			"pci":     listHostPCIDevices("/sys"),
@@ -1616,6 +1636,10 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		if verr := ValidateVMFirewallConfig(fw); verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
 		m.mu.Lock()
 		cfg := m.vms[vmUUID]
 		if cfg == nil {
@@ -1669,6 +1693,10 @@ func (m *Manager) Handler() http.Handler {
 		}
 		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		if verr := ValidateCloudInitConfig(req.CloudInit); verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
 			return
 		}
 		m.mu.Lock()
@@ -2218,6 +2246,11 @@ func (m *Manager) handleBackupJobsRoute(w http.ResponseWriter, r *http.Request) 
 	if p == "/api/v1/vms/backup-jobs" {
 		switch r.Method {
 		case http.MethodGet:
+			_, isAdmin, _ := callerIdentity(r)
+			if !isAdmin {
+				writeError(w, http.StatusForbidden, "administrator access required")
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"jobs": m.ListBackupJobs()})
 			return
 		case http.MethodPost:
@@ -2600,6 +2633,7 @@ func listHostUSBDevices(sysRoot string) []hostUSBDevice {
 	if err != nil {
 		return nil
 	}
+	blockedPrefixes := resolveBlockedUSBPrefixes(sysRoot)
 	var out []hostUSBDevice
 	for _, ent := range entries {
 		name := ent.Name()
@@ -2607,6 +2641,9 @@ func listHostUSBDevices(sysRoot string) []hostUSBDevice {
 			continue
 		}
 		d := filepath.Join(sysRoot, "bus/usb/devices", name)
+		if isBlockedVMUSBDevice(sysRoot, d, blockedPrefixes) {
+			continue
+		}
 		vid := readTrimmed(filepath.Join(d, "idVendor"))
 		pid := readTrimmed(filepath.Join(d, "idProduct"))
 		if vid == "" || pid == "" {

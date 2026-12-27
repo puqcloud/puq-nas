@@ -335,10 +335,65 @@ func ensureRoleDir(mountPath, subvol string) (string, error) {
 	return target, nil
 }
 
+func unmountSubtreeMounts(rootPath string, includeRoot bool, allowLazyFallback bool) error {
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootPath))
+	if cleanRoot == "" || cleanRoot == "/" {
+		return nil
+	}
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return nil
+	}
+	var targets []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		mnt := filepath.Clean(fields[1])
+		if (includeRoot && mnt == cleanRoot) || strings.HasPrefix(mnt, cleanRoot+"/") {
+			targets = append(targets, mnt)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	// Deepest mount points first so nested bind mounts detach before parents.
+	for i := 0; i < len(targets); i++ {
+		for j := i + 1; j < len(targets); j++ {
+			if len(targets[j]) > len(targets[i]) || (len(targets[j]) == len(targets[i]) && targets[j] > targets[i]) {
+				targets[i], targets[j] = targets[j], targets[i]
+			}
+		}
+	}
+	for _, mnt := range targets {
+		unmounted := false
+		var lastErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if err := runCmd("", nil, "umount", mnt); err == nil {
+				unmounted = true
+				break
+			} else {
+				lastErr = err
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if !unmounted {
+			if allowLazyFallback {
+				_ = runCmd("", nil, "umount", "-l", mnt)
+				continue
+			}
+			return fmt.Errorf("unmount %s: %w", mnt, lastErr)
+		}
+	}
+	return nil
+}
+
 func removeRoleDir(path string) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil
 	}
+	_ = unmountSubtreeMounts(path, true, true)
 	if err := runCmd("", nil, "btrfs", "subvolume", "delete", path); err == nil {
 		if _, statErr := os.Stat(path); os.IsNotExist(statErr) {
 			return nil

@@ -53,6 +53,7 @@ func (s *Server) initSensorsAndFans() {
 			s.emitSystemNotification(category, event, severity, title, detail, "control-panel", "hardware-power")
 		},
 	)
+	s.fanController.SetOnPWMChanged(s.sensorCollector.NotifyPWMChanged)
 }
 
 func (s *Server) loadSensorsAndFansFromVault() {
@@ -222,6 +223,10 @@ func (s *Server) handleSystemSensorSettings(w http.ResponseWriter, r *http.Reque
 	var req system.SensorAlarmSettings
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid sensor alarm settings payload")
+		return
+	}
+	if err := system.ValidateSensorAlarmSettings(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	saved := s.sensorAlarms.UpdateSettings(req)

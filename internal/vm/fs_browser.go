@@ -199,6 +199,74 @@ func (m *Manager) CreateVMBrowseDir(parentPath, name string) (string, error) {
 	return target, nil
 }
 
+func resolveBlockedUSBPrefixes(sysRoot string) []string {
+	var prefixes []string
+	addBlockSysPrefix := func(devName string) {
+		devName = strings.TrimSpace(devName)
+		if devName == "" {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(filepath.Join(sysRoot, "class/block", devName)); err == nil {
+			prefixes = append(prefixes, resolved)
+		}
+	}
+	if bootLink, berr := os.Readlink("/dev/disk/by-label/PUQBOOT"); berr == nil {
+		addBlockSysPrefix(filepath.Base(bootLink))
+	}
+	for _, mdName := range []string{"md0", "md1"} {
+		if slaves, err := os.ReadDir(filepath.Join(sysRoot, "block", mdName, "slaves")); err == nil {
+			for _, sl := range slaves {
+				addBlockSysPrefix(sl.Name())
+			}
+		}
+	}
+	return prefixes
+}
+
+func isBlockedVMUSBDevice(sysRoot, devDir string, blockedPrefixes []string) bool {
+	if realUSBDir, rerr := filepath.EvalSymlinks(devDir); rerr == nil {
+		for _, pfx := range blockedPrefixes {
+			if strings.HasPrefix(pfx, realUSBDir+"/") || pfx == realUSBDir {
+				return true
+			}
+		}
+	}
+	readSys := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
+	devClass := strings.ToLower(readSys(filepath.Join(devDir, "bDeviceClass")))
+	if devClass == "09" || devClass == "08" {
+		return true
+	}
+	if blocks, _ := filepath.Glob(filepath.Join(devDir, "*", "host*", "target*", "*", "block", "*")); len(blocks) > 0 {
+		return true
+	}
+	if blocks, _ := filepath.Glob(filepath.Join(devDir, "*", "block", "*")); len(blocks) > 0 {
+		return true
+	}
+	ifaces, _ := filepath.Glob(filepath.Join(devDir, filepath.Base(devDir)+":*"))
+	hasNonStorageInterface := false
+	hasStorageOrHubInterface := false
+	for _, iface := range ifaces {
+		ifaceClass := strings.ToLower(readSys(filepath.Join(iface, "bInterfaceClass")))
+		driverLink, err := os.Readlink(filepath.Join(iface, "driver"))
+		driverName := ""
+		if err == nil {
+			driverName = strings.ToLower(filepath.Base(driverLink))
+		}
+		if ifaceClass == "08" || ifaceClass == "09" || driverName == "usb-storage" || driverName == "uas" || driverName == "hub" {
+			hasStorageOrHubInterface = true
+		} else if ifaceClass != "" || driverName != "" {
+			hasNonStorageInterface = true
+		}
+	}
+	return hasStorageOrHubInterface && !hasNonStorageInterface
+}
+
 // ListHostDevices enumerates physical USB and PCI/IOMMU devices available for passthrough.
 func (m *Manager) ListHostDevices() []VMHostDevice {
 	var out []VMHostDevice
@@ -208,14 +276,7 @@ func (m *Manager) ListHostDevices() []VMHostDevice {
 		claimed[c.DeviceKey] = c.OwnerID
 	}
 
-	// Resolve PUQBOOT USB sysfs prefix so the OS boot USB stick is never offered for VM passthrough
-	var bootUSBDevPrefix string
-	if bootLink, berr := os.Readlink("/dev/disk/by-label/PUQBOOT"); berr == nil {
-		partName := filepath.Base(bootLink)
-		if sysLink, serr := os.Readlink(filepath.Join("/sys/class/block", partName)); serr == nil {
-			bootUSBDevPrefix = filepath.Clean(filepath.Join("/sys/class/block", sysLink))
-		}
-	}
+	blockedPrefixes := resolveBlockedUSBPrefixes("/sys")
 
 	// USB devices
 	if usbEnts, err := os.ReadDir("/sys/bus/usb/devices"); err == nil {
@@ -225,10 +286,8 @@ func (m *Manager) ListHostDevices() []VMHostDevice {
 				continue
 			}
 			devDir := filepath.Join("/sys/bus/usb/devices", name)
-			if bootUSBDevPrefix != "" {
-				if realUSBDir, rerr := filepath.EvalSymlinks(devDir); rerr == nil && strings.Contains(bootUSBDevPrefix, realUSBDir+"/") {
-					continue
-				}
+			if isBlockedVMUSBDevice("/sys", devDir, blockedPrefixes) {
+				continue
 			}
 			vidBytes, err1 := os.ReadFile(filepath.Join(devDir, "idVendor"))
 			pidBytes, err2 := os.ReadFile(filepath.Join(devDir, "idProduct"))

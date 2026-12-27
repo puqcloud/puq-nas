@@ -277,8 +277,11 @@ function handleTreeKeydown(e: KeyboardEvent, current: TreeNavNode) {
 }
 
 function statusBadgeClass(dev: SystemDeviceItem): string {
-  if (dev.status === 'error') {
+  if (dev.status === 'error' || dev.status === 'init_failed') {
     return 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+  }
+  if (dev.status === 'optional_available') {
+    return 'border-sky-500/40 bg-sky-500/15 text-sky-300'
   }
   if (dev.status === 'no_driver' || dev.status === 'disabled') {
     return 'border-amber-500/40 bg-amber-500/15 text-amber-300'
@@ -287,7 +290,8 @@ function statusBadgeClass(dev: SystemDeviceItem): string {
 }
 
 function statusDotClass(dev: SystemDeviceItem): string {
-  if (dev.status === 'error') return 'bg-rose-400'
+  if (dev.status === 'error' || dev.status === 'init_failed') return 'bg-rose-400'
+  if (dev.status === 'optional_available') return 'bg-sky-400'
   if (dev.status === 'no_driver' || dev.status === 'disabled') return 'bg-amber-400'
   return 'bg-emerald-400'
 }

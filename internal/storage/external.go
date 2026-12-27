@@ -359,16 +359,23 @@ func (m *Manager) SetUSBDiskMode(diskNameOrPath, mode string) error {
 		inSys := md0Members[target.Name] || md1Members[target.Name]
 		inPool := poolForDisk(cfg, target.DevPath) != nil || cacheForDisk(cfg, target.DevPath, target.DiskUUID) != nil
 		if !inSys && !inPool {
-			_ = wipeDataPartitions(target.DevPath)
+			if err := wipeDataPartitions(target.DevPath); err != nil {
+				return err
+			}
 		}
-		cfg.InternalUSBDisks[target.DevPath] = true
-		if target.ByPath != "" {
-			cfg.InternalUSBDisks[target.ByPath] = true
-		}
-		if target.DiskUUID != "" {
-			cfg.InternalUSBDisks[target.DiskUUID] = true
-		}
-		if err := m.saveConfig(cfg); err != nil {
+		if err := m.updateConfig(func(latest *PoolsConfig) error {
+			if latest.InternalUSBDisks == nil {
+				latest.InternalUSBDisks = make(map[string]bool)
+			}
+			latest.InternalUSBDisks[target.DevPath] = true
+			if target.ByPath != "" {
+				latest.InternalUSBDisks[target.ByPath] = true
+			}
+			if target.DiskUUID != "" {
+				latest.InternalUSBDisks[target.DiskUUID] = true
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 		detail := "Initialize its mandatory 12 GiB system RAID in HDD/SSD before adding to pools or SSD cache."
@@ -404,12 +411,19 @@ func (m *Manager) SetUSBDiskMode(diskNameOrPath, mode string) error {
 		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p1)
 		_ = runCmd("", nil, "mdadm", "--zero-superblock", "--force", p2)
 	}
-	_ = wipeDataPartitions(target.DevPath)
-	delete(cfg.InternalUSBDisks, target.DevPath)
-	if target.ByPath != "" {
-		delete(cfg.InternalUSBDisks, target.ByPath)
+	if err := wipeDataPartitions(target.DevPath); err != nil {
+		return err
 	}
-	if err := m.saveConfig(cfg); err != nil {
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
+		delete(latest.InternalUSBDisks, target.DevPath)
+		if target.ByPath != "" {
+			delete(latest.InternalUSBDisks, target.ByPath)
+		}
+		if target.DiskUUID != "" {
+			delete(latest.InternalUSBDisks, target.DiskUUID)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	m.emitChange("usb_mode_external", "info", fmt.Sprintf("USB %s returned to External Device mode", target.DevPath), "Drive is now excluded from system RAID and pool allocation.")

@@ -44,8 +44,15 @@ func NormalizeConfig(in FanControlConfig) FanControlConfig {
 	if out.FailSafe.CPURawCritC <= 0 {
 		out.FailSafe.CPURawCritC = defFS.CPURawCritC
 	}
-	if out.FailSafe.CPURecoveryC <= 0 || out.FailSafe.CPURecoveryC >= out.FailSafe.CPUAvgCritC {
-		out.FailSafe.CPURecoveryC = out.FailSafe.CPUAvgCritC - 10
+	cpuMinCrit := out.FailSafe.CPUAvgCritC
+	if out.FailSafe.CPURawCritC < cpuMinCrit {
+		cpuMinCrit = out.FailSafe.CPURawCritC
+	}
+	if out.FailSafe.CPURecoveryC <= 0 || out.FailSafe.CPURecoveryC >= cpuMinCrit {
+		out.FailSafe.CPURecoveryC = cpuMinCrit - 5
+		if out.FailSafe.CPURecoveryC < 20 {
+			out.FailSafe.CPURecoveryC = cpuMinCrit - 1
+		}
 	}
 	if out.FailSafe.InletCritC <= 0 {
 		out.FailSafe.InletCritC = defFS.InletCritC

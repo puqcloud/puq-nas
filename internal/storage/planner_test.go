@@ -128,3 +128,39 @@ func TestPlanPoolPUQHR2HomogeneousAndHeterogeneous(t *testing.T) {
 		t.Fatalf("expected >= 128 MiB DRBD reserve preserved")
 	}
 }
+
+func TestPlanPoolJBODHeterogeneousPerDiskBasicLayers(t *testing.T) {
+	gib := uint64(1024 * 1024 * 1024)
+	disks := []DiskCandidate{
+		{DevPath: "/dev/sdd", SizeBytes: 500 * gib},
+		{DevPath: "/dev/sdc", SizeBytes: 1000 * gib},
+		{DevPath: "/dev/sdb", SizeBytes: 2000 * gib},
+	}
+
+	plan, err := PlanPool("jbod", disks)
+	if err != nil {
+		t.Fatalf("PlanPool jbod failed: %v", err)
+	}
+	if len(plan.Layers) != 3 {
+		t.Fatalf("expected 3 per-disk basic layers for jbod, got %d: %+v", len(plan.Layers), plan.Layers)
+	}
+	var sum uint64
+	for i, l := range plan.Layers {
+		if l.MDLevel != "basic" {
+			t.Fatalf("layer %d MDLevel = %q, want basic", i, l.MDLevel)
+		}
+		if len(l.Disks) != 1 {
+			t.Fatalf("layer %d Disks = %v, want 1 disk", i, l.Disks)
+		}
+		if l.SliceBytes != l.UsableBytes || l.SliceBytes == 0 {
+			t.Fatalf("layer %d SliceBytes=%d UsableBytes=%d", i, l.SliceBytes, l.UsableBytes)
+		}
+		if l.SliceBytes > disks[0].SizeBytes && l.Disks[0] == "/dev/sdd" {
+			t.Fatalf("layer for /dev/sdd exceeded disk size: %d", l.SliceBytes)
+		}
+		sum += l.UsableBytes
+	}
+	if sum != plan.TotalUsableBytes {
+		t.Fatalf("sum of layer usable bytes %d != TotalUsableBytes %d", sum, plan.TotalUsableBytes)
+	}
+}

@@ -2,7 +2,7 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.15.0
+VERSION ?= 0.16.0
 BOOT_VERSION ?= 0.3.0
 MIN_BOOT_VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)

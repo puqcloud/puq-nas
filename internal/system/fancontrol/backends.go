@@ -57,7 +57,7 @@ func DetectBackend(ctx context.Context, preferred string, opts DetectOptions) Ac
 		filepath.Join(opts.SysRoot, "class", "dmi", "id", "product_name"),
 		filepath.Join(opts.SysRoot, "class", "dmi", "id", "board_name"),
 	))
-	platform := strings.TrimSpace(vendor + " " + product)
+	platform := formatPlatformVendorProduct(vendor, product)
 	if platform == "" {
 		platform = "Generic x86_64 Host"
 	}
@@ -611,6 +611,24 @@ func readTrimmed(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+func formatPlatformVendorProduct(vendor, product string) string {
+	v := strings.TrimSpace(vendor)
+	p := strings.TrimSpace(product)
+	if v == "" {
+		return p
+	}
+	if p == "" {
+		return v
+	}
+	if strings.EqualFold(p, v) {
+		return p
+	}
+	if len(p) > len(v) && strings.EqualFold(p[:len(v)], v) && (p[len(v)] == ' ' || p[len(v)] == '-' || p[len(v)] == '_') {
+		return p
+	}
+	return v + " " + p
 }
 
 func readFirstTrimmed(paths ...string) string {

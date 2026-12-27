@@ -96,6 +96,9 @@ const initialLoading = ref(props.overviewProp ? false : true)
 const isRefreshingOverview = ref(false)
 const postMutationRefreshing = ref(false)
 const loadErr = ref<string | null>(null)
+const lastOverviewSuccessAt = ref<string>('')
+const bgPollError = ref<string | null>(null)
+let bgPollFailCount = 0
 let overviewInFlight: Promise<void> | null = null
 let lastOverviewSSEAt = 0
 const busyAction = ref<string | null>(null)
@@ -479,7 +482,11 @@ const topStorageIssues = computed<TopStorageIssue[]>(() => {
     })
   }
   for (const cache of data.ssd_caches || []) {
-    const bad = cache.status !== 'Healthy' && cache.status !== 'Saving cached data'
+    const transientBusyOrSync =
+      (cache.missing_slots || 0) === 0 &&
+      (cache.status === 'Busy' || cache.status === 'Resyncing' || cache.status === 'Locked') &&
+      cache.active_job?.operation !== 'repair'
+    const bad = !transientBusyOrSync && cache.status !== 'Healthy' && cache.status !== 'Saving cached data'
     if (!bad && !cache.active_job?.busy) continue
     issues.push({
       key: `cache-${cache.id}`,
@@ -735,6 +742,9 @@ watch(
 
 function applyOverviewPayload(data: StorageOverview) {
   overview.value = data
+  lastOverviewSuccessAt.value = data.collected_at || new Date().toISOString()
+  bgPollError.value = null
+  bgPollFailCount = 0
   if (data.pools.length > 0 && Object.keys(expandedPools.value).length === 0) {
     expandedPools.value[data.pools[0].id] = true
   }
@@ -751,12 +761,27 @@ function scheduleNextPoll() {
     pollTimer = null
   }
   const activeVols = (overview.value?.volumes || []).some(
-    (v) => v.scrub_state === 'running' || v.defrag_state === 'running' || v.expanding,
+    (v) =>
+      v.scrub_state === 'running' ||
+      v.defrag_state === 'running' ||
+      v.balance_state === 'running' ||
+      v.dedup_state === 'running' ||
+      v.expanding,
   )
-  const activePools = (overview.value?.pools || []).some((p) => Boolean(p.active_job?.busy))
-  const activeCaches = (overview.value?.ssd_caches || []).some((c) => Boolean(c.active_job?.busy))
+  const activePools = (overview.value?.pools || []).some(
+    (p) => Boolean(p.active_job?.busy) || p.health_status === 'syncing',
+  )
+  const activeCaches = (overview.value?.ssd_caches || []).some(
+    (c) => Boolean(c.active_job?.busy) || c.status === 'Busy' || c.status === 'Resyncing',
+  )
   const activeSysSync = Boolean(overview.value?.system_sync_job?.busy)
-  if (activeVols || activePools || activeCaches || activeSysSync) {
+  const transientState = Boolean(
+    overview.value?.initializing ||
+      overview.value?.lvm_locked ||
+      overview.value?.stale ||
+      bgPollError.value,
+  )
+  if (activeVols || activePools || activeCaches || activeSysSync || transientState) {
     pollTimer = window.setTimeout(() => loadOverview(true), 3500)
   }
 }
@@ -993,7 +1018,7 @@ function poolAllocatedBytes(pool: PoolView): number {
 }
 
 function poolDrives(pool: PoolView): StorageDiskView[] {
-  const set = new Set(pool.disks)
+  const set = new Set(pool.disks ?? [])
   return (overview.value?.disks || []).filter((d) => set.has(d.dev_path))
 }
 
@@ -1015,6 +1040,8 @@ function storageStateLabel(state: string): string {
       return 'Replacing'
     case 'resyncing':
       return 'Resyncing'
+    case 'syncing':
+      return 'Syncing'
     case 'reshaping':
       return 'Reshaping'
     case 'synchronizing':
@@ -1088,6 +1115,12 @@ async function loadOverview(silent = false) {
       if (!silent || overview.value === null) {
         loadErr.value = msg
         actionErr.value = msg
+      } else {
+        bgPollFailCount++
+        bgPollError.value = msg
+        const delay = Math.min(15000, 3500 * Math.max(1, bgPollFailCount))
+        if (pollTimer !== null) window.clearTimeout(pollTimer)
+        pollTimer = window.setTimeout(() => void loadOverview(true), delay)
       }
     } finally {
       if (!silent) initialLoading.value = false
@@ -1973,8 +2006,9 @@ function compatibleSparesForCache(cache: SSDCacheStatus): HotSpareView[] {
 }
 
 function cacheComposition(cache: SSDCacheStatus): string {
-  const used = (cache.used_blocks || 0) * 64 * 1024
-  const total = (cache.total_blocks || 0) * 64 * 1024
+  const chunk = cache.chunk_size_bytes || 64 * 1024
+  const used = (cache.used_blocks || 0) * chunk
+  const total = (cache.total_blocks || 0) * chunk
   return `${formatSize(used)} / ${formatSize(total)}`
 }
 
@@ -1987,6 +2021,7 @@ const freeSSDs = computed(() =>
     d.status !== 'Hot Spare' &&
     d.status !== 'SSD Cache' &&
     d.status !== 'Deactivated' &&
+    d.status !== 'Conflict' &&
     d.usb_mode !== 'external' &&
     (d.media_type?.toUpperCase().includes('SSD') || d.bus_type === 'NVMe'),
   ),
@@ -2103,8 +2138,8 @@ function cacheRepairCandidates(cache: SSDCacheStatus): StorageDiskView[] {
   return (overview.value?.disks || []).filter((d) => {
     if (d.is_boot_usb || d.read_only || d.pool_id || d.usb_mode === 'external') return false
     if (!d.in_system_raid) return false
-    if (d.status === 'Deactivated' || d.status === 'SSD Cache') return false
-    if (cache.disks.includes(d.dev_path)) return false
+    if (d.status === 'Deactivated' || d.status === 'SSD Cache' || d.status === 'Conflict') return false
+    if ((cache.disks ?? []).includes(d.dev_path)) return false
     if (!(isFlashMedia(d.media_type) || d.bus_type === 'NVMe')) return false
     if ((d.free_data_bytes || 0) < required) return false
     if (d.status === 'Hot Spare') {
@@ -2123,6 +2158,7 @@ function cacheNeedsRepair(cache: SSDCacheStatus | null | undefined): boolean {
   if (!cache) return false
   if (cache.active_job?.busy) return true
   if ((cache.missing_slots || 0) > 0) return true
+  if (cache.status === 'Busy' || cache.status === 'Resyncing' || cache.status === 'Locked') return false
   if (cache.status !== 'Healthy' && cache.status !== 'Saving cached data') return true
   const st = (cache.state || '').toLowerCase()
   return st === 'degraded' || st === 'critical' || st === 'offline' || st === 'missing' || st === 'crashed'
@@ -2930,9 +2966,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div
-        v-if="overview && (overview.initializing || Boolean(overview.collector_last_error) || (overview.stale && (overview.snapshot_age_ms ?? 0) > 45000))"
+        v-if="overview && (overview.initializing || Boolean(bgPollError) || Boolean(overview.collector_last_error) || (overview.stale && (overview.snapshot_age_ms ?? 0) > 15000))"
         class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[11px]"
-        :class="overview.stale || overview.collector_last_error ? 'border-amber-500/40 bg-amber-500/10 text-amber-200' : 'border-sky-500/30 bg-sky-500/10 text-sky-200'"
+        :class="overview.stale || bgPollError || overview.collector_last_error ? 'border-amber-500/40 bg-amber-500/10 text-amber-200' : 'border-sky-500/30 bg-sky-500/10 text-sky-200'"
       >
         <div class="flex items-center gap-2 min-w-0">
           <PuqLoader variant="spinner" v-if="overview.initializing" class="h-3.5 w-3.5 shrink-0" />
@@ -2941,10 +2977,15 @@ onBeforeUnmount(() => {
             {{
               overview.initializing
                 ? (overview.init_phase || 'Initializing storage overview...')
-                : (overview.stale_warning || overview.collector_last_error || 'Showing cached storage snapshot.')
+                : bgPollError
+                  ? `Live refresh delayed (${bgPollError}) — showing cached snapshot`
+                  : (overview.stale_warning || overview.collector_last_error || 'Showing cached storage snapshot.')
             }}
             <template v-if="overview.lvm_locked && overview.lvm_operation">
               ({{ overview.lvm_operation }})
+            </template>
+            <template v-if="lastOverviewSuccessAt || overview.collected_at">
+              · Last updated: {{ formatTimestamp(lastOverviewSuccessAt || overview.collected_at) }}
             </template>
           </span>
         </div>
@@ -3508,7 +3549,7 @@ onBeforeUnmount(() => {
                 <table class="w-full text-left text-[11px]">
                   <thead class="puq-table-head"><tr><th class="px-2 py-1.5">Device</th><th class="px-2 py-1.5">Drive ID / Type</th><th class="px-2 py-1.5">Drive Size</th><th class="px-2 py-1.5">Allocation Role</th><th class="px-2 py-1.5">Drive Status</th></tr></thead>
                   <tbody class="divide-y divide-slate-800/70">
-                    <tr v-for="dev in cache.disks" :key="dev">
+                    <tr v-for="dev in (cache.disks ?? [])" :key="dev">
                       <td class="px-2 py-1.5 font-mono text-slate-300">{{ driveLabelForDev(dev) }}</td>
                       <td class="px-2 py-1.5 text-slate-300">{{ diskByPath(dev)?.bus_type || 'SATA' }} {{ diskByPath(dev)?.media_type || 'SSD' }}</td>
                       <td class="px-2 py-1.5 font-mono text-slate-300">{{ formatSize(diskByPath(dev)?.size_bytes || 0) }}</td>
@@ -4039,7 +4080,7 @@ onBeforeUnmount(() => {
                   </td>
                   <td class="px-3 py-2 font-mono text-sky-300">{{ (cache.hit_rate || 0).toFixed(1) }}%</td>
                   <td class="px-3 py-2 font-mono text-slate-300">
-                    {{ cache.disks.map((dev) => driveLabelForDev(dev)).join(', ') || 'None' }}
+                    {{ (cache.disks ?? []).map((dev) => driveLabelForDev(dev)).join(', ') || 'None' }}
                     <span v-if="(cache.missing_slots || 0) > 0" class="text-rose-400"> · {{ cache.missing_slots }} missing slot(s)</span>
                   </td>
                   <td class="px-3 py-2 font-mono text-amber-200">{{ !cacheSupportsHotSpare(cache) ? 'N/A (RAID 0)' : compatibleSparesForCache(cache).map((s) => driveLabelForDev(s.disk_dev, s.disk_name)).join(', ') || 'None' }}</td>
@@ -4692,9 +4733,9 @@ onBeforeUnmount(() => {
                   </ActionButton>
                 </div>
               </div>
-              <div v-if="ext.partitions.length > 0" class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+              <div v-if="(ext.partitions ?? []).length > 0" class="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
                 <div
-                  v-for="part in ext.partitions"
+                  v-for="part in (ext.partitions ?? [])"
                   :key="part.part_dev"
                   class="rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 py-2 flex items-center justify-between gap-2"
                 >

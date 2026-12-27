@@ -102,6 +102,8 @@ func (m *Manager) beginLVMOp(vgName, label string) (func(), error) {
 			m.lvmActiveVG = ""
 			m.lvmActiveSince = time.Time{}
 			m.lvmMu.Unlock()
+			m.InvalidateSSDCacheTelemetry()
+			m.InvalidateOverviewCache()
 		})
 	}, nil
 }

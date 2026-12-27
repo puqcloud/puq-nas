@@ -3,6 +3,8 @@
 package storage
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -311,5 +313,135 @@ func TestComputePoolExpandableBytesPUQHR2(t *testing.T) {
 	exp := computePoolExpandableBytes(p, byDev)
 	if exp < 40*1024*1024*1024 {
 		t.Fatalf("expected >= 40 GiB expandable capacity across 5x50G PUQ-HR2, got %d bytes", exp)
+	}
+}
+
+func TestIsDiskFullyInSystemRAIDChecksMD0AndMD1(t *testing.T) {
+	arrays := []system.MDArrayInfo{
+		{Name: "md0", Members: []string{"sda1[0]", "sdb1[1]", "sdc1[2](F)", "sdp1[23]", "sdap1[24]", "nvme0n1p1[2]", "mmcblk0p1[3]"}},
+		{Name: "md1", Members: []string{"sda2[0]", "sdp2[26]"}},
+	}
+	md0 := extractMDMemberDisks(arrays, "md0")
+	md1 := extractMDMemberDisks(arrays, "md1")
+	if !hasMD1Array(arrays) {
+		t.Fatal("expected hasMD1Array true")
+	}
+	if md0["sdc"] {
+		t.Fatal("expected faulty member sdc1(F) to be excluded from md0")
+	}
+	for _, want := range []string{"sdp", "sdap", "nvme0n1", "mmcblk0"} {
+		if !md0[want] {
+			t.Fatalf("expected %s to be detected in md0 (got %v)", want, md0)
+		}
+	}
+	if md0["sd"] || md0["sda"] == false {
+		t.Fatalf("unexpected disk truncation in md0: %v", md0)
+	}
+	if !isDiskFullyInSystemRAID("sda", md0, md1, true) || !isDiskFullyInSystemRAID("sdp", md0, md1, true) {
+		t.Fatal("expected sda and sdp in both md0 and md1 to be initialized")
+	}
+	if isDiskFullyInSystemRAID("sdb", md0, md1, true) {
+		t.Fatal("expected sdb missing from md1 not to be marked fully initialized")
+	}
+	if !isDiskFullyInSystemRAID("sdb", md0, md1, false) {
+		t.Fatal("expected sdb to be initialized when hasMD1 is false")
+	}
+}
+
+func TestReconcileBasicAndJBODPoolDeviceLetterShift(t *testing.T) {
+	sysRoot := t.TempDir()
+	// Simulate /sys/class/block/dm-1 (puqvg_pced2de10-lv_v03fef8ac) -> slave sdg3
+	dm1 := filepath.Join(sysRoot, "class/block/dm-1")
+	_ = os.MkdirAll(filepath.Join(dm1, "dm"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dm1, "slaves/sdg3"), 0o755)
+	_ = os.WriteFile(filepath.Join(dm1, "dm/name"), []byte("puqvg_pced2de10-lv_v03fef8ac\n"), 0o644)
+
+	cfg := PoolsConfig{
+		Pools: []PoolRecord{
+			{
+				ID:       "pced2de10",
+				Name:     "SSD VMs",
+				RAIDType: "basic",
+				VGName:   "puqvg_pced2de10",
+				Disks:    []string{"/dev/sdf"},
+				Layers: []MDLayerRecord{
+					{Index: 1, MDLevel: "basic", SliceBytes: 267 * 1024 * 1024 * 1024, Partitions: []string{"/dev/sdf3"}},
+				},
+			},
+		},
+	}
+	disks := []system.DiskInfo{
+		{Name: "sdf", DevPath: "/dev/sdf", DiskUUID: "wwn-4c5b1785"},
+		{Name: "sdg", DevPath: "/dev/sdg", DiskUUID: "wwn-4c5b1746"},
+	}
+	livePVs := map[string]livePVInfo{
+		"/dev/sdg3": {PVName: "/dev/sdg3", PVUUID: "cVlhce-ThWV-079G", VGName: "puqvg_pced2de10", SizeByte: 280e9, FreeByte: 10e9},
+	}
+
+	changed, conflicts := reconcilePoolsWithLiveStorage(&cfg, disks, nil, livePVs, sysRoot)
+	if !changed {
+		t.Fatal("expected reconcilePoolsWithLiveStorage to update shifted basic pool")
+	}
+	if len(conflicts) != 0 {
+		t.Fatalf("unexpected conflicts: %+v", conflicts)
+	}
+	if len(cfg.Pools[0].Disks) != 1 || cfg.Pools[0].Disks[0] != "/dev/sdg" {
+		t.Fatalf("expected pool disks [/dev/sdg], got %v", cfg.Pools[0].Disks)
+	}
+	if len(cfg.Pools[0].Layers[0].Partitions) != 1 || cfg.Pools[0].Layers[0].Partitions[0] != "/dev/sdg3" {
+		t.Fatalf("expected layer partitions [/dev/sdg3], got %v", cfg.Pools[0].Layers[0].Partitions)
+	}
+	if len(cfg.Pools[0].DiskIDs) != 1 || cfg.Pools[0].DiskIDs[0] != "wwn-4c5b1746" {
+		t.Fatalf("expected disk_ids [wwn-4c5b1746], got %v", cfg.Pools[0].DiskIDs)
+	}
+	if len(cfg.Pools[0].Layers[0].PVUUIDs) != 1 || cfg.Pools[0].Layers[0].PVUUIDs[0] != "cVlhce-ThWV-079G" {
+		t.Fatalf("expected pv_uuids persisted, got %v", cfg.Pools[0].Layers[0].PVUUIDs)
+	}
+}
+
+func TestVerifyDiskDataPartitionsFreeBlocksActiveHoldersAndLVM(t *testing.T) {
+	sysRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(sysRoot, "class/block/sdg/sdg3/holders/dm-1"), 0o755)
+	_ = os.MkdirAll(filepath.Join(sysRoot, "class/block/sdg3/holders/dm-1"), 0o755)
+
+	if err := verifyDiskDataPartitionsFree("/dev/sdg", PoolsConfig{}, nil, sysRoot); err == nil || !strings.Contains(err.Error(), "active kernel holder") {
+		t.Fatalf("expected active kernel holder error for /dev/sdg, got %v", err)
+	}
+	livePVs := map[string]livePVInfo{
+		"/dev/sdh3": {PVName: "/dev/sdh3", PVUUID: "pv-123", VGName: "puqvg_pced2de10"},
+	}
+	if err := verifyDiskDataPartitionsFree("/dev/sdh", PoolsConfig{}, livePVs, sysRoot); err == nil || !strings.Contains(err.Error(), "active LVM physical volume") {
+		t.Fatalf("expected active LVM PV error for /dev/sdh, got %v", err)
+	}
+	if err := verifyDiskDataPartitionsFree("/dev/sdi", PoolsConfig{}, livePVs, sysRoot); err != nil {
+		t.Fatalf("expected clean /dev/sdi to pass, got %v", err)
+	}
+}
+
+func TestComputePoolDataVGBytesExcludesSSDCachePVs(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+	pool := PoolRecord{
+		ID:     "pc30a6924",
+		VGName: "puqvg_pc30a6924",
+		Layers: []MDLayerRecord{
+			{Index: 1, MDDev: "/dev/md10", MDLevel: "raid5"},
+			{Index: 2, MDDev: "/dev/md11", MDLevel: "raid1"},
+		},
+	}
+	caches := []SSDCacheRecord{
+		{ID: "cache-88147989", PoolID: "pc30a6924", VGName: "puqvg_pc30a6924", Partitions: []string{"/dev/sda3", "/dev/sdb3"}},
+	}
+	livePVs := map[string]livePVInfo{
+		"/dev/md10": {PVName: "/dev/md10", VGName: "puqvg_pc30a6924", SizeByte: 900 * gib, FreeByte: 100 * gib},
+		"/dev/md11": {PVName: "/dev/md11", VGName: "puqvg_pc30a6924", SizeByte: 440 * gib, FreeByte: 40 * gib},
+		"/dev/sda3": {PVName: "/dev/sda3", VGName: "puqvg_pc30a6924", SizeByte: 60 * gib, FreeByte: 0},
+		"/dev/sdb3": {PVName: "/dev/sdb3", VGName: "puqvg_pc30a6924", SizeByte: 60 * gib, FreeByte: 0},
+	}
+	tot, free, ok := computePoolDataVGBytesFromPVS(pool, caches, livePVs)
+	if !ok {
+		t.Fatal("expected computePoolDataVGBytesFromPVS ok")
+	}
+	if tot != 1340*gib || free != 140*gib {
+		t.Fatalf("expected data VG total=1340GiB free=140GiB (excluding 120GiB cache), got total=%d free=%d", tot/gib, free/gib)
 	}
 }

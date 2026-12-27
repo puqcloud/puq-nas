@@ -448,6 +448,22 @@ func buildAdvisorReportFromStore(vol VolumeRecord, st CacheAdvisorStore, availab
 		}
 	}
 
+	if recommendedMode == "readwrite" && freeSSDCount >= 2 && availableBytes > 0 {
+		availPerDrive := availableBytes / uint64(freeSSDCount)
+		stripes := 1
+		if recommendedRAID == "raid5" {
+			stripes = freeSSDCount - 1
+		}
+		usableFlash := availPerDrive * uint64(stripes)
+		if usableFlash > 0 && recommendedBytes > usableFlash {
+			recommendedBytes = usableFlash
+		}
+	}
+	const maxCacheBytes uint64 = 1000 * 1024 * 1024 * 1024
+	if recommendedBytes > maxCacheBytes {
+		recommendedBytes = maxCacheBytes
+	}
+
 	expectedHitRate := 0
 	if hotWorkingSet > 0 {
 		ratio := float64(recommendedBytes) / float64(hotWorkingSet)

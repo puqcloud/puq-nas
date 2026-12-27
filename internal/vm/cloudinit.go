@@ -3,15 +3,136 @@
 package vm
 
 import (
+	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf16"
 
 	"github.com/puqcloud/puq-nas/internal/runtime"
 )
+
+var (
+	ciUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	ciLabelRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+)
+
+func hasControlOrNewline(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateCloudInitConfig validates Cloud-Init fields against newline/YAML injection and malformed network specs.
+func ValidateCloudInitConfig(ci VMCloudInit) error {
+	if hasControlOrNewline(ci.Username) {
+		return errors.New("cloud-init username cannot contain newlines or control characters")
+	}
+	if u := strings.TrimSpace(ci.Username); u != "" && !ciUsernameRe.MatchString(u) {
+		return fmt.Errorf("invalid cloud-init username %q", ci.Username)
+	}
+	if hasControlOrNewline(ci.Hostname) {
+		return errors.New("cloud-init hostname cannot contain newlines or control characters")
+	}
+	if h := strings.TrimSpace(ci.Hostname); h != "" && !ciLabelRe.MatchString(h) {
+		return fmt.Errorf("invalid cloud-init hostname %q", ci.Hostname)
+	}
+	if hasControlOrNewline(ci.DNSDomain) {
+		return errors.New("cloud-init dns_domain cannot contain newlines or control characters")
+	}
+	if dom := strings.TrimSpace(ci.DNSDomain); dom != "" {
+		if len(dom) > 253 {
+			return errors.New("cloud-init dns_domain is too long")
+		}
+		for _, lbl := range strings.Split(strings.TrimSuffix(dom, "."), ".") {
+			if !ciLabelRe.MatchString(lbl) {
+				return fmt.Errorf("invalid cloud-init dns_domain %q", ci.DNSDomain)
+			}
+		}
+	}
+	if hasControlOrNewline(ci.DNSServers) {
+		return errors.New("cloud-init dns_servers cannot contain newlines or control characters")
+	}
+	if dns := strings.TrimSpace(ci.DNSServers); dns != "" {
+		for _, tok := range strings.Fields(strings.ReplaceAll(dns, ",", " ")) {
+			if _, err := netip.ParseAddr(tok); err != nil {
+				return fmt.Errorf("invalid cloud-init DNS server %q", tok)
+			}
+		}
+	}
+	for k, spec := range ci.IPConfigs {
+		if hasControlOrNewline(k) || hasControlOrNewline(spec) {
+			return errors.New("cloud-init ip_configs cannot contain newlines or control characters")
+		}
+		for _, tok := range strings.Split(strings.TrimSpace(spec), ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			kv := strings.SplitN(tok, "=", 2)
+			if len(kv) != 2 {
+				return fmt.Errorf("invalid ip_config token %q", tok)
+			}
+			switch kv[0] {
+			case "ip":
+				if kv[1] != "dhcp" {
+					if p, err := netip.ParsePrefix(kv[1]); err != nil || !p.Addr().Is4() {
+						return fmt.Errorf("invalid IPv4 CIDR %q in ip_config", kv[1])
+					}
+				}
+			case "gw":
+				if a, err := netip.ParseAddr(kv[1]); err != nil || !a.Is4() {
+					return fmt.Errorf("invalid IPv4 gateway %q in ip_config", kv[1])
+				}
+			case "ip6":
+				if kv[1] != "dhcp" && kv[1] != "auto" {
+					if p, err := netip.ParsePrefix(kv[1]); err != nil || !p.Addr().Is6() {
+						return fmt.Errorf("invalid IPv6 CIDR %q in ip_config", kv[1])
+					}
+				}
+			case "gw6":
+				if a, err := netip.ParseAddr(kv[1]); err != nil || !a.Is6() {
+					return fmt.Errorf("invalid IPv6 gateway %q in ip_config", kv[1])
+				}
+			default:
+				return fmt.Errorf("unsupported ip_config key %q", kv[0])
+			}
+		}
+	}
+	if strings.TrimSpace(ci.SSHPublicKeys) != "" {
+		for _, line := range strings.Split(strings.ReplaceAll(ci.SSHPublicKeys, "\r\n", "\n"), "\n") {
+			k := strings.TrimSpace(line)
+			if k == "" {
+				continue
+			}
+			if hasControlOrNewline(k) {
+				return errors.New("cloud-init ssh_public_keys contains invalid control characters")
+			}
+			fields := strings.Fields(k)
+			if len(fields) < 2 {
+				return errors.New("invalid SSH public key format in cloud-init")
+			}
+			switch fields[0] {
+			case "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+				"sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com":
+			default:
+				return fmt.Errorf("unsupported SSH key type %q (key options are not allowed)", fields[0])
+			}
+			if _, err := base64.StdEncoding.DecodeString(fields[1]); err != nil {
+				return errors.New("invalid base64 SSH key payload in cloud-init")
+			}
+		}
+	}
+	return nil
+}
 
 const isoSectorSize = 2048
 
@@ -50,9 +171,9 @@ func (m *Manager) buildCloudInitPayloads(cfg *VMConfig, redactHash bool) (metaDa
 	} else {
 		var ub strings.Builder
 		ub.WriteString("#cloud-config\n")
-		fmt.Fprintf(&ub, "hostname: %s\n", host)
+		fmt.Fprintf(&ub, "hostname: %q\n", host)
 		if strings.TrimSpace(ci.DNSDomain) != "" {
-			fmt.Fprintf(&ub, "fqdn: %s.%s\n", host, strings.TrimSpace(ci.DNSDomain))
+			fmt.Fprintf(&ub, "fqdn: %q\n", host+"."+strings.TrimSpace(ci.DNSDomain))
 		}
 		ub.WriteString("manage_etc_hosts: true\n")
 		if ci.PackageUpgrade {
@@ -63,8 +184,8 @@ func (m *Manager) buildCloudInitPayloads(cfg *VMConfig, redactHash bool) (metaDa
 		if user != "" {
 			ub.WriteString("users:\n")
 			ub.WriteString("  - default\n")
-			fmt.Fprintf(&ub, "  - name: %s\n", user)
-			fmt.Fprintf(&ub, "    gecos: %s\n", user)
+			fmt.Fprintf(&ub, "  - name: %q\n", user)
+			fmt.Fprintf(&ub, "    gecos: %q\n", user)
 			ub.WriteString("    groups: [adm, sudo, wheel]\n")
 			ub.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
 			ub.WriteString("    shell: /bin/bash\n")
