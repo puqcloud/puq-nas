@@ -450,3 +450,35 @@ func TestConfirmNetworkConfigIsIdempotent(t *testing.T) {
 		t.Fatal("expected error for unknown pendingID after confirmation")
 	}
 }
+
+func TestUDHCPCScriptsPreserveAddressOnRenew(t *testing.T) {
+	scripts := []string{
+		filepath.Join("..", "..", "build", "rootfs", "build-dev-bundle.py"),
+		filepath.Join("..", "..", "build", "boot-usb", "build-boot-usb.py"),
+	}
+	for _, path := range scripts {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		text := string(raw)
+		start := strings.Index(text, "case \"$1\" in\n  deconfig)")
+		if start == -1 {
+			t.Fatalf("%s missing case \"$1\" in deconfig) handler", path)
+		}
+		end := strings.Index(text[start:], "esac")
+		if end == -1 {
+			t.Fatalf("%s missing esac", path)
+		}
+		block := text[start : start+end]
+		if strings.Contains(block, "addr flush") {
+			t.Fatalf("%s udhcpc.script must never run addr flush (destroys Docker NAT conntrack)", path)
+		}
+		if !strings.Contains(block, `"$IP" link set dev "$interface" up`) {
+			t.Fatalf("%s deconfig) must keep link up without flushing IPv4", path)
+		}
+		if !strings.Contains(block, `"$IP" -4 addr replace "${ip}/${PREFIX}" dev "$interface"`) {
+			t.Fatalf("%s bound|renew) must update IPv4 in-place via \"$IP\" -4 addr replace", path)
+		}
+	}
+}

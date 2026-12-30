@@ -5,9 +5,12 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   FileText,
+  Folder,
   HardDrive,
   RefreshCw,
   ScrollText,
@@ -20,7 +23,7 @@ import ActionButton from '../components/ActionButton.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
-import type { LogCenterEntry, LogOverview } from '../desktop/types'
+import type { LogCenterEntry, LogOverview, LogSourceMeta } from '../desktop/types'
 
 const emit = defineEmits<{
   (e: 'open-settings'): void
@@ -30,6 +33,13 @@ const emit = defineEmits<{
 const overview = ref<LogOverview | null>(null)
 const entries = ref<LogCenterEntry[]>([])
 const sources = ref<string[]>([])
+const sourceGroups = ref<LogSourceMeta[]>([])
+const sourceFilter = ref('')
+const expandedGroups = ref<Record<string, boolean>>({
+  vmm_guests: false,
+  cm_containers: false,
+  apps_packages: false,
+})
 const totalMatches = ref(0)
 const loading = ref(true)
 const refreshing = ref(false)
@@ -51,13 +61,43 @@ let searchDebounce: number | undefined
 
 const CATEGORIES = [
   { id: 'all', label: 'All Logs' },
-  { id: 'services', label: 'PUQ-NAS Services' },
   { id: 'system', label: 'System & Kernel' },
+  { id: 'storage', label: 'Storage & File Services' },
+  { id: 'vms', label: 'Virtual Machine Manager' },
+  { id: 'docker', label: 'Container Manager' },
+  { id: 'apps', label: 'App Center & Packages' },
   { id: 'audit', label: 'Audit & Security' },
-  { id: 'apps', label: 'Applications' },
-  { id: 'docker', label: 'Docker Containers' },
-  { id: 'vms', label: 'Virtual Machines' },
 ]
+
+const groupedSources = computed(() => {
+  const q = sourceFilter.value.trim().toLowerCase()
+  const metas: LogSourceMeta[] =
+    sourceGroups.value.length > 0
+      ? sourceGroups.value
+      : sources.value.map((s) => ({ source: s, category: 'system', group: 'system' }))
+
+  const catMatch = (m: LogSourceMeta) => activeCategory.value === 'all' || m.category === activeCategory.value
+  const textMatch = (m: LogSourceMeta) => !q || m.source.toLowerCase().includes(q)
+
+  const filtered = metas.filter((m) => catMatch(m) && textMatch(m))
+  const core: LogSourceMeta[] = []
+  const vmGuests: LogSourceMeta[] = []
+  const containers: LogSourceMeta[] = []
+  const appPackages: LogSourceMeta[] = []
+
+  for (const m of filtered) {
+    if (m.group === 'vmm_guests') vmGuests.push(m)
+    else if (m.group === 'cm_containers') containers.push(m)
+    else if (m.group === 'apps_packages') appPackages.push(m)
+    else core.push(m)
+  }
+
+  return { core, vmGuests, containers, appPackages }
+})
+
+function toggleGroup(key: string) {
+  expandedGroups.value = { ...expandedGroups.value, [key]: !expandedGroups.value[key] }
+}
 
 function fmtBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -121,6 +161,7 @@ async function fetchAll(quiet = false) {
       entries: LogCenterEntry[]
       total: number
       sources: string[]
+      source_groups?: LogSourceMeta[]
       error?: string
     }
     if (seq !== activeFetchSeq) return
@@ -131,6 +172,7 @@ async function fetchAll(quiet = false) {
     entries.value = entJson.entries ?? []
     totalMatches.value = entJson.total ?? entries.value.length
     sources.value = entJson.sources ?? []
+    sourceGroups.value = entJson.source_groups ?? []
   } catch (e) {
     if (seq === activeFetchSeq) {
       err.value = e instanceof Error ? e.message : 'Failed to load logs'
@@ -303,19 +345,130 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div v-if="sources.length > 0" class="space-y-1">
-            <div class="px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-500">Log Sources</div>
+          <div v-if="sources.length > 0" class="space-y-1.5">
+            <div class="flex items-center justify-between px-2">
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Log Sources</span>
+              <button
+                v-if="activeSource"
+                type="button"
+                class="text-[10px] text-sky-400 hover:underline cursor-pointer"
+                @click="activeSource = ''; void fetchAll()"
+              >
+                Clear
+              </button>
+            </div>
+
+            <div v-if="sources.length > 10" class="px-1">
+              <input
+                v-model="sourceFilter"
+                type="text"
+                placeholder="Filter sources..."
+                class="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <!-- Core Service Sources -->
             <button
-              v-for="src in sources"
-              :key="src"
+              v-for="m in groupedSources.core"
+              :key="m.source"
               type="button"
-              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs transition"
-              :class="activeSource === src ? 'bg-sky-500/20 text-sky-300 font-medium' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'"
-              @click="selectSource(src)"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs transition cursor-pointer"
+              :class="activeSource === m.source ? 'bg-sky-500/20 text-sky-300 font-medium' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'"
+              @click="selectSource(m.source)"
             >
               <FileText class="h-3 w-3 shrink-0" />
-              <span class="truncate font-mono">{{ src }}</span>
+              <span class="truncate font-mono">{{ m.source }}</span>
             </button>
+
+            <!-- Collapsible Virtual Machines Group -->
+            <div v-if="groupedSources.vmGuests.length > 0" class="pt-1">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11px] font-medium text-slate-300 hover:bg-slate-800/70 cursor-pointer"
+                @click="toggleGroup('vmm_guests')"
+              >
+                <span class="flex items-center gap-1.5 truncate">
+                  <ChevronDown v-if="expandedGroups.vmm_guests || sourceFilter.trim()" class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <Folder class="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                  <span class="truncate">Virtual Machines</span>
+                </span>
+                <span class="text-[10px] font-mono text-slate-500">{{ groupedSources.vmGuests.length }}</span>
+              </button>
+              <div v-if="expandedGroups.vmm_guests || sourceFilter.trim()" class="mt-0.5 space-y-0.5 pl-3">
+                <button
+                  v-for="m in groupedSources.vmGuests"
+                  :key="m.source"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition cursor-pointer"
+                  :class="activeSource === m.source ? 'bg-sky-500/20 text-sky-300 font-medium' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'"
+                  @click="selectSource(m.source)"
+                >
+                  <FileText class="h-3 w-3 shrink-0" />
+                  <span class="truncate font-mono">{{ m.source }}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Collapsible Containers Group -->
+            <div v-if="groupedSources.containers.length > 0" class="pt-1">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11px] font-medium text-slate-300 hover:bg-slate-800/70 cursor-pointer"
+                @click="toggleGroup('cm_containers')"
+              >
+                <span class="flex items-center gap-1.5 truncate">
+                  <ChevronDown v-if="expandedGroups.cm_containers || sourceFilter.trim()" class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <Folder class="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span class="truncate">Containers</span>
+                </span>
+                <span class="text-[10px] font-mono text-slate-500">{{ groupedSources.containers.length }}</span>
+              </button>
+              <div v-if="expandedGroups.cm_containers || sourceFilter.trim()" class="mt-0.5 space-y-0.5 pl-3">
+                <button
+                  v-for="m in groupedSources.containers"
+                  :key="m.source"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition cursor-pointer"
+                  :class="activeSource === m.source ? 'bg-sky-500/20 text-sky-300 font-medium' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'"
+                  @click="selectSource(m.source)"
+                >
+                  <FileText class="h-3 w-3 shrink-0" />
+                  <span class="truncate font-mono">{{ m.source }}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Collapsible Installed Apps Group -->
+            <div v-if="groupedSources.appPackages.length > 0" class="pt-1">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11px] font-medium text-slate-300 hover:bg-slate-800/70 cursor-pointer"
+                @click="toggleGroup('apps_packages')"
+              >
+                <span class="flex items-center gap-1.5 truncate">
+                  <ChevronDown v-if="expandedGroups.apps_packages || sourceFilter.trim()" class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <ChevronRight v-else class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <Folder class="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span class="truncate">Installed Apps</span>
+                </span>
+                <span class="text-[10px] font-mono text-slate-500">{{ groupedSources.appPackages.length }}</span>
+              </button>
+              <div v-if="expandedGroups.apps_packages || sourceFilter.trim()" class="mt-0.5 space-y-0.5 pl-3">
+                <button
+                  v-for="m in groupedSources.appPackages"
+                  :key="m.source"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition cursor-pointer"
+                  :class="activeSource === m.source ? 'bg-sky-500/20 text-sky-300 font-medium' : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'"
+                  @click="selectSource(m.source)"
+                >
+                  <FileText class="h-3 w-3 shrink-0" />
+                  <span class="truncate font-mono">{{ m.source }}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 

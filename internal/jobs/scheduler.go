@@ -53,6 +53,7 @@ const (
 	TaskTypeVolumeDefrag  = "volume_defrag"
 	TaskTypeBtrfsBalance  = "btrfs_balance"
 	TaskTypeSSDTrim       = "ssd_trim"
+	TaskTypeSystemGC      = "system_gc"
 	TaskTypeAppImagePrune    = "app_image_prune"
 	TaskTypeDockerImagePrune = "docker_image_prune"
 	TaskTypeDockerVolumeTrim = "docker_volume_trim"
@@ -75,12 +76,25 @@ type StorageBridge interface {
 	ResolveSharedFolderPath(ctx context.Context, shareRef string) (string, error)
 }
 
+// AppSDKScheduleInfo mirrors an active PUQ App SDK schedule fetched from puqnas-apps.
+type AppSDKScheduleInfo struct {
+	Name          string `json:"name"`
+	AppID         string `json:"app_id"`
+	Cron          string `json:"cron"`
+	Action        string `json:"action"`
+	OverlapPolicy string `json:"overlap_policy,omitempty"`
+	OwnerUID      int    `json:"owner_uid,omitempty"`
+	Enabled       bool   `json:"enabled"`
+}
+
 // AppsBridge abstracts internal calls into puqnas-apps over UDS.
 type AppsBridge interface {
 	PruneAppImages(ctx context.Context) (string, error)
 	PruneDockerImages(ctx context.Context) (string, error)
 	TrimDockerQuotaVolumes(ctx context.Context, targetID string) (string, error)
 	RunAppAutoUpdate(ctx context.Context) (string, error)
+	ListAppSDKSchedules(ctx context.Context) ([]AppSDKScheduleInfo, error)
+	TriggerAppSDKSchedule(ctx context.Context, appID, name string) error
 }
 
 // SystemBridge abstracts internal calls into puqnas-system over UDS.
@@ -258,7 +272,7 @@ func (b *HTTPStorageBridge) RunStorageJob(ctx context.Context, jobType, target s
 		if b.filesClient != nil {
 			targetClient = b.filesClient
 		}
-	case "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim", "pool_scrub", "volume_scrub", "volume_defrag":
+	case "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim", "pool_scrub", "volume_scrub", "volume_defrag", "system_gc":
 		if b.maintClient != nil {
 			targetClient = b.maintClient
 		}
@@ -495,6 +509,54 @@ func (b *HTTPAppsBridge) RunAppAutoUpdate(ctx context.Context) (string, error) {
 	return "Checked App Center catalogs for updates.", nil
 }
 
+// ListAppSDKSchedules fetches enabled app SDK schedules from puqnas-apps.
+func (b *HTTPAppsBridge) ListAppSDKSchedules(ctx context.Context) ([]AppSDKScheduleInfo, error) {
+	if b == nil || b.client == nil {
+		return nil, errors.New("apps bridge unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/internal/v1/apps/sdk-schedules", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := b.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode >= 400 {
+		return nil, fmt.Errorf("list app sdk schedules HTTP %d", res.StatusCode)
+	}
+	var out struct {
+		Schedules []AppSDKScheduleInfo `json:"schedules"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Schedules, nil
+}
+
+// TriggerAppSDKSchedule triggers an app SDK schedule via puqnas-apps.
+func (b *HTTPAppsBridge) TriggerAppSDKSchedule(ctx context.Context, appID, name string) error {
+	if b == nil || b.client == nil {
+		return errors.New("apps bridge unavailable")
+	}
+	u := fmt.Sprintf("http://unix/internal/v1/apps/sdk-schedules/%s/%s/trigger", url.PathEscape(appID), url.PathEscape(name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
+	if err != nil {
+		return err
+	}
+	res, err := b.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode >= 400 && res.StatusCode != http.StatusConflict {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return fmt.Errorf("trigger app schedule HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
 // SetAppsBridge attaches an AppsBridge for app maintenance tasks such as app_image_prune.
 func (s *Scheduler) SetAppsBridge(b AppsBridge) {
 	s.mu.Lock()
@@ -676,6 +738,109 @@ func (s *Scheduler) tickScheduled() {
 	for _, id := range due {
 		s.launchAsync(id, "scheduled")
 	}
+	s.tickAppSDKSchedules(minuteNow, slotKey)
+}
+
+func (s *Scheduler) tickAppSDKSchedules(minuteNow time.Time, slotKey string) {
+	s.mu.Lock()
+	appsBridge := s.apps
+	s.mu.Unlock()
+	if appsBridge == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	scheds, err := appsBridge.ListAppSDKSchedules(ctx)
+	cancel()
+	if err != nil || len(scheds) == 0 {
+		return
+	}
+	var toRun []AppSDKScheduleInfo
+	s.mu.Lock()
+	for _, sc := range scheds {
+		if !sc.Enabled || !CronMatchesMinute(sc.Cron, minuteNow) {
+			continue
+		}
+		key := "app:" + sc.AppID + ":" + sc.Name
+		if s.lastSlotKey[key] == slotKey {
+			continue
+		}
+		s.lastSlotKey[key] = slotKey
+		toRun = append(toRun, sc)
+	}
+	s.mu.Unlock()
+	for _, sc := range toRun {
+		go func(item AppSDKScheduleInfo) {
+			tctx, tcancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer tcancel()
+			_ = appsBridge.TriggerAppSDKSchedule(tctx, item.AppID, item.Name)
+		}(sc)
+	}
+}
+
+// CronMatchesMinute evaluates a standard 5-field cron expression against minuteNow.
+func CronMatchesMinute(expr string, t time.Time) bool {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return false
+	}
+	return matchCronField(fields[0], t.Minute(), 0, 59, false) &&
+		matchCronField(fields[1], t.Hour(), 0, 23, false) &&
+		matchCronField(fields[2], t.Day(), 1, 31, false) &&
+		matchCronField(fields[3], int(t.Month()), 1, 12, false) &&
+		matchCronField(fields[4], int(t.Weekday()), 0, 7, true)
+}
+
+func matchCronField(field string, val, minV, maxV int, isWeekday bool) bool {
+	for _, part := range strings.Split(field, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		step := 1
+		base := part
+		if slash := strings.IndexByte(part, '/'); slash >= 0 {
+			base = part[:slash]
+			st, err := strconv.Atoi(part[slash+1:])
+			if err != nil || st <= 0 {
+				continue
+			}
+			step = st
+		}
+		if base == "*" {
+			if (val-minV)%step == 0 {
+				return true
+			}
+			continue
+		}
+		if dash := strings.IndexByte(base, '-'); dash >= 0 {
+			lo, err1 := strconv.Atoi(base[:dash])
+			hi, err2 := strconv.Atoi(base[dash+1:])
+			if err1 != nil || err2 != nil || lo > hi || lo < minV || hi > maxV {
+				continue
+			}
+			checkVal := val
+			if isWeekday && val == 0 && hi == 7 {
+				if (0 >= lo && 0 <= hi && (0-lo)%step == 0) || (7 >= lo && 7 <= hi && (7-lo)%step == 0) {
+					return true
+				}
+			}
+			if checkVal >= lo && checkVal <= hi && (checkVal-lo)%step == 0 {
+				return true
+			}
+			continue
+		}
+		num, err := strconv.Atoi(base)
+		if err != nil || num < minV || num > maxV {
+			continue
+		}
+		if isWeekday && num == 7 {
+			num = 0
+		}
+		if num == val {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultBuiltinTasks(now string, nodeID ...string) []ScheduledTask {
@@ -748,6 +913,22 @@ func defaultBuiltinTasks(now string, nodeID ...string) []ScheduledTask {
 				Frequency: "weekly",
 				Weekdays:  []int{6},
 				StartTime: "04:00",
+			},
+			TargetID:  "all",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
+			ID:            "sys-gc-cleanup",
+			Name:          "System Temporary Files Cleanup (GC)",
+			Category:      TaskCategoryScheduled,
+			Type:          TaskTypeSystemGC,
+			Owner:         "root",
+			Enabled:       true,
+			SystemBuiltin: true,
+			Schedule: TaskSchedule{
+				Frequency: "daily",
+				StartTime: "03:30",
 			},
 			TargetID:  "all",
 			CreatedAt: now,
@@ -1470,6 +1651,46 @@ func (s *Scheduler) emit(eventType string, payload any) {
 func (s *Scheduler) executeTask(ctx context.Context, t ScheduledTask, settings SchedulerSettings, base TaskRunResult, started time.Time) TaskRunResult {
 	res := base
 	var runErr error
+	jobID := "sched-" + base.RunID
+	MirrorJob(Job{
+		ID:        jobID,
+		Zone:      ZoneSystem,
+		Title:     "Scheduled Task: " + t.Name,
+		Phase:     "Running (" + t.Type + ")",
+		Owner:     t.Owner,
+		Type:      "scheduler_" + t.Type,
+		Service:   "scheduler",
+		Target:    t.Name,
+		Status:    StatusRunning,
+		Progress:  15,
+		CreatedAt: base.StartedAt,
+		StartedAt: base.StartedAt,
+	})
+	defer func() {
+		st := StatusCompleted
+		pct := 100
+		errText := ""
+		if runErr != nil {
+			st = StatusFailed
+			errText = runErr.Error()
+		}
+		MirrorJob(Job{
+			ID:         jobID,
+			Zone:       ZoneSystem,
+			Title:      "Scheduled Task: " + t.Name,
+			Phase:      st,
+			Owner:      t.Owner,
+			Type:       "scheduler_" + t.Type,
+			Service:    "scheduler",
+			Target:     t.Name,
+			Status:     st,
+			Progress:   pct,
+			Error:      errText,
+			CreatedAt:  base.StartedAt,
+			StartedAt:  base.StartedAt,
+			FinishedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}()
 
 	switch t.Type {
 	case TaskTypeUserScript:
@@ -1529,6 +1750,11 @@ func (s *Scheduler) executeTask(ctx context.Context, t ScheduledTask, settings S
 		}
 	case TaskTypeSSDTrim:
 		res.Stdout, runErr = s.callStorage(ctx, "ssd_trim", t.TargetID, nil)
+		if runErr != nil {
+			res.ExitCode = 1
+		}
+	case TaskTypeSystemGC:
+		res.Stdout, runErr = s.callStorage(ctx, "system_gc", t.TargetID, nil)
 		if runErr != nil {
 			res.ExitCode = 1
 		}
@@ -1978,7 +2204,7 @@ func normalizeAndValidateTask(t *ScheduledTask, existingID string, allTasks []Sc
 			return errors.New("select at least one service")
 		}
 		t.Services = clean
-	case TaskTypeLogRotation, TaskTypeDataScrubbing, TaskTypeVolumeDefrag, TaskTypeBtrfsBalance, TaskTypeSSDTrim, TaskTypeAppImagePrune, TaskTypeDockerImagePrune, TaskTypeDockerVolumeTrim, TaskTypeAppAutoUpdate, TaskTypeOSUpdateCheck:
+	case TaskTypeLogRotation, TaskTypeDataScrubbing, TaskTypeVolumeDefrag, TaskTypeBtrfsBalance, TaskTypeSSDTrim, TaskTypeSystemGC, TaskTypeAppImagePrune, TaskTypeDockerImagePrune, TaskTypeDockerVolumeTrim, TaskTypeAppAutoUpdate, TaskTypeOSUpdateCheck:
 		t.Owner = "root"
 		t.TargetID = strings.TrimSpace(t.TargetID)
 		if t.TargetID == "" {
@@ -2125,6 +2351,8 @@ func formatActionSummary(t ScheduledTask) string {
 		return formatMaintenanceSummary("Btrfs balance", t.TargetID)
 	case TaskTypeSSDTrim:
 		return formatMaintenanceSummary("SSD fstrim", t.TargetID)
+	case TaskTypeSystemGC:
+		return "Scan & remove stale temporary, partial, and staging files"
 	case TaskTypeAppImagePrune:
 		return "Prune unused PUQ App container images"
 	case TaskTypeDockerImagePrune:

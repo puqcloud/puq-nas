@@ -15,6 +15,7 @@ const (
 )
 
 var validDynamicShortcutRe = regexp.MustCompile(`^puqapp:[a-z][a-z0-9-]{1,48}:[a-z][a-z0-9_-]{0,31}$`)
+var validDynamicWidgetKeyRe = regexp.MustCompile(`^app:[a-z0-9][a-z0-9._:-]{0,95}$`)
 
 var validDesktopAppIDs = map[string]bool{
 	"control-panel":     true,
@@ -52,6 +53,7 @@ type UserPreferences struct {
 	Theme                    string                 `json:"theme"`
 	DesktopShortcuts         []DesktopShortcut      `json:"desktop_shortcuts"`
 	EnabledWidgets           map[string]bool        `json:"enabled_widgets"`
+	WidgetOrder              []string               `json:"widget_order,omitempty"`
 	ShowWidgets              bool                   `json:"show_widgets"`
 	DisplayLanguage          string                 `json:"display_language,omitempty"`
 	DateFormat               string                 `json:"date_format,omitempty"`
@@ -144,7 +146,45 @@ func sanitizeUserPreferences(in UserPreferences) UserPreferences {
 				out.EnabledWidgets[k] = val
 			}
 		}
+		dynCount := 0
+		for k, val := range in.EnabledWidgets {
+			if validDynamicWidgetKeyRe.MatchString(k) {
+				out.EnabledWidgets[k] = val
+				dynCount++
+				if dynCount >= 64 {
+					break
+				}
+			}
+		}
 		out.ShowWidgets = in.ShowWidgets
+	}
+	if len(in.WidgetOrder) > 0 {
+		seenOrder := make(map[string]bool, len(in.WidgetOrder))
+		order := make([]string, 0, len(in.WidgetOrder))
+		for _, k := range in.WidgetOrder {
+			k = strings.TrimSpace(k)
+			if k == "" || seenOrder[k] {
+				continue
+			}
+			isDefault := false
+			for _, dk := range defaultWidgetKeys {
+				if dk == k {
+					isDefault = true
+					break
+				}
+			}
+			if !isDefault && !validDynamicWidgetKeyRe.MatchString(k) {
+				continue
+			}
+			seenOrder[k] = true
+			order = append(order, k)
+			if len(order) >= 70 {
+				break
+			}
+		}
+		if len(order) > 0 {
+			out.WidgetOrder = order
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(in.DisplayLanguage)) {
@@ -257,6 +297,10 @@ func cloneUserPreferences(in UserPreferences) UserPreferences {
 	cp.EnabledWidgets = make(map[string]bool, len(in.EnabledWidgets))
 	for k, v := range in.EnabledWidgets {
 		cp.EnabledWidgets[k] = v
+	}
+	if len(in.WidgetOrder) > 0 {
+		cp.WidgetOrder = make([]string, len(in.WidgetOrder))
+		copy(cp.WidgetOrder, in.WidgetOrder)
 	}
 	if in.DesktopShortcuts != nil {
 		cp.DesktopShortcuts = make([]DesktopShortcut, len(in.DesktopShortcuts))

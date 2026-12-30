@@ -24,8 +24,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/backupprovider"
 	"github.com/puqcloud/puq-nas/internal/docker"
 	"github.com/puqcloud/puq-nas/internal/drivers"
+	"github.com/puqcloud/puq-nas/internal/hwclaim"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/storage"
 	"github.com/puqcloud/puq-nas/internal/svc"
@@ -84,10 +86,13 @@ type InstalledApp struct {
 	IconMediaType    string                       `json:"icon_media_type,omitempty"`
 	Icons            map[string]AppIconAsset      `json:"icons,omitempty"`
 	Screenshots      []AppIconAsset               `json:"screenshots,omitempty"`
-	SlotVolumes      map[string]string            `json:"slot_volumes"`    // slot_id -> volume mount path
-	SlotVolumeIDs    map[string]string            `json:"slot_volume_ids"` // slot_id -> volume_id
-	AssignedPorts    map[string]AssignedPort      `json:"assigned_ports,omitempty"`
+	SlotVolumes        map[string]string            `json:"slot_volumes"`    // slot_id -> volume mount path
+	SlotVolumeIDs      map[string]string            `json:"slot_volume_ids"` // slot_id -> volume_id
+	SharedFolderMounts map[string]string            `json:"shared_folder_mounts,omitempty"`
+	AssignedPorts      map[string]AssignedPort      `json:"assigned_ports,omitempty"`
 	AssignedGPUs     []string                     `json:"assigned_gpus,omitempty"`
+	HardwareBindings *HardwareBindings            `json:"hardware_bindings,omitempty"`
+	RollbackSnapshot *AppRollbackInfo             `json:"rollback_snapshot,omitempty"`
 	ConfigValues     map[string]any               `json:"config_values,omitempty"`
 	WindowOpenModes  map[string]string            `json:"window_open_modes,omitempty"`
 	AutoUpdateMode   string                       `json:"auto_update_mode,omitempty"`
@@ -121,9 +126,11 @@ type PublicAppView struct {
 	Services         []ServiceContainerView  `json:"services,omitempty"`
 	StorageSlots    []StorageSlotSpec       `json:"storage_slots,omitempty"`
 	SlotVolumeIDs   map[string]string       `json:"slot_volume_ids,omitempty"`
-	AssignedPorts   map[string]AssignedPort `json:"assigned_ports,omitempty"`
-	AssignedGPUs    []string                `json:"assigned_gpus,omitempty"`
-	Permissions     []string                `json:"permissions,omitempty"`
+	AssignedPorts    map[string]AssignedPort `json:"assigned_ports,omitempty"`
+	AssignedGPUs     []string                `json:"assigned_gpus,omitempty"`
+	HardwareBindings *HardwareBindings       `json:"hardware_bindings,omitempty"`
+	HasRollback      bool                    `json:"has_rollback,omitempty"`
+	Permissions      []string                `json:"permissions,omitempty"`
 	ConfigSchema    []ConfigFieldSpec       `json:"config_schema,omitempty"`
 	ConfigValues    map[string]any          `json:"config_values,omitempty"`
 	ScreenshotURLs  []string                `json:"screenshot_urls,omitempty"`
@@ -136,6 +143,9 @@ type PublicAppView struct {
 	DataMissing     bool                    `json:"data_missing"`
 	RepairNeeded    bool                    `json:"repair_needed"`
 	RepairReason    string                  `json:"repair_reason,omitempty"`
+	StorageBroken   bool                    `json:"storage_broken,omitempty"`
+	StorageReadOnly bool                    `json:"storage_read_only,omitempty"`
+	StorageError    string                  `json:"storage_error,omitempty"`
 }
 
 // SeedAppInfo describes a built-in local app package ready for one-click install.
@@ -207,6 +217,11 @@ type Manager struct {
 	systemClient *runtime.SystemClient
 	storageHTTP  *http.Client
 	gatewayHTTP  *http.Client
+	vmHTTP       *http.Client
+	appsSelfHTTP *http.Client
+	storageSock  string
+	backupProvMu sync.Mutex
+	backupProv   *backupprovider.Service
 	runBaseDir   string
 	seedDir      string
 	appLogDir    string
@@ -233,18 +248,28 @@ type Manager struct {
 	trayCacheMu        sync.RWMutex
 	trayCache          map[string]cachedTrayEntry
 	licenseMu          sync.Mutex
+	hwClaims           *hwclaim.Broker
 	reaperStop         chan struct{}
 
-	cmMu         sync.RWMutex
-	cmLoaded     bool
-	cmProjects   map[string]*CMProject
-	cmRegistries []CMRegistry
-	cmVDisks     map[string]*CMQuotaVolume
-	cmSettings   CMSettings
-	cmLogs       []CMLogEntry
+	cmMu             sync.RWMutex
+	cmLoaded         bool
+	cmProjects       map[string]*CMProject
+	cmRegistries     []CMRegistry
+	cmVDisks         map[string]*CMQuotaVolume
+	cmStorages       map[string]*CMStoragePool
+	cmStorageSecrets map[string]string
+	cmBackupJobs     map[string]*CMBackupJob
+	cmSettings       CMSettings
+	cmLogs           []CMLogEntry
 
-	cmOpsMu sync.RWMutex
-	cmOps   map[string]*cmOperationState
+	cmOpsMu      sync.RWMutex
+	cmOps        map[string]*cmOperationState
+	cmSlotCond   *sync.Cond
+	cmQueueSeq   atomic.Uint64
+	cmDiskSem    chan struct{}
+	cmCtlSem     chan struct{}
+	cmBackupMu   sync.Mutex
+	cmSchedOnce  sync.Once
 
 	cmStatsCacheMu sync.Mutex
 	cmStatsCache   map[string]cachedCMStats
@@ -267,7 +292,28 @@ type Manager struct {
 	cmMigrateBusy  bool
 }
 
-// InvalidateCMCaches clears cached Container Manager overview and container inspect snapshots.
+// BackupProviderService returns the shared Backup Provider API v1 service for host.sock.
+func (m *Manager) BackupProviderService() *backupprovider.Service {
+	m.backupProvMu.Lock()
+	defer m.backupProvMu.Unlock()
+	if m.backupProv == nil {
+		var sysHTTP *http.Client
+		if m.systemClient != nil {
+			sysHTTP = svc.NewUnixHTTPClient(runtime.DefaultSystemSocket, 30*time.Second)
+		}
+		storHTTP := m.storageHTTP
+		if m.storageSock != "" {
+			storHTTP = svc.NewUnixHTTPClient(m.storageSock, 120*time.Second)
+		}
+		m.backupProv = backupprovider.NewService(backupprovider.ServiceConfig{
+			SystemClient:  sysHTTP,
+			StorageClient: storHTTP,
+			VMClient:      svc.NewUnixHTTPClient("/run/puqnas/sockets/vm.sock", 300*time.Second),
+			AppsClient:    svc.NewUnixHTTPClient(DefaultAppsSocket, 300*time.Second),
+		})
+	}
+	return m.backupProv
+}
 func (m *Manager) InvalidateCMCaches() {
 	m.cmOverviewMu.Lock()
 	m.cmOverviewAt = time.Time{}
@@ -302,13 +348,18 @@ func NewManager(systemSock, storageSock, gatewaySock, runBaseDir, seedDir string
 	if gatewaySock != "" {
 		gwClient = svc.NewUnixHTTPClient(gatewaySock, 3*time.Second)
 	}
+	vmClient := svc.NewUnixHTTPClient("/run/puqnas/sockets/vm.sock", 60*time.Second)
+	appsSelfClient := svc.NewUnixHTTPClient(DefaultAppsSocket, 60*time.Second)
 	dm := docker.NewDaemonManager()
 	return &Manager{
 		daemon:       dm,
 		engine:       docker.NewEngineClient(dm.SocketPath()),
 		systemClient: sysClient,
 		storageHTTP:  storClient,
+		storageSock:  storageSock,
 		gatewayHTTP:  gwClient,
+		vmHTTP:       vmClient,
+		appsSelfHTTP: appsSelfClient,
 		runBaseDir:   runBaseDir,
 		seedDir:      seedDir,
 		appLogDir:    appLogDir,
@@ -806,6 +857,109 @@ func (m *Manager) healDanglingProjectNetworks() {
 		cancel()
 	}
 	m.InvalidateCMCaches()
+}
+
+// QuiesceVolume stops only apps, user projects, and quota volumes backed by volumeID,
+// falling back to full QuiesceEngine when volumeID is empty or hosts the Docker Engine itself.
+func (m *Manager) QuiesceVolume(ctx context.Context, volumeID string, detached bool) error {
+	volID := strings.TrimSpace(volumeID)
+	m.mu.RLock()
+	engineVolID := m.cfg.EngineVolumeID
+	engineMount := m.cfg.EngineMountPath
+	m.mu.RUnlock()
+
+	if volID == "" || volID == engineVolID || (engineMount != "" && storage.ExtractManagedVolumeID(engineMount) == volID) {
+		if err := m.QuiesceEngine(ctx); err != nil {
+			return err
+		}
+		if detached && volID != "" {
+			m.mu.Lock()
+			m.cfg.DockerLocationDetached = true
+			m.cfg.EngineVolumeID = ""
+			m.cfg.EngineVolumeName = ""
+			m.cfg.EngineMountPath = ""
+			m.mu.Unlock()
+			m.saveConfigToVault()
+			m.PublishEvent("apps.changed", map[string]string{"action": "engine_detached"})
+		}
+		return nil
+	}
+
+	prefix := filepath.Join("/mnt/volumes", volID)
+	matchesVol := func(p string) bool {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		return clean == prefix || strings.HasPrefix(clean, prefix+"/")
+	}
+
+	// 1. Stop installed PUQ Apps whose slot volumes reside on volumeID.
+	m.mu.RLock()
+	var appIDs []string
+	for id, app := range m.installed {
+		if app == nil || app.Status != "running" {
+			continue
+		}
+		hit := false
+		for _, sv := range app.SlotVolumeIDs {
+			if sv == volID {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			for _, hp := range app.SlotVolumes {
+				if matchesVol(hp) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			appIDs = append(appIDs, id)
+		}
+	}
+	m.mu.RUnlock()
+	for _, id := range appIDs {
+		_, _ = m.StopApp(ctx, id)
+	}
+
+	// 2. Stop Container Manager projects backed by volumeID.
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	var projs []CMProject
+	for _, p := range m.cmProjects {
+		if p == nil {
+			continue
+		}
+		if p.VolumeID == volID || matchesVol(p.Path) {
+			projs = append(projs, *p)
+		}
+	}
+	var vdisks []CMQuotaVolume
+	for _, v := range m.cmVDisks {
+		if v == nil {
+			continue
+		}
+		if v.VolumeID == volID || matchesVol(v.ImagePath) {
+			vdisks = append(vdisks, *v)
+		}
+	}
+	m.cmMu.RUnlock()
+
+	if m.engine != nil {
+		for _, p := range projs {
+			if _, err := os.Stat(p.ComposeFile); err == nil {
+				_ = m.engine.ComposeStop(ctx, composeProjectName(p.Name), p.ComposeFile)
+			}
+		}
+	}
+	for _, v := range vdisks {
+		if isMountPointActive(v.MountPoint) {
+			_ = exec.CommandContext(ctx, "umount", "-l", v.MountPoint).Run()
+		}
+	}
+	m.InvalidateCMCaches()
+	m.PublishEvent("apps.changed", map[string]string{"action": "volume_quiesced", "volume_id": volID})
+	return nil
 }
 
 // QuiesceEngine stops all running app stacks and stops dockerd so @puq-docker can be migrated or detached.
@@ -1702,11 +1856,53 @@ func (m *Manager) ensureAppEndpointPermsSeeded(app *InstalledApp) {
 	m.saveInstalledToVault()
 }
 
+// checkAppStorageOperational returns an error only if an app's backing volume is crashed, unmounted, or read-only.
+// Degraded/rebuilding RAID volumes remain operational.
+func (m *Manager) checkAppStorageOperational(ctx context.Context, app *InstalledApp) error {
+	if app == nil {
+		return nil
+	}
+	crashedVols := map[string]bool{}
+	if locs, err := m.FetchStorageLocations(ctx); err == nil {
+		for _, v := range locs.Volumes {
+			if v.HealthStatus == "crashed" || v.HealthStatus == "broken" || v.HealthStatus == "missing" {
+				crashedVols[v.VolumeID] = true
+			}
+		}
+	}
+	for _, sl := range app.Manifest.StorageSlots {
+		hp := app.SlotVolumes[sl.ID]
+		if hp == "" {
+			return fmt.Errorf("storage slot %q path is missing", sl.ID)
+		}
+		volID := storage.ExtractManagedVolumeID(hp)
+		if volID == "" {
+			volID = app.SlotVolumeIDs[sl.ID]
+		}
+		if volID != "" {
+			if crashedVols[volID] {
+				return fmt.Errorf("storage slot %q backing volume %s is crashed", sl.ID, volID)
+			}
+			st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+			if !st.Mounted {
+				return fmt.Errorf("storage slot %q backing volume %s is crashed or unmounted", sl.ID, volID)
+			}
+			if st.ReadOnly {
+				return fmt.Errorf("storage slot %q backing volume %s is mounted read-only (I/O error)", sl.ID, volID)
+			}
+		}
+	}
+	return nil
+}
+
 // StartApp starts an installed app stack.
 func (m *Manager) StartApp(ctx context.Context, appID string) (PublicAppView, error) {
 	app, ok := m.GetInstalled(appID)
 	if !ok {
 		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
+	}
+	if err := m.checkAppStorageOperational(ctx, app); err != nil {
+		return m.toPublicView(ctx, app), err
 	}
 	if err := m.ensureDockerReady(ctx); err != nil {
 		return PublicAppView{}, err
@@ -1736,6 +1932,7 @@ func (m *Manager) StopApp(ctx context.Context, appID string) (PublicAppView, err
 		paths := m.RuntimePathsFor(appID)
 		_ = m.engine.ComposeStop(ctx, "puqapp-"+appID, paths.ComposeFile)
 	}
+	_ = DisableAppSchedules(appID, filepath.Join(m.RuntimePathsFor(appID).BaseDir, "sdk"))
 	m.stopAppRuntime(ctx, appID)
 	app.Status = "stopped"
 	app.Health = "unknown"
@@ -1997,6 +2194,7 @@ func (m *Manager) UninstallApp(ctx context.Context, appID string, deleteData boo
 	}
 
 	m.updateOpProgress(appID, "removing_runtime", "Closing application runtime sockets...", 2, 4, 55, "", 0, 0, true)
+	RemoveAppSchedulesAndCancelActive(ctx, appID, paths.AppSocket, filepath.Join(paths.BaseDir, "sdk"))
 	m.stopAppRuntime(ctx, appID)
 	_ = os.RemoveAll(paths.BaseDir)
 
@@ -2135,7 +2333,47 @@ func (m *Manager) deployAndStartAppWithOpts(ctx context.Context, app *InstalledA
 	} else {
 		app.Health = "starting"
 	}
+	_ = SyncAppDeclarativeSchedules(app, filepath.Join(paths.BaseDir, "sdk"))
 	return nil
+}
+
+// ListActiveSDKSchedules returns enabled SDK schedules across all currently running installed apps.
+func (m *Manager) ListActiveSDKSchedules() []AppSDKSchedule {
+	m.mu.RLock()
+	appsList := make([]*InstalledApp, 0, len(m.installed))
+	for _, a := range m.installed {
+		if a != nil && a.Status == "running" {
+			appsList = append(appsList, a)
+		}
+	}
+	m.mu.RUnlock()
+
+	var out []AppSDKSchedule
+	globalAppSDKStore.mu.Lock()
+	for _, a := range appsList {
+		sdkDir := filepath.Join(m.RuntimePathsFor(a.ID).BaseDir, "sdk")
+		scheds := loadAppSchedulesFile(sdkDir, a.ID)
+		for _, sc := range scheds {
+			if sc.Enabled {
+				out = append(out, sc)
+			}
+		}
+	}
+	globalAppSDKStore.mu.Unlock()
+	return out
+}
+
+// TriggerSDKSchedule runs one app SDK schedule on demand or from system cron.
+func (m *Manager) TriggerSDKSchedule(ctx context.Context, appID, name, trigger string) (AppSDKTask, int, error) {
+	app, ok := m.GetInstalled(appID)
+	if !ok {
+		return AppSDKTask{}, http.StatusNotFound, fmt.Errorf("app %q not found", appID)
+	}
+	if app.Status != "running" {
+		return AppSDKTask{}, http.StatusConflict, fmt.Errorf("app %q is not running", appID)
+	}
+	paths := m.RuntimePathsFor(appID)
+	return TriggerAppSDKSchedule(ctx, appID, paths.AppSocket, filepath.Join(paths.BaseDir, "sdk"), name, trigger)
 }
 
 func (m *Manager) stopAppRuntime(ctx context.Context, appID string) {
@@ -2314,19 +2552,24 @@ func (m *Manager) FetchStorageLocations(ctx context.Context) (storage.StorageLoc
 }
 
 // SendAppNotification posts a notification to storage.sock internal notifications endpoint.
-func (m *Manager) SendAppNotification(ctx context.Context, appID, level, title, message string) error {
+func (m *Manager) SendAppNotification(ctx context.Context, appID, level, title, message, details string, meta map[string]string) error {
 	if m.storageHTTP == nil {
 		return errors.New("storage service client not configured")
 	}
-	raw, _ := json.Marshal(map[string]string{
+	payload := map[string]any{
 		"category":   "Application",
 		"event":      "app." + appID,
 		"severity":   level,
 		"title":      title,
 		"detail":     message,
-		"app_id":     "app-center",
+		"details":    details,
+		"app_id":     "app:" + appID + ":admin",
 		"target_tab": "installed",
-	})
+	}
+	if len(meta) > 0 {
+		payload["meta"] = meta
+	}
+	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/v1/notifications", bytes.NewReader(raw))
 	if err != nil {
 		return err
@@ -2613,6 +2856,9 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 	dataMissing := false
 	repairNeeded := false
 	repairReason := ""
+	storageBroken := false
+	storageReadOnly := false
+	storageError := ""
 	for _, sl := range app.Manifest.StorageSlots {
 		hp := app.SlotVolumes[sl.ID]
 		if hp == "" {
@@ -2620,6 +2866,27 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 			repairNeeded = true
 			repairReason = fmt.Sprintf("Storage slot %q path is missing", sl.ID)
 			break
+		}
+		if volID := storage.ExtractManagedVolumeID(hp); volID != "" {
+			st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+			if !st.Mounted {
+				storageBroken = true
+				storageError = fmt.Sprintf("Storage slot %q volume is crashed or unmounted", sl.ID)
+				dataMissing = true
+				repairNeeded = true
+				repairReason = storageError
+				health = "storage_error"
+				break
+			}
+			if st.ReadOnly {
+				storageBroken = true
+				storageReadOnly = true
+				storageError = fmt.Sprintf("Storage slot %q volume is mounted read-only (I/O error)", sl.ID)
+				repairNeeded = true
+				repairReason = storageError
+				health = "storage_error"
+				break
+			}
 		}
 		fi, err := os.Stat(hp)
 		if err != nil || !fi.IsDir() {
@@ -2673,6 +2940,8 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 		SlotVolumeIDs:    app.SlotVolumeIDs,
 		AssignedPorts:    app.AssignedPorts,
 		AssignedGPUs:     app.AssignedGPUs,
+		HardwareBindings: app.HardwareBindings,
+		HasRollback:      app.RollbackSnapshot != nil,
 		Permissions:      app.Manifest.Permissions,
 		ConfigSchema:     app.Manifest.ConfigSchema,
 		ConfigValues:     SanitizeConfigValuesForView(app.Manifest.ConfigSchema, app.ConfigValues),
@@ -2686,6 +2955,9 @@ func (m *Manager) toPublicView(ctx context.Context, app *InstalledApp) PublicApp
 		DataMissing:      dataMissing,
 		RepairNeeded:     repairNeeded,
 		RepairReason:     repairReason,
+		StorageBroken:    storageBroken,
+		StorageReadOnly:  storageReadOnly,
+		StorageError:     storageError,
 	}
 }
 
@@ -2872,7 +3144,10 @@ func ensureSubvol(path string) error {
 		return nil
 	}
 	if btrfsBin, err := exec.LookPath("btrfs"); err == nil {
-		if out, err := exec.Command(btrfsBin, "subvolume", "create", path).CombinedOutput(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, btrfsBin, "subvolume", "create", "--", path).CombinedOutput(); err == nil {
+			_ = os.Chmod(path, 0o750)
 			return nil
 		} else if !strings.Contains(strings.ToLower(string(out)), "not a btrfs") {
 			if _, statErr := os.Stat(path); statErr == nil {
@@ -2880,12 +3155,14 @@ func ensureSubvol(path string) error {
 			}
 		}
 	}
-	return os.MkdirAll(path, 0o755)
+	return os.MkdirAll(path, 0o750)
 }
 
 func removeSubvolumeOrDir(path string) {
 	if btrfsBin, err := exec.LookPath("btrfs"); err == nil {
-		if exec.Command(btrfsBin, "subvolume", "delete", path).Run() == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if exec.CommandContext(ctx, btrfsBin, "subvolume", "delete", "--", path).Run() == nil {
 			return
 		}
 	}

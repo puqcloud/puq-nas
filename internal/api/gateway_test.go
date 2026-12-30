@@ -218,6 +218,7 @@ func TestGatewayRoutingIsolationSSEAndSecurity(t *testing.T) {
 
 	// 4. Restarting core via Gateway returns synchronous 200 (keeps Web UI session alive).
 	restReq, _ := http.NewRequest(http.MethodPost, pubTS.URL+"/api/v1/services/core/restart", strings.NewReader(`{}`))
+	restReq.Header.Set("Origin", pubTS.URL)
 	restReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "valid-session"})
 	restRes, err := http.DefaultClient.Do(restReq)
 	if err != nil || restRes.StatusCode != http.StatusOK {

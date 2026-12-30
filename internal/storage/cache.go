@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
 
@@ -911,21 +912,103 @@ func (m *Manager) cacheJob(cacheID string) *PoolJobStatus {
 
 func (m *Manager) setCacheJob(cacheID string, job *PoolJobStatus) {
 	m.setPoolJob("cache:"+cacheID, job)
+	if job == nil {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := "running"
+	pct := int(job.Percent)
+	finishedAt := ""
+	if !job.Busy {
+		status = "completed"
+		pct = 100
+		finishedAt = now
+	}
+	m.UpdateStorageTask("cache", cacheID, job.Label, pct)
+	jobs.MirrorJob(jobs.Job{
+		ID:         "storage-cache-op-" + cacheID,
+		Zone:       jobs.ZoneStorage,
+		Title:      "SSD Cache " + job.Operation + " (" + cacheID + ")",
+		Phase:      job.Label,
+		Type:       "storage_cache_" + job.Operation,
+		Service:    "storage",
+		Target:     cacheID,
+		Status:     status,
+		Progress:   pct,
+		UpdatedAt:  now,
+		FinishedAt: finishedAt,
+	})
+}
+
+func (m *Manager) finishCacheJob(cacheID, op, phase string, err error) {
+	m.setPoolJob("cache:"+cacheID, nil)
+	now := time.Now().UTC().Format(time.RFC3339)
+	status := jobs.StatusCompleted
+	pct := 100
+	errMsg := ""
+	if err != nil {
+		status = jobs.StatusFailed
+		pct = 0
+		errMsg = err.Error()
+		phase = "Failed: " + errMsg
+		m.FailStorageTask("cache", cacheID, err)
+	} else {
+		if phase == "" {
+			phase = "Completed"
+		}
+		m.CompleteStorageTask("cache", cacheID, phase)
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:         "storage-cache-op-" + cacheID,
+		Zone:       jobs.ZoneStorage,
+		Title:      "SSD Cache " + op + " (" + cacheID + ")",
+		Phase:      phase,
+		Type:       "storage_cache_" + op,
+		Service:    "storage",
+		Target:     cacheID,
+		Status:     status,
+		Progress:   pct,
+		Error:      errMsg,
+		FinishedAt: now,
+		UpdatedAt:  now,
+	})
 }
 
 func (m *Manager) updateCacheJobPercent(cacheID string, percent float64) {
+	var op, label string
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if cur := m.jobs["cache:"+cacheID]; cur != nil && cur.Busy {
 		cp := *cur
 		cp.Percent = percent
 		m.jobs["cache:"+cacheID] = &cp
+		op = cp.Operation
+		label = cp.Label
+	}
+	m.mu.Unlock()
+	if op != "" {
+		m.UpdateStorageTask("cache", cacheID, label, int(percent))
+		jobs.MirrorJob(jobs.Job{
+			ID:       "storage-cache-op-" + cacheID,
+			Zone:     jobs.ZoneStorage,
+			Title:    "SSD Cache " + op + " (" + cacheID + ")",
+			Phase:    label,
+			Type:     "storage_cache_" + op,
+			Service:  "storage",
+			Target:   cacheID,
+			Status:   jobs.StatusRunning,
+			Progress: int(percent),
+		})
 	}
 }
 
 func (m *Manager) finalizeCacheStatus(st *SSDCacheStatus) *SSDCacheStatus {
-	if job := m.cacheJob(st.ID); job != nil && job.Busy {
-		st.ActiveJob = job
+	return m.finalizeCacheStatusWithJob(st, m.cacheJob(st.ID))
+}
+
+func (m *Manager) finalizeCacheStatusWithJob(st *SSDCacheStatus, job *PoolJobStatus) *SSDCacheStatus {
+	if job != nil && job.Busy {
+		cp := *job
+		st.ActiveJob = &cp
 		if job.Operation == "repair" {
 			st.Status = "Degraded"
 		}
@@ -1320,14 +1403,16 @@ func (m *Manager) forceRemoveSSDCacheWithRecord(id string, rec SSDCacheRecord, c
 		onProgress(15)
 	}
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", rec.VGName)
+	_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "vgchange", "-ay", "--activationmode", "partial", rec.VGName)
 
 	// Forced uncache first; if origin LV stays cached, do not drop missing PVs with --force
 	// because that could destroy the origin data LV or sibling volumes in the same VG.
-	originRefs := []string{rec.OriginLV, rec.VGName + "/" + strings.TrimPrefix(strings.TrimPrefix(rec.OriginLV, "/dev/"+rec.VGName+"/"), "/dev/")}
-	for _, ref := range originRefs {
-		if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", "--force", ref); err == nil {
-			break
+	if isOriginLVCached(rec.OriginLV) {
+		originRefs := []string{rec.OriginLV, rec.VGName + "/" + strings.TrimPrefix(strings.TrimPrefix(rec.OriginLV, "/dev/"+rec.VGName+"/"), "/dev/")}
+		for _, ref := range originRefs {
+			if _, err := runCommandWithEnvTimeout(20*time.Second, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", "--force", ref); err == nil {
+				break
+			}
 		}
 	}
 	if onProgress != nil {
@@ -1335,10 +1420,10 @@ func (m *Manager) forceRemoveSSDCacheWithRecord(id string, rec SSDCacheRecord, c
 	}
 	lvTargets := cacheRepairLVTargets(SSDCacheStatus{SSDCacheRecord: rec})
 	for _, lv := range lvTargets {
-		_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+lv)
+		_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+lv)
 	}
-	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName)
-	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName+"_cvol")
+	_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName)
+	_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName+"_cvol")
 
 	if isOriginLVCached(rec.OriginLV) {
 		return fmt.Errorf("could not uncache %s safely; origin volume still references cache metadata", rec.OriginLV)
@@ -1346,31 +1431,70 @@ func (m *Manager) forceRemoveSSDCacheWithRecord(id string, rec SSDCacheRecord, c
 
 	// Remove present cache PVs and their GPT partitions, then drop unreferenced missing PVs safely (no --force).
 	for _, part := range rec.Partitions {
-		if err := runCmd("", noUdevEnv, "lvm", "vgreduce", "-f", rec.VGName, part); err != nil {
+		if _, statErr := os.Stat(part); statErr != nil {
 			continue
 		}
-		if err := runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part); err != nil {
+		if err := runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "vgreduce", "-f", rec.VGName, part); err != nil {
+			continue
+		}
+		if err := runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part); err != nil {
 			continue
 		}
 		disk, num := partitionDiskAndNumber(part)
 		if disk != "" && num >= 3 {
-			_ = runCmd("", nil, "sgdisk", "-d", strconv.Itoa(num), disk)
-			_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", num, num), disk)
+			_ = runCmdTimeout(5*time.Second, "", nil, "sgdisk", "-d", strconv.Itoa(num), disk)
+			_ = runCmdTimeout(5*time.Second, "", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", num, num), disk)
 		}
 	}
-	if err := runCmd("", noUdevEnv, "lvm", "vgreduce", "--removemissing", rec.VGName); err != nil {
-		// Only proceed if there are no missing cache PVs left or if we can verify non-cache LVs aren't affected.
-		return fmt.Errorf("remove missing cache PVs from %s without risking data volumes: %w", rec.VGName, err)
+	if err := runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "vgreduce", "--removemissing", rec.VGName); err != nil {
+		// Only fail if non-cache LVs are still blocked; cache PVs are detached once origin is uncached.
+		if _, vgErr := runCmdOutputTimeout(5*time.Second, "lvm", "vgs", "--noheadings", "-o", "vg_name", rec.VGName); vgErr == nil {
+			return fmt.Errorf("remove missing cache PVs from %s without risking data volumes: %w", rec.VGName, err)
+		}
 	}
-	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", rec.VGName)
+	_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "vgchange", "-ay", rec.VGName)
 	if onProgress != nil {
 		onProgress(90)
 	}
 
-	return m.updateConfig(func(latest *PoolsConfig) error {
+	err := m.updateConfig(func(latest *PoolsConfig) error {
 		removeCacheRecordAndHotSpareTargets(latest, id)
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		for i := range latest.Volumes {
+			if latest.Volumes[i].ID == rec.VolumeID {
+				latest.Volumes[i].ScrubRecommended = true
+				latest.Volumes[i].UncleanCacheDiscardAt = nowStr
+			}
+		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	m.ensureCacheVolumeMounted(rec.VolumeID)
+	return nil
+}
+
+func (m *Manager) ensureCacheVolumeMounted(volID string) {
+	if m == nil || m.rt == nil || volID == "" {
+		return
+	}
+	key, ok := m.rt.MasterKey()
+	if !ok || key == "" {
+		return
+	}
+	cfg, err := m.loadConfig()
+	if err != nil {
+		return
+	}
+	for _, vol := range cfg.Volumes {
+		if vol.ID == volID {
+			if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); !mounted {
+				_ = m.mountVolumeRecord(cfg, vol, key)
+			}
+			break
+		}
+	}
 }
 
 func (m *Manager) ForceRemoveSSDCache(id string) error {
@@ -1625,7 +1749,7 @@ func (m *Manager) RepairSSDCache(id, diskDev string) (*SSDCacheStatus, error) {
 				}
 			}
 		}
-		m.setCacheJob(id, nil)
+		m.finishCacheJob(id, "repair", "Completed", nil)
 		m.InvalidateOverviewCache()
 		m.emitChange("ssd_cache_repair_completed", "info", "SSD cache repair completed",
 			fmt.Sprintf("SSD cache %s repair finished.", id))
@@ -1713,36 +1837,66 @@ func (m *Manager) removeSSDCacheWithRecord(id string, rec SSDCacheRecord, cfg Po
 		onProgress(15)
 	}
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
-	if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", rec.OriginLV); err != nil {
-		return fmt.Errorf("flush and detach SSD cache: %w", err)
+	if isOriginLVCached(rec.OriginLV) {
+		if _, err := runCommandWithEnvTimeout(30*time.Minute, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", rec.OriginLV); err != nil {
+			if normalizeSSDCacheMode(rec.Mode) == "readonly" {
+				// Read-only (writethrough) cache has no dirty blocks; force-detach if the cache SSD failed.
+				if _, err2 := runCommandWithEnvTimeout(90*time.Second, noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", "--force", rec.OriginLV); err2 != nil {
+					return fmt.Errorf("flush and detach SSD cache: %w", err)
+				}
+			} else {
+				return fmt.Errorf("flush and detach SSD cache: %w", err)
+			}
+		}
 	}
 	if onProgress != nil {
 		onProgress(65)
 	}
-	cacheVolPath := filepath.Join("/dev", rec.VGName, rec.CacheVolName)
-	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", cacheVolPath)
+	lvTargets := cacheRepairLVTargets(SSDCacheStatus{SSDCacheRecord: rec})
+	for _, lv := range lvTargets {
+		_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+lv)
+	}
+	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName)
+	_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", rec.VGName+"/"+rec.CacheVolName+"_cvol")
+
+	if isOriginLVCached(rec.OriginLV) {
+		return fmt.Errorf("cache metadata still attached to %s", rec.OriginLV)
+	}
+
+	hasMissingPart := false
 	for _, part := range rec.Partitions {
-		// Never run pvremove or delete GPT partitions unless vgreduce succeeds,
-		// so we never leave an orphaned missing PV in the VG metadata.
+		if _, statErr := os.Stat(part); statErr != nil {
+			hasMissingPart = true
+			continue
+		}
 		if err := runCmd("", noUdevEnv, "lvm", "vgreduce", rec.VGName, part); err != nil {
-			return fmt.Errorf("detach cache PV %s from %s: %w", part, rec.VGName, err)
+			if err2 := runCmd("", noUdevEnv, "lvm", "vgreduce", "-f", rec.VGName, part); err2 != nil {
+				hasMissingPart = true
+				continue
+			}
 		}
-		if err := runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part); err != nil {
-			return fmt.Errorf("clear PV label %s: %w", part, err)
-		}
+		_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
 		disk, num := partitionDiskAndNumber(part)
 		if disk != "" && num >= 3 {
 			_ = runCmd("", nil, "sgdisk", "-d", strconv.Itoa(num), disk)
 			_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", num, num), disk)
 		}
 	}
+	if hasMissingPart {
+		_ = runCmd("", noUdevEnv, "lvm", "vgreduce", "--removemissing", rec.VGName)
+	}
+	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-ay", rec.VGName)
 	if onProgress != nil {
 		onProgress(90)
 	}
-	return m.updateConfig(func(latest *PoolsConfig) error {
+	if err := m.updateConfig(func(latest *PoolsConfig) error {
 		removeCacheRecordAndHotSpareTargets(latest, id)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	m.ensureCacheVolumeMounted(rec.VolumeID)
+	return nil
 }
 
 // StartRemoveSSDCache launches SSD cache removal (clean flush or forced discard) as a background job.
@@ -1800,7 +1954,7 @@ func (m *Manager) StartRemoveSSDCache(id string, force bool) (*PoolJobStatus, er
 		} else {
 			rmErr = m.removeSSDCacheWithRecord(id, rec, cfg, onProgress)
 		}
-		m.setCacheJob(id, nil)
+		m.finishCacheJob(id, "remove", "Completed", rmErr)
 		m.InvalidateOverviewCache()
 		if rmErr != nil {
 			errMsg := rmErr.Error()
@@ -1860,13 +2014,15 @@ func (m *Manager) RemoveSSDCache(id string) error {
 		Busy:       true,
 	})
 	m.emitJobProgress(rec.PoolID)
+	var rmErr error
 	defer func() {
-		m.setCacheJob(id, nil)
+		m.finishCacheJob(id, "remove", "Completed", rmErr)
 		m.emitJobProgress(rec.PoolID)
 	}()
 
-	return m.removeSSDCacheWithRecord(id, rec, cfg, func(pct float64) {
+	rmErr = m.removeSSDCacheWithRecord(id, rec, cfg, func(pct float64) {
 		m.updateCacheJobPercent(id, pct)
 		m.emitJobProgress(rec.PoolID)
 	})
+	return rmErr
 }

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/remotestorage"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 )
 
@@ -26,6 +27,7 @@ const (
 	RootKindSharedFolder = "shared_folder"
 	RootKindUserHome     = "user_home"
 	RootKindHomesRoot    = "homes_root"
+	RootKindRemote       = "remote"
 	RootKindExternal     = "external"
 
 	ConflictOverwrite = "overwrite"
@@ -296,6 +298,8 @@ func (m *Manager) listAccessibleRoots(username string, includeUsage bool) ([]Fil
 			})
 		}
 	}
+
+	roots = append(roots, m.listRemoteFileRoots(u, isAdmin, includeUsage, roots)...)
 
 	sort.Slice(roots, func(i, j int) bool {
 		if roots[i].Kind != roots[j].Kind {
@@ -1082,11 +1086,151 @@ func rootKindOrder(kind string) int {
 		return 1
 	case RootKindHomesRoot:
 		return 2
-	case RootKindExternal:
+	case RootKindRemote:
 		return 3
+	case RootKindExternal:
+		return 4
 	default:
 		return 9
 	}
+}
+
+func (m *Manager) listRemoteFileRoots(u runtime.IdentityUser, isAdmin, includeUsage bool, existing []FileRoot) []FileRoot {
+	if m.rt == nil {
+		return nil
+	}
+	raw, err := m.rt.ReadVaultFile("remote-storage.json")
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var configs []remotestorage.Config
+	if json.Unmarshal(raw, &configs) != nil || len(configs) == 0 {
+		return nil
+	}
+	mountedSet := make(map[string]bool)
+	if entries, merr := remotestorage.ParseMountInfo(""); merr == nil {
+		for _, e := range entries {
+			mountedSet[filepath.Clean(e.MountPoint)] = true
+		}
+	} else if rawMounts, rerr := os.ReadFile("/proc/mounts"); rerr == nil {
+		for _, line := range strings.Split(string(rawMounts), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				mountedSet[filepath.Clean(fields[1])] = true
+			}
+		}
+	}
+
+	usedVPaths := make(map[string]bool, len(existing)+2)
+	usedVPaths["/home"] = true
+	usedVPaths["/homes"] = true
+	for _, r := range existing {
+		usedVPaths[r.VirtualPath] = true
+	}
+
+	tempPrefix := filepath.Clean(os.TempDir()) + string(filepath.Separator)
+	var out []FileRoot
+	for _, cfg := range configs {
+		if cfg.Type != remotestorage.TypeNFS || !cfg.Enabled || strings.TrimSpace(cfg.MountPath) == "" {
+			continue
+		}
+		scopes := remotestorage.NormalizeScopes(cfg.Type, cfg.Scopes)
+		if !slices.Contains(scopes, remotestorage.ScopeFiles) {
+			continue
+		}
+		var perm string
+		switch remotestorage.NormalizeFileAccess(cfg.FileAccess) {
+		case remotestorage.FileAccessAdminRW:
+			if !isAdmin {
+				continue
+			}
+			perm = runtime.FolderPermReadWrite
+		case remotestorage.FileAccessAdminRO:
+			if !isAdmin {
+				continue
+			}
+			perm = runtime.FolderPermReadOnly
+		case remotestorage.FileAccessAllRW:
+			if u.Username == "guest" {
+				continue
+			}
+			perm = runtime.FolderPermReadWrite
+		case remotestorage.FileAccessAllRO:
+			if u.Username == "guest" {
+				continue
+			}
+			perm = runtime.FolderPermReadOnly
+		}
+
+		cleanMnt := filepath.Clean(cfg.MountPath)
+		isTestTempDir := strings.HasPrefix(cleanMnt, tempPrefix)
+		if !mountedSet[cleanMnt] && !isTestTempDir {
+			continue
+		}
+		if st, serr := os.Stat(cleanMnt); serr != nil || !st.IsDir() {
+			continue
+		}
+
+		seg := strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r == '/' || r == '\\' || r == 0 {
+				return '-'
+			}
+			return r
+		}, cfg.Name))
+		if seg == "" || seg == "." || seg == ".." {
+			seg = sanitizeRootSegment(cfg.ID)
+		}
+		vpath := "/" + seg
+		if usedVPaths[vpath] {
+			vpath = "/nfs-" + seg
+		}
+		if usedVPaths[vpath] {
+			vpath = "/nfs-" + seg + "-" + sanitizeRootSegment(cfg.ID)
+		}
+		usedVPaths[vpath] = true
+
+		var usedBytes, freeBytes uint64
+		if includeUsage {
+			type statRes struct {
+				used, free uint64
+			}
+			ch := make(chan statRes, 1)
+			go func(p string) {
+				var st syscall.Statfs_t
+				if syscall.Statfs(p, &st) == nil && st.Bsize > 0 {
+					tot := st.Blocks * uint64(st.Bsize)
+					fr := st.Bavail * uint64(st.Bsize)
+					var us uint64
+					if tot >= fr {
+						us = tot - fr
+					}
+					ch <- statRes{used: us, free: fr}
+					return
+				}
+				ch <- statRes{}
+			}(cleanMnt)
+			select {
+			case r := <-ch:
+				usedBytes = r.used
+				freeBytes = r.free
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+
+		out = append(out, FileRoot{
+			ID:                "remote-" + cfg.ID,
+			Name:              cfg.Name,
+			Kind:              RootKindRemote,
+			VirtualPath:       vpath,
+			RealPath:          cleanMnt,
+			Permission:        perm,
+			RecycleBinEnabled: false,
+			UsedBytes:         usedBytes,
+			FreeBytes:         freeBytes,
+			VolumeFreeBytes:   freeBytes,
+		})
+	}
+	return out
 }
 
 func buildFileEntry(name, vpath string, fi os.FileInfo, uidCache, gidCache map[uint32]string) FileEntry {

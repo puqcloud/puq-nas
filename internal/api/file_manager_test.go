@@ -90,6 +90,7 @@ func TestFileManagerHTTPWorkflow(t *testing.T) {
 		}
 		req := httptest.NewRequest(method, target, &buf)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://"+req.Host)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminTok})
 		rr := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)
@@ -115,6 +116,7 @@ func TestFileManagerHTTPWorkflow(t *testing.T) {
 
 	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/storage/files/upload", &bodyBuf)
 	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("Origin", "http://"+upReq.Host)
 	upReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminTok})
 	upRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(upRec, upReq)

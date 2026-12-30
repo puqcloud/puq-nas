@@ -39,6 +39,7 @@ func TestNetworkAndTerminalSNMPRoutesRBAC(t *testing.T) {
 			r = httptest.NewRequest(method, target, nil)
 		}
 		if tok != "" {
+			r.Header.Set("Origin", "http://"+r.Host)
 			r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tok})
 		}
 		rec := httptest.NewRecorder()

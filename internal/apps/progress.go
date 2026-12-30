@@ -3,12 +3,19 @@
 package apps
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/jobs"
+	"github.com/puqcloud/puq-nas/internal/svc"
 )
 
 // ErrAppNotFound is returned when an operation targets an application ID that is not installed.
@@ -62,6 +69,90 @@ func (m *Manager) startOpProgress(appID, appName, operation string, stepTotal in
 	m.opsLastEmit[id] = now
 	m.opsMu.Unlock()
 	m.PublishEvent("apps.progress", op)
+	m.mirrorAppOpToJobs(op)
+}
+
+func (m *Manager) mirrorAppOpToJobs(op AppOperationProgress) {
+	if _, err := os.Stat(jobs.DefaultJobsSocket); err != nil {
+		return
+	}
+	st := op.State
+	if st == "success" {
+		st = jobs.StatusCompleted
+	}
+	displayName := op.AppName
+	if displayName == "" {
+		displayName = op.AppID
+	}
+	actionTitle := strings.ReplaceAll(op.Operation, "_", " ")
+	if len(actionTitle) > 0 {
+		actionTitle = strings.ToUpper(actionTitle[:1]) + actionTitle[1:]
+	}
+	finishedAt := ""
+	if st == jobs.StatusCompleted || st == jobs.StatusFailed || st == jobs.StatusCancelled {
+		finishedAt = op.UpdatedAt
+	}
+	payload := jobs.Job{
+		ID:          "app-" + op.AppID,
+		Zone:        jobs.ZoneApps,
+		Title:       fmt.Sprintf("%s %s", actionTitle, displayName),
+		Phase:       op.Message,
+		Type:        "app_" + op.Operation,
+		Service:     "apps",
+		Target:      op.AppID,
+		Status:      st,
+		Progress:    op.Percent,
+		Cancellable: op.CanCancel,
+		Error:       op.Error,
+		CreatedAt:   op.StartedAt,
+		StartedAt:   op.StartedAt,
+		FinishedAt:  finishedAt,
+		UpdatedAt:   op.UpdatedAt,
+	}
+	go func() {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://unix/internal/v1/jobs/mirror", bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		client := svc.SharedUnixHTTPClient(jobs.DefaultJobsSocket, 2*time.Second)
+		if res, derr := client.Do(req); derr == nil && res != nil {
+			_ = res.Body.Close()
+		}
+	}()
+}
+
+// StartBackgroundOp marks an app operation as running and mirrors it to puqnas-jobs.
+func (m *Manager) StartBackgroundOp(appID, appName, operation, msg string) {
+	m.startOpProgress(appID, appName, operation, 4, operation, msg)
+}
+
+// CompleteBackgroundOp marks a background app operation completed and mirrors it to puqnas-jobs.
+func (m *Manager) CompleteBackgroundOp(appID, msg string) {
+	m.completeOpProgress(appID, msg)
+}
+
+// FailBackgroundOp marks a background app operation failed and mirrors it to puqnas-jobs.
+func (m *Manager) FailBackgroundOp(appID string, err error) {
+	m.failOpProgress(appID, err)
+}
+
+// ListActiveOpProgress returns all currently tracked app operations.
+func (m *Manager) ListActiveOpProgress() []AppOperationProgress {
+	m.opsMu.RLock()
+	defer m.opsMu.RUnlock()
+	out := make([]AppOperationProgress, 0, len(m.ops))
+	for _, op := range m.ops {
+		out = append(out, op)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	return out
 }
 
 func (m *Manager) updateOpProgress(appID, stage, msg string, stepIndex, stepTotal, percent int, image string, downloaded, total int64, forceEmit bool) {
@@ -113,6 +204,7 @@ func (m *Manager) updateOpProgress(appID, stage, msg string, stepIndex, stepTota
 
 	if shouldEmit {
 		m.PublishEvent("apps.progress", op)
+		m.mirrorAppOpToJobs(op)
 	}
 }
 
@@ -146,6 +238,7 @@ func (m *Manager) completeOpProgress(appID, msg string) {
 	m.opsLastEmit[id] = now
 	m.opsMu.Unlock()
 	m.PublishEvent("apps.progress", op)
+	m.mirrorAppOpToJobs(op)
 }
 
 func (m *Manager) failOpProgress(appID string, err error) {
@@ -172,6 +265,7 @@ func (m *Manager) failOpProgress(appID string, err error) {
 	m.opsLastEmit[id] = now
 	m.opsMu.Unlock()
 	m.PublishEvent("apps.progress", op)
+	m.mirrorAppOpToJobs(op)
 }
 
 func (m *Manager) cancelOpProgress(appID, msg string) {
@@ -201,6 +295,7 @@ func (m *Manager) cancelOpProgress(appID, msg string) {
 	m.opsLastEmit[id] = now
 	m.opsMu.Unlock()
 	m.PublishEvent("apps.progress", op)
+	m.mirrorAppOpToJobs(op)
 }
 
 func (m *Manager) beginCancellableOp(parent context.Context, appID string) (context.Context, func()) {

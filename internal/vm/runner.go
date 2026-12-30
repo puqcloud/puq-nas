@@ -82,6 +82,15 @@ func (m *Manager) removeRunState(vmUUID string) {
 
 // Bootstrap initializes stored state, mounts NFS datastores, reconciles bridges & running QEMU instances, and starts autostart VMs.
 func (m *Manager) Bootstrap(ctx context.Context) {
+	m.bootstrapActive.Store(true)
+	m.bootstrapStartedNano.Store(time.Now().UnixNano())
+	m.bootstrapPhase.Store("loading_vault")
+	defer func() {
+		m.bootstrapPhase.Store("ready")
+		m.bootstrapActive.Store(false)
+		go m.publishTaskEvent("vms.changed", map[string]any{"reason": "bootstrap_ready"})
+	}()
+
 	if os.Geteuid() == 0 {
 		_ = system.EnsureKVMReady(system.DefaultTuningOptions())
 	}
@@ -93,10 +102,16 @@ func (m *Manager) Bootstrap(ctx context.Context) {
 		m.datastores = st.Datastores
 		m.bridges = st.Bridges
 		m.settings = st.Settings
-		m.logs = st.Logs
+		m.maxMigLimit.Store(int32(m.settings.EffectiveMaxConcurrentMigrations()))
+		m.maxBkpLimit.Store(int32(m.settings.EffectiveMaxConcurrentBackups()))
 		m.pbsRepos = st.PBSRepos
+		m.pools = st.Pools
+		m.snippets = st.Snippets
 		m.syncPBSReposToDatastoresLocked()
 		m.mu.Unlock()
+		m.logMu.Lock()
+		m.logs = st.Logs
+		m.logMu.Unlock()
 		if len(st.Operations) > 0 {
 			m.opMu.Lock()
 			m.operations = st.Operations
@@ -105,16 +120,24 @@ func (m *Manager) Bootstrap(ctx context.Context) {
 	}
 
 	m.hostCPUCores, m.hostCPUModel = readHostCPUInfo()
+	m.bootstrapPhase.Store("mounting_datastores")
 	m.syncDefaultDatastoreFromLocation(ctx)
-	m.MountPersistedNFSDatastores(ctx)
+	mountCtx, mountCancel := context.WithTimeout(ctx, 25*time.Second)
+	m.MountPersistedNFSDatastores(mountCtx)
+	mountCancel()
+	m.bootstrapPhase.Store("scanning_datastores")
 	m.normalizeAllVMConfigsPortable()
 	_, _ = m.ScanAndImportDatastoreVMs(ctx, "SYSTEM")
 	m.reconcileAllUnusedDisks()
 	m.ReconcileBridges()
+	m.bootstrapPhase.Store("reconciling_processes")
 	m.reconcileLiveProcesses(ctx)
+	m.reconcileStuckVMLocksAndTempFiles()
 	m.loadBackupSchedules()
+	m.bootstrapPhase.Store("autostart")
 	m.runAutostartVMs(ctx)
 
+	m.appendLog("Information", "SYSTEM", "", "Virtual Machine Manager bootstrap completed.")
 	go m.telemetryLoop(ctx)
 	go m.metricsFlushLoop(ctx)
 	go m.datastoreDiscoveryLoop(ctx)
@@ -368,8 +391,24 @@ func (m *Manager) CreateVM(ctx context.Context, cfg VMConfig, actor string) (*VM
 	if cfg.StorageID == "" && cfg.PathMode == "datastore" {
 		cfg.StorageID = m.settings.DefaultStorageID
 	}
+	if cfg.PathMode == "datastore" && cfg.StorageID != "" {
+		if err := m.requireDatastoreOnlineLocked(cfg.StorageID); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
 	if ds, ok := m.datastores[cfg.StorageID]; ok && cfg.StorageGroup == "" {
 		cfg.StorageGroup = ds.StorageGroup
+	}
+	if cfg.PoolID != "" {
+		if m.pools[cfg.PoolID] == nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("resource pool %q not found", cfg.PoolID)
+		}
+		if err := m.validatePoolQuotaLocked(cfg.PoolID, "", 1, max(1, cfg.Hardware.Sockets)*max(1, cfg.Hardware.Cores), cfg.Hardware.MemoryMB, totalVMDiskBytes(&cfg)); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
 	}
 	if _, perr := m.normalizePortableVMConfigLocked(&cfg, true); perr != nil {
 		m.mu.Unlock()
@@ -456,11 +495,21 @@ func (m *Manager) CreateVM(ctx context.Context, cfg VMConfig, actor string) (*VM
 
 	m.mu.Lock()
 	m.vms[cfg.UUID] = cloneVMConfig(&cfg)
+	var poolsCopy map[string]*VMPool
+	if cfg.PoolID != "" && m.pools != nil {
+		if p := m.pools[cfg.PoolID]; p != nil {
+			p.VMUUIDs = dedupStrings(append(p.VMUUIDs, cfg.UUID))
+			poolsCopy = clonePoolsMap(m.pools)
+		}
+	}
 	vmsCopy := cloneVMsMap(m.vms)
 	settingsCopy := m.settings
 	m.mu.Unlock()
 
 	_ = m.store.SaveVMs(vmsCopy)
+	if poolsCopy != nil {
+		_ = m.store.SavePools(poolsCopy)
+	}
 	_ = m.store.SaveSettings(settingsCopy)
 	_ = m.store.WriteFolderVMConfig(vmDir, &cfg)
 	m.appendLog("Information", actor, cfg.UUID, fmt.Sprintf("Created virtual machine %q.", cfg.Name))
@@ -952,19 +1001,197 @@ func (m *Manager) DeleteVM(vmUUID string, purgeDisks bool, actor string) error {
 
 // DeleteVMWithOptions removes a stopped VM, optionally purging its disk files and unprotected backup archives.
 func (m *Manager) DeleteVMWithOptions(vmUUID string, purgeDisks, purgeBackups bool, actor string) error {
-	return m.deleteVMWithProgress("", vmUUID, purgeDisks, purgeBackups, actor)
+	return m.deleteVMWithProgress("", vmUUID, purgeDisks, purgeBackups, false, actor)
 }
 
-func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBackups bool, actor string) error {
+// DeleteVMForceWithOptions removes a VM, optionally forcing deletion when storage is crashed/broken.
+func (m *Manager) DeleteVMForceWithOptions(vmUUID string, purgeDisks, purgeBackups, force bool, actor string) error {
+	return m.deleteVMWithProgress("", vmUUID, purgeDisks, purgeBackups, force, actor)
+}
+
+func (m *Manager) isVMStorageBrokenLocked(cfg *VMConfig) (broken bool, readOnly bool, reason string) {
+	if cfg == nil {
+		return false, false, ""
+	}
+	checkDS := func(dsID string) (bool, bool, string) {
+		if dsID == "" {
+			return false, false, ""
+		}
+		ds := m.datastores[dsID]
+		if ds == nil {
+			return true, false, fmt.Sprintf("Datastore %q is missing", dsID)
+		}
+		if ds.Type == "pbs" {
+			return false, false, ""
+		}
+		if ds.Path != "" {
+			if volID := storage.ExtractManagedVolumeID(ds.Path); volID != "" {
+				st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+				if !st.Mounted {
+					return true, false, fmt.Sprintf("Storage %q backing volume is crashed or unmounted", ds.Name)
+				}
+				if st.ReadOnly {
+					return true, true, fmt.Sprintf("Storage %q backing volume is read-only (I/O error)", ds.Name)
+				}
+			} else if ds.Type == "nfs" && ds.Mounted && storage.IsMountReadOnly(ds.Path) {
+				return true, true, fmt.Sprintf("NFS storage %q is mounted read-only", ds.Name)
+			}
+		}
+		if ds.Status == "crashed" || ds.Status == "missing" || ds.Status == "read_only" {
+			msg := ds.StatusReason
+			if msg == "" {
+				msg = fmt.Sprintf("Storage %q is %s", ds.Name, ds.Status)
+			}
+			return true, ds.ReadOnly || ds.Status == "read_only", msg
+		}
+		return false, false, ""
+	}
+	if b, ro, msg := checkDS(cfg.StorageID); b {
+		return b, ro, msg
+	}
+	for _, d := range cfg.Hardware.Disks {
+		if d.StorageID != "" && d.StorageID != cfg.StorageID {
+			if b, ro, msg := checkDS(d.StorageID); b {
+				return b, ro, msg
+			}
+		}
+		if d.CustomPath != "" {
+			if volID := storage.ExtractManagedVolumeID(d.CustomPath); volID != "" {
+				st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+				if !st.Mounted {
+					return true, false, fmt.Sprintf("Disk %s backing volume is crashed or unmounted", d.ID)
+				}
+				if st.ReadOnly {
+					return true, true, fmt.Sprintf("Disk %s backing volume is read-only (I/O error)", d.ID)
+				}
+			}
+		}
+		if dp, derr := m.resolveDiskHostPathLocked(cfg, d); derr == nil && strings.HasPrefix(filepath.Clean(dp), "/mnt/volumes/") {
+			if _, statErr := os.Stat(dp); errors.Is(statErr, os.ErrNotExist) {
+				return true, false, fmt.Sprintf("Virtual disk %s file is missing (%s) — backing storage was lost or recreated", d.ID, dp)
+			}
+		}
+	}
+	return false, false, ""
+}
+
+// QuiesceVolume force-stops running VMs whose storage resides on the given managed volumeID.
+func (m *Manager) QuiesceVolume(volumeID string) int {
+	volID := strings.TrimSpace(volumeID)
+	if volID == "" {
+		return 0
+	}
+	prefix := filepath.Join("/mnt/volumes", volID)
+	matchesPrefix := func(p string) bool {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		return clean == prefix || strings.HasPrefix(clean, prefix+"/")
+	}
+	m.mu.RLock()
+	affected := make(map[string]bool)
+	for uuid, cfg := range m.vms {
+		if cfg == nil {
+			continue
+		}
+		if ds := m.datastores[cfg.StorageID]; ds != nil && matchesPrefix(ds.Path) {
+			affected[uuid] = true
+			continue
+		}
+		for _, d := range cfg.Hardware.Disks {
+			if ds := m.datastores[d.StorageID]; ds != nil && matchesPrefix(ds.Path) {
+				affected[uuid] = true
+				break
+			}
+			if d.CustomPath != "" && matchesPrefix(d.CustomPath) {
+				affected[uuid] = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	killed := 0
+	m.runMu.RLock()
+	for uuid, rs := range m.running {
+		if !affected[uuid] || rs == nil || rs.PID <= 0 {
+			continue
+		}
+		if err := syscall.Kill(rs.PID, syscall.SIGKILL); err == nil {
+			killed++
+		}
+	}
+	m.runMu.RUnlock()
+	return killed
+}
+
+// StartDeleteVMOperation validates VM deletion preconditions and enqueues an async vm_delete operation.
+func (m *Manager) StartDeleteVMOperation(vmUUID string, purgeDisks, purgeBackups, force bool, actor string) (*VMOperation, error) {
+	m.mu.RLock()
+	cfgCheck := m.vms[vmUUID]
+	if cfgCheck == nil {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("VM %s not found", vmUUID)
+	}
+	vmName := cfgCheck.Name
+	if vmName == "" {
+		vmName = vmUUID
+	}
+	storageID := cfgCheck.StorageID
+	storageBroken, _, _ := m.isVMStorageBrokenLocked(cfgCheck)
+	effectiveForce := force || storageBroken
+	if !effectiveForce {
+		if err := m.checkVMEditAllowedLocked(cfgCheck); err != nil {
+			m.mu.RUnlock()
+			return nil, err
+		}
+		if cfgCheck.Options.Protection {
+			m.mu.RUnlock()
+			return nil, fmt.Errorf("virtual machine %q has Protection enabled; disable Protection in Options before deleting", cfgCheck.Name)
+		}
+		if cfgCheck.Template && m.TemplateRefCountLocked(vmUUID) > 0 {
+			m.mu.RUnlock()
+			return nil, fmt.Errorf("%w: template %q is referenced by %d linked clone(s)", ErrTemplateInUse, cfgCheck.Name, m.TemplateRefCountLocked(vmUUID))
+		}
+	}
+	m.mu.RUnlock()
+
+	if !effectiveForce {
+		m.runMu.RLock()
+		rs := m.running[vmUUID]
+		m.runMu.RUnlock()
+		if rs != nil && (rs.Status == "running" || rs.Status == "starting" || rs.Status == "paused") {
+			return nil, errors.New("stop the virtual machine before deleting it")
+		}
+	}
+
+	return m.enqueueTrackedOperation("vm_delete", fmt.Sprintf("Delete VM %q", vmName), "delete", storageID, "vm", vmUUID, "", vmUUID, vmName, actor, false, true, func(opID string, _ context.Context) (string, error) {
+		if err := m.deleteVMWithProgress(opID, vmUUID, purgeDisks, purgeBackups, force, actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Deleted VM %q", vmName), nil
+	})
+}
+
+func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBackups, force bool, actor string) error {
+	m.mu.RLock()
+	cfgCheck := m.vms[vmUUID]
+	storageBroken, _, _ := m.isVMStorageBrokenLocked(cfgCheck)
+	m.mu.RUnlock()
+	effectiveForce := force || storageBroken
+
 	m.runMu.RLock()
 	rs := m.running[vmUUID]
 	m.runMu.RUnlock()
 	if rs != nil && (rs.Status == "running" || rs.Status == "starting" || rs.Status == "paused") {
-		return errors.New("stop the virtual machine before deleting it")
+		if !effectiveForce {
+			return errors.New("stop the virtual machine before deleting it")
+		}
+		if rs.PID > 0 {
+			_ = syscall.Kill(rs.PID, syscall.SIGKILL)
+		}
 	}
 
 	if opID != "" {
-		m.updateOperation(opID, "Removing virtual machine configuration", 20, -1, -1, -1, -1, "")
+		m.updateOperation(opID, "Preparing virtual machine removal...", 15, -1, -1, -1, -1, "")
 	}
 
 	m.mu.Lock()
@@ -973,19 +1200,27 @@ func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBac
 		m.mu.Unlock()
 		return fmt.Errorf("VM %s not found", vmUUID)
 	}
-	if err := m.checkVMEditAllowedExceptOpLocked(cfg, opID); err != nil {
-		m.mu.Unlock()
-		return err
+	if !effectiveForce {
+		if err := m.checkVMEditAllowedExceptOpLocked(cfg, opID); err != nil {
+			m.mu.Unlock()
+			return err
+		}
 	}
-	if cfg.Options.Protection {
+	if cfg.Options.Protection && !effectiveForce {
 		m.mu.Unlock()
 		return fmt.Errorf("virtual machine %q has Protection enabled; disable Protection in Options before deleting", cfg.Name)
 	}
+	if cfg.Template && m.TemplateRefCountLocked(vmUUID) > 0 && !effectiveForce {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: template %q is referenced by %d linked clone(s)", ErrTemplateInUse, cfg.Name, m.TemplateRefCountLocked(vmUUID))
+	}
+	prevLock := cfg.Lock
+	cfg.Lock = "deleting"
 	vmDir, _ := m.resolveVMDirLocked(cfg)
 	name := cfg.Name
 	legacyID := cfg.VMID
 	var preserveMoves [][2]string
-	if !purgeDisks {
+	if !purgeDisks && !effectiveForce {
 		collectPreserve := func(storageID, volRef, customPath, format, diskUUID string) {
 			dp, err := m.resolveDiskHostPathLocked(cfg, VMDisk{
 				StorageID:  storageID,
@@ -1035,6 +1270,15 @@ func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBac
 			}
 		}
 	}
+	m.mu.Unlock()
+
+	restoreDeletingLock := func() {
+		m.mu.Lock()
+		if cur := m.vms[vmUUID]; cur != nil && cur.Lock == "deleting" {
+			cur.Lock = prevLock
+		}
+		m.mu.Unlock()
+	}
 
 	var backupsToDelete []VMBackupRecord
 	if purgeBackups {
@@ -1047,6 +1291,50 @@ func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBac
 		}
 	}
 
+	for _, mv := range preserveMoves {
+		if err := os.MkdirAll(filepath.Dir(mv[1]), 0o750); err != nil {
+			restoreDeletingLock()
+			return fmt.Errorf("prepare preserved disk directory %s: %w", filepath.Dir(mv[1]), err)
+		}
+		_ = storage.EnsureNOCOWDir(filepath.Dir(mv[1]))
+		if err := os.Rename(mv[0], mv[1]); err != nil {
+			out, cerr := exec.Command("cp", "--reflink=auto", "-f", mv[0], mv[1]).CombinedOutput()
+			if cerr != nil {
+				restoreDeletingLock()
+				return fmt.Errorf("preserve disk %s -> %s: %w (%s)", mv[0], mv[1], cerr, strings.TrimSpace(string(out)))
+			}
+			_ = os.Remove(mv[0])
+		}
+	}
+
+	if opID != "" {
+		m.updateOperation(opID, "Deleting virtual machine files", 45, -1, -1, -1, -1, "")
+	}
+	if vmDir != "" {
+		if exec.Command("btrfs", "subvolume", "delete", vmDir).Run() != nil {
+			_ = os.RemoveAll(vmDir)
+		}
+	}
+	if opID != "" && len(backupsToDelete) > 0 {
+		m.updateOperation(opID, "Purging backup archives", 80, -1, -1, -1, -1, "")
+	}
+	for _, b := range backupsToDelete {
+		_ = m.DeleteVMBackup(b.FilePath, actor)
+	}
+
+	if opID != "" {
+		m.updateOperation(opID, "Removing virtual machine configuration", 95, -1, -1, -1, -1, "")
+	}
+	var poolsCopy map[string]*VMPool
+	poolsChanged := false
+	m.mu.Lock()
+	if cur := m.vms[vmUUID]; cur != nil && cur.PoolID != "" && m.pools != nil {
+		if p := m.pools[cur.PoolID]; p != nil {
+			p.VMUUIDs = removeString(p.VMUUIDs, vmUUID)
+			poolsCopy = clonePoolsMap(m.pools)
+			poolsChanged = true
+		}
+	}
 	delete(m.vms, vmUUID)
 	delete(m.secrets.CloudInitPasswords, vmUUID)
 	vmsCopy := cloneVMsMap(m.vms)
@@ -1092,35 +1380,13 @@ func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBac
 	}
 	m.mu.Unlock()
 
-	for _, mv := range preserveMoves {
-		_ = os.MkdirAll(filepath.Dir(mv[1]), 0o755)
-		_ = storage.EnsureNOCOWDir(filepath.Dir(mv[1]))
-		if err := os.Rename(mv[0], mv[1]); err != nil {
-			if out, cerr := exec.Command("cp", "--reflink=auto", "-f", mv[0], mv[1]).CombinedOutput(); cerr == nil {
-				_ = os.Remove(mv[0])
-			} else {
-				_ = out
-			}
-		}
+	if poolsChanged {
+		_ = m.store.SavePools(poolsCopy)
 	}
 	_ = m.store.SaveVMs(vmsCopy)
 	_ = m.store.SaveSecrets(secCopy)
 	if jobsChanged {
 		_ = m.store.SaveBackupJobs(jobsCopy)
-	}
-	if opID != "" {
-		m.updateOperation(opID, "Deleting virtual machine files", 60, -1, -1, -1, -1, "")
-	}
-	if vmDir != "" {
-		if exec.Command("btrfs", "subvolume", "delete", vmDir).Run() != nil {
-			_ = os.RemoveAll(vmDir)
-		}
-	}
-	if opID != "" && len(backupsToDelete) > 0 {
-		m.updateOperation(opID, "Purging backup archives", 85, -1, -1, -1, -1, "")
-	}
-	for _, b := range backupsToDelete {
-		_ = m.DeleteVMBackup(b.FilePath, actor)
 	}
 	m.metricsMu.Lock()
 	if m.metrics != nil {
@@ -1128,15 +1394,16 @@ func (m *Manager) deleteVMWithProgress(opID, vmUUID string, purgeDisks, purgeBac
 	}
 	m.metricsMu.Unlock()
 	m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Deleted virtual machine %q (purge_disks=%v, purge_backups=%v).", name, purgeDisks, purgeBackups))
+	go m.publishTaskEvent("vms.changed", map[string]any{"reason": "vm_deleted", "vm_uuid": vmUUID})
 	return nil
 }
 
 // StartVM validates ReservedHostMemory, claims VFIO/USB devices, sets up taps/swtpm/virtiofsd, and launches QEMU.
 func (m *Manager) StartVM(ctx context.Context, vmUUID, actor string) error {
-	return m.startVMInternal(ctx, vmUUID, "", actor)
+	return m.startVMInternal(ctx, vmUUID, "", actor, false)
 }
 
-func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, actor string) error {
+func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, actor string, allowLocked bool) error {
 	m.runMu.Lock()
 	if existing := m.running[vmUUID]; existing != nil && existing.Status != "stopped" {
 		m.runMu.Unlock()
@@ -1150,9 +1417,19 @@ func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, acto
 		m.mu.RUnlock()
 		return fmt.Errorf("VM %s not found", vmUUID)
 	}
-	if err := m.checkVMEditAllowedLocked(cfgRaw); err != nil {
+	if !allowLocked {
+		if err := m.checkVMEditAllowedLocked(cfgRaw); err != nil {
+			m.mu.RUnlock()
+			return err
+		}
+	}
+	if cfgRaw.Template {
 		m.mu.RUnlock()
-		return err
+		return fmt.Errorf("cannot start VM %q because it is a read-only Template; clone it first", cfgRaw.Name)
+	}
+	if broken, _, reason := m.isVMStorageBrokenLocked(cfgRaw); broken {
+		m.mu.RUnlock()
+		return fmt.Errorf("cannot start VM %q: %s", cfgRaw.Name, reason)
 	}
 	cfg := cloneVMConfig(cfgRaw)
 	reservedMB := m.settings.ReservedHostMemoryMB
@@ -1267,8 +1544,13 @@ func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, acto
 		_ = syncDirAtomicNoLock(persistTPMDir, runTPMDir)
 		tpmSock = filepath.Join(runDir, "swtpm.sock")
 		_ = os.Remove(tpmSock)
-		_ = exec.Command("swtpm_setup", "--tpm2", "--tpmstate", runTPMDir, "--create-ek-cert", "--create-platform-cert").Run()
-		_ = syncDirAtomicNoLock(runTPMDir, persistTPMDir)
+		if _, permErr := os.Stat(filepath.Join(runTPMDir, "tpm2-00.permall")); os.IsNotExist(permErr) {
+			if out, serr := exec.Command("swtpm_setup", "--tpm2", "--tpmstate", runTPMDir, "--create-ek-cert", "--create-platform-cert").CombinedOutput(); serr != nil {
+				cleanupHelpers()
+				return fmt.Errorf("initialize TPM state: %w (%s)", serr, strings.TrimSpace(string(out)))
+			}
+			_ = syncDirAtomicNoLock(runTPMDir, persistTPMDir)
+		}
 		swCmd := exec.Command("swtpm", "socket", "--tpm2", "--tpmstate", "dir="+runTPMDir, "--ctrl", "type=unixio,path="+tpmSock)
 		swCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := swCmd.Start(); err != nil {
@@ -1411,15 +1693,34 @@ func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, acto
 	}
 
 	if incomingURI != "" {
-		for i := 0; i < 150; i++ {
-			st, qerr := qmp.QueryStatus(ctx)
-			if qerr == nil && st != "inmigrate" {
-				if st == "paused" || st == "prelaunch" {
-					_, _ = qmp.Execute(ctx, "cont", nil)
+		migCompleted := false
+		for i := 0; i < 300; i++ {
+			if migRaw, merr := qmp.Execute(ctx, "query-migrate", nil); merr == nil {
+				migStr := string(migRaw)
+				if strings.Contains(migStr, `"failed"`) || strings.Contains(migStr, `"cancelled"`) {
+					cleanupHelpers()
+					_ = cmd.Process.Kill()
+					return fmt.Errorf("incoming RAM state migration failed: %s", migStr)
 				}
+				if strings.Contains(migStr, `"completed"`) {
+					migCompleted = true
+					break
+				}
+			}
+			st, qerr := qmp.QueryStatus(ctx)
+			if qerr == nil && st != "inmigrate" && st != "prelaunch" {
+				migCompleted = true
 				break
 			}
 			time.Sleep(200 * time.Millisecond)
+		}
+		if !migCompleted {
+			cleanupHelpers()
+			_ = cmd.Process.Kill()
+			return errors.New("timed out waiting for incoming RAM state migration to complete")
+		}
+		if st, qerr := qmp.QueryStatus(ctx); qerr == nil && (st == "paused" || st == "prelaunch") {
+			_, _ = qmp.Execute(ctx, "cont", nil)
 		}
 	}
 
@@ -1682,10 +1983,19 @@ func (m *Manager) ResumeVM(ctx context.Context, vmUUID, actor string) error {
 	}
 	m.mu.RLock()
 	vmName := vmUUID
-	if cfg := m.vms[vmUUID]; cfg != nil && cfg.Name != "" {
-		vmName = cfg.Name
+	qgaEnabled := false
+	if cfg := m.vms[vmUUID]; cfg != nil {
+		if cfg.Name != "" {
+			vmName = cfg.Name
+		}
+		qgaEnabled = cfg.Options.GuestAgent.Enabled
 	}
 	m.mu.RUnlock()
+	if qgaEnabled {
+		go func() {
+			_ = QGASetTime(context.Background(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"))
+		}()
+	}
 	m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Resumed virtual machine %q.", vmName))
 	return nil
 }
@@ -1913,13 +2223,17 @@ func (m *Manager) syncRuntimeFirmwareState(vmUUID string) {
 	if strings.EqualFold(cfg.Hardware.BIOS, "ovmf") || cfg.Hardware.EFIDisk != nil {
 		runEFIVars := filepath.Join(runDir, "efivars.fd")
 		if fi, err := os.Stat(runEFIVars); err == nil && fi.Size() > 0 {
-			_ = copyFileAtomic(runEFIVars, filepath.Join(vmDir, "efivars.fd"))
+			if cerr := copyFileAtomic(runEFIVars, filepath.Join(vmDir, "efivars.fd")); cerr != nil {
+				m.logOperationLine(vmUUID, "SYSTEM", "WARN", fmt.Sprintf("failed to sync efivars.fd: %v", cerr))
+			}
 		}
 	}
 	if cfg.Hardware.TPM != nil {
 		runTPMDir := filepath.Join(runDir, "tpm")
 		if fi, err := os.Stat(runTPMDir); err == nil && fi.IsDir() {
-			_ = syncDirAtomicNoLock(runTPMDir, filepath.Join(vmDir, "tpm"))
+			if serr := syncDirAtomicNoLock(runTPMDir, filepath.Join(vmDir, "tpm")); serr != nil {
+				m.logOperationLine(vmUUID, "SYSTEM", "WARN", fmt.Sprintf("failed to sync TPM state: %v", serr))
+			}
 		}
 	}
 }
@@ -2126,14 +2440,156 @@ func readTapBytes(tap string) (rx, tx uint64) {
 
 // ListVMs returns all VMs visible to actor (admins see all; non-admins see permitted VMs).
 func (m *Manager) ListVMs(username string, isAdmin bool, groups []string) []VMStatusView {
+	type diskPathRef struct {
+		disk VMDisk
+		path string
+	}
 	m.mu.RLock()
 	list := make([]*VMConfig, 0, len(m.vms))
+	diskRefsByUUID := make(map[string][]diskPathRef, len(m.vms))
 	for _, v := range m.vms {
 		if isAdmin || userHasVMAccess(v, username, groups) {
-			list = append(list, cloneVMConfig(v))
+			cp := cloneVMConfig(v)
+			list = append(list, cp)
+			if len(cp.Hardware.Disks) > 0 {
+				refs := make([]diskPathRef, 0, len(cp.Hardware.Disks))
+				for _, d := range cp.Hardware.Disks {
+					dp, _ := m.resolveDiskHostPathLocked(cp, d)
+					refs = append(refs, diskPathRef{disk: d, path: dp})
+				}
+				diskRefsByUUID[cp.UUID] = refs
+			}
 		}
 	}
+	datastoresSnap := cloneDatastoresMap(m.datastores)
 	m.mu.RUnlock()
+
+	mountsRawBytes, _ := os.ReadFile("/proc/mounts")
+	mountsRaw := string(mountsRawBytes)
+	mountOptsByPath := make(map[string]struct {
+		fsType   string
+		readOnly bool
+	})
+	for _, line := range strings.Split(mountsRaw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		mp := filepath.Clean(fields[1])
+		ro := false
+		for _, opt := range strings.Split(fields[3], ",") {
+			if opt == "ro" {
+				ro = true
+				break
+			}
+		}
+		// Keep last/btrfs entry if multiple
+		prev, exists := mountOptsByPath[mp]
+		if !exists || fields[2] == "btrfs" || prev.fsType != "btrfs" {
+			mountOptsByPath[mp] = struct {
+				fsType   string
+				readOnly bool
+			}{fsType: fields[2], readOnly: ro}
+		}
+	}
+
+	checkDS := func(dsID string) (bool, bool, string) {
+		if dsID == "" {
+			return false, false, ""
+		}
+		ds := datastoresSnap[dsID]
+		if ds == nil {
+			return true, false, fmt.Sprintf("Datastore %q is missing", dsID)
+		}
+		if ds.Type == "pbs" {
+			return false, false, ""
+		}
+		if ds.Path != "" {
+			if volID := storage.ExtractManagedVolumeID(ds.Path); volID != "" {
+				mp := filepath.Join("/mnt/volumes", volID)
+				mo, mounted := mountOptsByPath[mp]
+				if !mounted || mo.fsType != "btrfs" {
+					return true, false, fmt.Sprintf("Storage %q backing volume is crashed or unmounted", ds.Name)
+				}
+				if mo.readOnly {
+					return true, true, fmt.Sprintf("Storage %q backing volume is read-only (I/O error)", ds.Name)
+				}
+			} else if ds.Type == "nfs" && ds.Mounted {
+				if mo, mounted := mountOptsByPath[filepath.Clean(ds.Path)]; mounted && mo.readOnly {
+					return true, true, fmt.Sprintf("NFS storage %q is mounted read-only", ds.Name)
+				}
+			}
+		}
+		if ds.Status == "crashed" || ds.Status == "missing" || ds.Status == "read_only" {
+			msg := ds.StatusReason
+			if msg == "" {
+				msg = fmt.Sprintf("Storage %q is %s", ds.Name, ds.Status)
+			}
+			return true, ds.ReadOnly || ds.Status == "read_only", msg
+		}
+		return false, false, ""
+	}
+
+	storageStatusByUUID := make(map[string]struct {
+		broken   bool
+		readOnly bool
+		err      string
+	}, len(list))
+	for _, cp := range list {
+		if b, ro, msg := checkDS(cp.StorageID); b {
+			storageStatusByUUID[cp.UUID] = struct {
+				broken   bool
+				readOnly bool
+				err      string
+			}{broken: b, readOnly: ro, err: msg}
+			continue
+		}
+		for _, ref := range diskRefsByUUID[cp.UUID] {
+			d := ref.disk
+			if d.StorageID != "" && d.StorageID != cp.StorageID {
+				if b, ro, msg := checkDS(d.StorageID); b {
+					storageStatusByUUID[cp.UUID] = struct {
+						broken   bool
+						readOnly bool
+						err      string
+					}{broken: b, readOnly: ro, err: msg}
+					break
+				}
+			}
+			if d.CustomPath != "" {
+				if volID := storage.ExtractManagedVolumeID(d.CustomPath); volID != "" {
+					mp := filepath.Join("/mnt/volumes", volID)
+					mo, mounted := mountOptsByPath[mp]
+					if !mounted || mo.fsType != "btrfs" {
+						storageStatusByUUID[cp.UUID] = struct {
+							broken   bool
+							readOnly bool
+							err      string
+						}{broken: true, err: fmt.Sprintf("Disk %s backing volume is crashed or unmounted", d.ID)}
+						break
+					}
+					if mo.readOnly {
+						storageStatusByUUID[cp.UUID] = struct {
+							broken   bool
+							readOnly bool
+							err      string
+						}{broken: true, readOnly: true, err: fmt.Sprintf("Disk %s backing volume is read-only (I/O error)", d.ID)}
+						break
+					}
+				}
+			}
+			if cp.Lock != "restore" && cp.Lock != "creating" && ref.path != "" && strings.HasPrefix(filepath.Clean(ref.path), "/mnt/volumes/") {
+				if _, statErr := os.Stat(ref.path); errors.Is(statErr, os.ErrNotExist) {
+					storageStatusByUUID[cp.UUID] = struct {
+						broken   bool
+						readOnly bool
+						err      string
+					}{broken: true, err: fmt.Sprintf("Virtual disk %s file is missing (%s) — backing storage was lost or recreated", d.ID, ref.path)}
+					break
+				}
+			}
+		}
+	}
 
 	sort.Slice(list, func(i, j int) bool {
 		ni := strings.ToLower(list[i].Name)
@@ -2185,6 +2641,11 @@ func (m *Manager) ListVMs(username string, isAdmin bool, groups []string) []VMSt
 			sv.UptimeSec = int64(time.Since(rs.StartedAt).Seconds())
 		}
 		sv.ActiveLock, sv.Status = m.effectiveVMLockAndStatus(cfg, powerStatus)
+		if st, ok := storageStatusByUUID[cfg.UUID]; ok && st.broken {
+			sv.StorageBroken = st.broken
+			sv.StorageReadOnly = st.readOnly
+			sv.StorageError = st.err
+		}
 		out = append(out, sv)
 	}
 	m.runMu.RUnlock()
@@ -2316,13 +2777,17 @@ func applyVMCgroupCPULimits(vmUUID string, pid int, cpuUnits int, cpuLimit float
 	if cpuUnits > 0 {
 		// Proxmox CPU units default=100 (1..10000), cgroup2 cpu.weight default=100 (1..10000)
 		w := max(1, min(10000, cpuUnits))
-		_ = os.WriteFile(filepath.Join(vmDir, "cpu.weight"), []byte(strconv.Itoa(w)), 0o644)
+		if err := os.WriteFile(filepath.Join(vmDir, "cpu.weight"), []byte(strconv.Itoa(w)), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "puqnas-vm: cgroup cpu.weight write failed for vm %s pid %d: %v\n", vmUUID, pid, err)
+		}
 	}
 	if cpuLimit > 0 {
 		quota := int64(cpuLimit * 100000)
 		if quota < 1000 {
 			quota = 1000
 		}
-		_ = os.WriteFile(filepath.Join(vmDir, "cpu.max"), []byte(fmt.Sprintf("%d 100000", quota)), 0o644)
+		if err := os.WriteFile(filepath.Join(vmDir, "cpu.max"), []byte(fmt.Sprintf("%d 100000", quota)), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "puqnas-vm: cgroup cpu.max write failed for vm %s pid %d: %v\n", vmUUID, pid, err)
+		}
 	}
 }

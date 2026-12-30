@@ -133,6 +133,7 @@ func TestAuthLoginAutoBlock429AndAdminUnblock(t *testing.T) {
 	// Existing admin session unblocks its own IP via ?self=1.
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/system/security/autoblock/entries?self=1", nil)
 	delReq.RemoteAddr = "10.99.0.5:12347"
+	delReq.Header.Set("Origin", "http://"+delReq.Host)
 	delReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminTok})
 	delRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(delRec, delReq)

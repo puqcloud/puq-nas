@@ -298,8 +298,21 @@ func (m *Manager) StartImportJob(ctx context.Context, req ImportVMRequest, actor
 		vmDir, _ := m.resolveVMDirLocked(created)
 		m.mu.RUnlock()
 		disksDir := filepath.Join(vmDir, "disks")
-		_ = os.MkdirAll(disksDir, 0o755)
+		_ = os.MkdirAll(disksDir, 0o750)
 		_ = storage.EnsureNOCOWDir(disksDir)
+
+		var srcStat os.FileInfo
+		if s, serr := os.Stat(insp.FilePath); serr == nil {
+			srcStat = s
+		}
+		if srcStat != nil {
+			if ferr := checkPathFreeSpace(disksDir, uint64(srcStat.Size())); ferr != nil {
+				_ = m.DeleteVM(created.UUID, true, actor)
+				m.finishOperation(op.ID, "failed", "", ferr.Error())
+				m.failJob(job.ID, ferr.Error())
+				return
+			}
+		}
 
 		switch insp.Method {
 		case "vma":
@@ -324,7 +337,13 @@ func (m *Manager) StartImportJob(ctx context.Context, req ImportVMRequest, actor
 				diskUUID, fileName := newUniqueDiskFileName(diskFmt)
 				dstPath := filepath.Join(disksDir, fileName)
 				if diskFmt == "raw" {
-					_ = os.Rename(dev.OutPath, dstPath)
+					if rerr := os.Rename(dev.OutPath, dstPath); rerr != nil {
+						_ = os.RemoveAll(tmpRaw)
+						_ = m.DeleteVM(created.UUID, true, actor)
+						m.finishOperation(op.ID, "failed", "", rerr.Error())
+						m.failJob(job.ID, rerr.Error())
+						return
+					}
 				} else {
 					m.updateJobProgress(job.ID, 75, fmt.Sprintf("Converting %s to qcow2...", dev.Name))
 					if out, convErr := exec.Command("qemu-img", "convert", "-f", "raw", "-O", "qcow2", dev.OutPath, dstPath).CombinedOutput(); convErr != nil {

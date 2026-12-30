@@ -263,9 +263,18 @@ func discoverDisks(sysBlockDir string, byPathDir string) []DiskInfo {
 		}
 
 		blockDir := filepath.Join(sysBlockDir, name)
+		devState := strings.ToLower(readTrimmedFile(filepath.Join(blockDir, "device", "state")))
+		if devState == "offline" || devState == "transport-offline" || devState == "deleted" {
+			continue
+		}
 		sectors, err := readUint64File(filepath.Join(blockDir, "size"))
 		if err != nil || sectors == 0 {
 			continue
+		}
+		if sysBlockDir == "/sys/block" {
+			if _, statErr := os.Stat(filepath.Join("/dev", name)); statErr != nil {
+				continue
+			}
 		}
 
 		roVal, _ := readUint64File(filepath.Join(blockDir, "ro"))

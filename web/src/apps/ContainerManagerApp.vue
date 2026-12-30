@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   LayoutDashboard, FolderKanban, Box, HardDrive, Layers, Globe, Network, ScrollText,
-  Settings, Play, Square, RotateCw, Trash2, Plus, Terminal, Download, Upload,
+  Settings, History, Play, Square, RotateCw, Trash2, Plus, Terminal, Download, Upload,
   ExternalLink, Search, AlertTriangle, RefreshCw, X, ChevronDown, ChevronRight,
   Archive, Scissors, FolderInput, CheckCircle2, Copy, Check,
   Activity, Cpu, MemoryStick, HeartPulse, Pause, Clock, Eye, EyeOff,
@@ -18,6 +18,16 @@ import ImportProjectModal from '../components/container-manager/ImportProjectMod
 import ContainerStatusBadge from '../components/container-manager/ContainerStatusBadge.vue'
 import ContainerSortHeader from '../components/container-manager/ContainerSortHeader.vue'
 import OverviewPanel from '../components/container-manager/OverviewPanel.vue'
+import CMStoragePanel, { type CMStoragePoolItem } from '../components/container-manager/CMStoragePanel.vue'
+import CMStorageModal from '../components/container-manager/CMStorageModal.vue'
+import CMStorageInspectModal from '../components/container-manager/CMStorageInspectModal.vue'
+import CMBackupPanel, { type CMBackupItem, type CMBackupJobItem } from '../components/container-manager/CMBackupPanel.vue'
+import CMBackupModal from '../components/container-manager/CMBackupModal.vue'
+import CMRestoreModal from '../components/container-manager/CMRestoreModal.vue'
+import CMBackupJobModal from '../components/container-manager/CMBackupJobModal.vue'
+import CMDeleteProjectModal from '../components/container-manager/CMDeleteProjectModal.vue'
+import CMRelocateModal from '../components/container-manager/CMRelocateModal.vue'
+import CMNetworkModal from '../components/container-manager/CMNetworkModal.vue'
 import { pushSuccess } from '../desktop/useToastStore'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
@@ -26,7 +36,7 @@ import { useDockerTaskStore, type DockerTaskFilterTab } from '../desktop/useDock
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
 import type { CMTaskItem } from '../desktop/types'
 
-type NavSection = 'overview' | 'project' | 'container' | 'quota-volumes' | 'image' | 'registry' | 'network' | 'log'
+type NavSection = 'overview' | 'project' | 'container' | 'quota-volumes' | 'storage' | 'backup' | 'image' | 'registry' | 'network' | 'settings' | 'log'
 type CopiedLogTarget = '' | 'project-selected' | 'project-visible' | 'project-full' | 'container-selected' | 'container-visible' | 'container-full' | 'audit'
 
 const props = defineProps<{
@@ -350,6 +360,7 @@ const showCreateProject = ref(false)
 const createProjMode = ref<'visual' | 'yaml' | 'existing'>('visual')
 const createProjName = ref('')
 const createProjPathMode = ref<'default' | 'share'>('default')
+const createProjStorageId = ref('')
 const createProjCustomPath = ref('')
 const createProjAutoDirs = ref(true)
 const createProjStartNow = ref(true)
@@ -370,8 +381,8 @@ function isTaskActive(t: CMTaskItem): boolean {
   return t.status === 'running' || t.status === 'queued'
 }
 
-function runningOpForProject(projectId: string): CMTaskItem | null {
-  return dockerTaskStore.tasks.value.find((o) => o.kind === 'compose' && o.project_id === projectId && isTaskActive(o)) || null
+function runningOpForProject(projectId: string, projectName?: string): CMTaskItem | null {
+  return dockerTaskStore.getProjectActiveOp(projectId, projectName)
 }
 
 function runningOpForContainer(c: { id?: string; name?: string; short_id?: string }): CMTaskItem | null {
@@ -385,13 +396,16 @@ function runningOpForContainer(c: { id?: string; name?: string; short_id?: strin
   )
 }
 
-function runningOpForVDisk(v: { id: string; name: string }): CMTaskItem | null {
+function runningOpForVDisk(v: { id: string; name: string; project_id?: string; project_name?: string }): CMTaskItem | null {
   return (
     dockerTaskStore.tasks.value.find(
       (o) =>
-        o.kind.startsWith('vdisk_') &&
         isTaskActive(o) &&
-        (o.target === v.id || o.target === v.name || (o.kind === 'vdisk_trim' && o.target === 'all')),
+        ((o.kind.startsWith('vdisk_') &&
+          (o.target === v.id || o.target === v.name || (o.kind === 'vdisk_trim' && o.target === 'all'))) ||
+          ((o.kind === 'project_relocate' && o.action === 'relocate_all') || o.kind === 'project_delete') &&
+            ((v.project_id && o.project_id === v.project_id) ||
+              (v.project_name && o.project_name?.toLowerCase() === v.project_name.toLowerCase()))),
     ) || null
   )
 }
@@ -405,13 +419,85 @@ const isImagePruneRunning = computed(() =>
 )
 
 function runningPullForImage(imageRef?: string): CMTaskItem | null {
-  const clean = (imageRef || '').trim()
+  const clean = (imageRef || '').trim().toLowerCase()
+  const norm = clean.includes(':') ? clean : clean ? `${clean}:latest` : ''
   return (
-    dockerTaskStore.tasks.value.find(
-      (o) => o.kind === 'image_pull' && isTaskActive(o) && (!clean || o.target === clean),
-    ) || null
+    dockerTaskStore.tasks.value.find((o) => {
+      if (o.kind !== 'image_pull' || !isTaskActive(o)) return false
+      if (!norm) return true
+      const tgt = (o.target || '').trim().toLowerCase()
+      const tgtNorm = tgt.includes(':') ? tgt : `${tgt}:latest`
+      return tgtNorm === norm || tgtNorm === `library/${norm}` || `library/${tgtNorm}` === norm
+    }) || null
   )
 }
+
+const visibleProjects = computed(() =>
+  projects.value.filter(
+    (p) => !dockerTaskStore.isTargetRecentlyDeleted(p.id) && !dockerTaskStore.isTargetRecentlyDeleted(p.name),
+  ),
+)
+
+const incomingProjects = computed(() => {
+  const existing = new Set<string>()
+  for (const p of visibleProjects.value) {
+    if (p.id) existing.add(p.id)
+    if (p.name) existing.add(p.name.toLowerCase())
+  }
+  return dockerTaskStore.activeTasks.value.filter((op) => {
+    if (op.kind !== 'project_create' && op.kind !== 'project_import' && op.kind !== 'project_restore') return false
+    if (op.project_id && existing.has(op.project_id)) return false
+    const n = (op.project_name || '').trim().toLowerCase()
+    if (n && existing.has(n)) return false
+    return true
+  })
+})
+
+const visibleQuotaVolumes = computed(() =>
+  quotaVolumes.value.filter((v) => !dockerTaskStore.isTargetRecentlyDeleted(v.id)),
+)
+
+const incomingQuotaVolumes = computed(() => {
+  const existingNames = new Set(visibleQuotaVolumes.value.map((v) => v.name.toLowerCase()))
+  return dockerTaskStore.activeTasks.value.filter((op) => {
+    if (op.kind !== 'vdisk_create' && op.kind !== 'vdisk_import') return false
+    const t = (op.target || '').trim().toLowerCase()
+    return !t || !existingNames.has(t)
+  })
+})
+
+const visibleImages = computed(() =>
+  images.value.filter((im) => !dockerTaskStore.isTargetRecentlyDeleted(im.id)),
+)
+
+const incomingImageTasks = computed(() => {
+  const existingTags = new Set<string>()
+  for (const im of visibleImages.value) {
+    if (im.repository && im.tag && im.repository !== '<none>') {
+      existingTags.add(`${im.repository}:${im.tag}`.toLowerCase())
+    }
+  }
+  return dockerTaskStore.activeTasks.value.filter((op) => {
+    if (op.kind === 'image_import') return true
+    if (op.kind !== 'image_pull') return false
+    const raw = (op.target || '').trim().toLowerCase()
+    const norm = raw.includes(':') ? raw : `${raw}:latest`
+    return !existingTags.has(norm) && !existingTags.has(norm.replace(/^library\//, ''))
+  })
+})
+
+const visibleNetworks = computed(() =>
+  networks.value.filter(
+    (n) => !dockerTaskStore.isTargetRecentlyDeleted(n.id) && !dockerTaskStore.isTargetRecentlyDeleted(n.name),
+  ),
+)
+
+const incomingNetworks = computed(() => {
+  const existingNames = new Set(visibleNetworks.value.map((n) => n.name.toLowerCase()))
+  return dockerTaskStore.activeTasks.value.filter(
+    (op) => op.kind === 'network_create' && op.target && !existingNames.has(op.target.toLowerCase()),
+  )
+})
 
 const projectLogsLoading = ref(false)
 const containerStatsLoading = ref(false)
@@ -567,9 +653,21 @@ function toggleContainerSort(target: 'containers' | 'project', key: ContainerSor
   refObj.value = { key, dir: textKeys.includes(key) ? 'asc' : 'desc' }
 }
 
-const sortedContainers = computed(() => sortContainerList(containers.value, containerSort.value))
+const sortedContainers = computed(() =>
+  sortContainerList(
+    containers.value.filter(
+      (c) => !dockerTaskStore.isTargetRecentlyDeleted(c.id) && !dockerTaskStore.isTargetRecentlyDeleted(c.name),
+    ),
+    containerSort.value,
+  ),
+)
 const sortedProjectContainers = computed(() =>
-  sortContainerList(selectedProject.value?.containers || [], projectContainerSort.value),
+  sortContainerList(
+    (selectedProject.value?.containers || []).filter(
+      (c: any) => !dockerTaskStore.isTargetRecentlyDeleted(c.id) && !dockerTaskStore.isTargetRecentlyDeleted(c.name),
+    ),
+    projectContainerSort.value,
+  ),
 )
 
 function applyLiveStats(rows: ContainerLiveStats[]) {
@@ -909,10 +1007,60 @@ const deleteProjectModal = ref<{
   open: boolean
   project: { id: string; name: string } | null
   deleteFiles: boolean
-  vdisks: any[]
-  deleteVDiskIds: string[]
-  busy: boolean
-}>({ open: false, project: null, deleteFiles: false, vdisks: [], deleteVDiskIds: [], busy: false })
+}>({ open: false, project: null, deleteFiles: false })
+
+// Storage Pools & Backups
+const cmStorages = ref<CMStoragePoolItem[]>([])
+const cmStoragesLoading = ref(false)
+const storageModal = ref<{ open: boolean; pool: CMStoragePoolItem | null }>({ open: false, pool: null })
+const storageInspectModal = ref<{ open: boolean; pool: CMStoragePoolItem | null }>({ open: false, pool: null })
+const cmBackups = ref<CMBackupItem[]>([])
+const cmBackupJobs = ref<CMBackupJobItem[]>([])
+const cmBackupsLoading = ref(false)
+const backupModal = ref<{ open: boolean; projectId?: string }>({ open: false })
+const restoreModal = ref<{ open: boolean; backup: CMBackupItem | null }>({ open: false, backup: null })
+const backupJobModal = ref<{ open: boolean; job: CMBackupJobItem | null }>({ open: false, job: null })
+const relocateModal = ref<{ open: boolean; project: any | null }>({ open: false, project: null })
+const moveBackupModal = ref<{ open: boolean; backupUri: string; sourcePoolId: string; targetPoolId: string; deleteSource: boolean; busy: boolean }>({
+  open: false,
+  backupUri: '',
+  sourcePoolId: '',
+  targetPoolId: '',
+  deleteSource: true,
+  busy: false,
+})
+
+function openMoveCMBackupModal(backupUri: string, sourcePoolId: string) {
+  const target = cmStorages.value.find(
+    (s) => s.online && s.type !== 'pbs' && s.id !== sourcePoolId && s.content_types?.includes('backup'),
+  )
+  moveBackupModal.value = {
+    open: true,
+    backupUri,
+    sourcePoolId,
+    targetPoolId: target?.id || '',
+    deleteSource: true,
+    busy: false,
+  }
+}
+
+async function submitMoveCMBackup() {
+  if (!moveBackupModal.value.backupUri || !moveBackupModal.value.targetPoolId || moveBackupModal.value.busy) return
+  moveBackupModal.value.busy = true
+  try {
+    await dockerTaskStore.enqueueAsyncPost('/api/v1/docker/backups/move', {
+      backup_uri: moveBackupModal.value.backupUri,
+      target_storage_id: moveBackupModal.value.targetPoolId,
+      delete_source: moveBackupModal.value.deleteSource,
+    })
+    moveBackupModal.value.open = false
+    setTaskQueuedBanner('Backup transfer started in task queue.', 'backups')
+  } catch (e: unknown) {
+    bannerError.value = e instanceof Error ? e.message : 'Failed to start backup move'
+  } finally {
+    moveBackupModal.value.busy = false
+  }
+}
 
 // Images & Prune Schedule
 const images = ref<any[]>([])
@@ -951,8 +1099,16 @@ const cmLogs = ref<any[]>([])
 const logLevelFilter = ref('')
 const logProjectFilter = ref('')
 const logSearch = ref('')
-const showSettingsModal = ref(false)
-const cmSettings = ref({ default_log_driver: 'json-file', default_log_max_size: '50m', default_log_max_file: '3', tmpfs_limit_mb: 256, warn_threshold_pct: 85, crit_threshold_pct: 95 })
+const cmSettings = ref({
+  default_log_driver: 'json-file',
+  default_log_max_size: '50m',
+  default_log_max_file: '3',
+  tmpfs_limit_mb: 256,
+  warn_threshold_pct: 85,
+  crit_threshold_pct: 95,
+  max_concurrent_migrations: 2,
+  max_concurrent_backups: 2,
+})
 
 let pollTimer: number | null = null
 
@@ -961,9 +1117,12 @@ const navItems: Array<{ id: NavSection; label: string; icon: any }> = [
   { id: 'project', label: 'Project', icon: FolderKanban },
   { id: 'container', label: 'Container', icon: Box },
   { id: 'quota-volumes', label: 'Quota Volumes', icon: HardDrive },
+  { id: 'storage', label: 'Storage', icon: Database },
+  { id: 'backup', label: 'Backup', icon: Archive },
   { id: 'image', label: 'Image', icon: Layers },
   { id: 'registry', label: 'Registry', icon: Globe },
   { id: 'network', label: 'Network', icon: Network },
+  { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'log', label: 'Log', icon: ScrollText },
 ]
 
@@ -1595,6 +1754,127 @@ async function loadNetworks() {
   networks.value = data.networks || []
 }
 
+async function loadCMStorages() {
+  cmStoragesLoading.value = true
+  try {
+    const data = await apiJson<{ storages: CMStoragePoolItem[] }>('/api/v1/docker/storages')
+    cmStorages.value = data.storages || []
+    if (!createProjStorageId.value) {
+      createProjStorageId.value = cmStorages.value.find((s) => s.is_default)?.id || cmStorages.value[0]?.id || ''
+    }
+  } finally {
+    cmStoragesLoading.value = false
+  }
+}
+
+async function loadCMBackups() {
+  cmBackupsLoading.value = true
+  try {
+    const data = await apiJson<{ backups: CMBackupItem[] }>('/api/v1/docker/backups')
+    cmBackups.value = data.backups || []
+  } finally {
+    cmBackupsLoading.value = false
+  }
+}
+
+async function loadCMBackupJobs() {
+  const data = await apiJson<{ jobs: CMBackupJobItem[] }>('/api/v1/docker/backup-jobs')
+  cmBackupJobs.value = data.jobs || []
+}
+
+async function refreshCMBackupsAndJobs() {
+  await Promise.all([loadCMBackups(), loadCMBackupJobs()])
+}
+
+async function setDefaultStoragePool(pool: CMStoragePoolItem) {
+  bannerError.value = ''
+  try {
+    await apiJson(`/api/v1/docker/storages/${encodeURIComponent(pool.id)}/default`, { method: 'POST' })
+    setSimpleSuccess(`Default Container Storage set to ${pool.name}.`)
+    await loadCMStorages()
+  } catch (e: unknown) {
+    bannerError.value = e instanceof Error ? e.message : 'Failed to set default storage pool'
+  }
+}
+
+function requestRemoveStoragePool(pool: CMStoragePoolItem) {
+  const broken = pool.status === 'crashed' || pool.status === 'missing' || pool.status === 'read_only'
+  openConfirmModal({
+    title: `${broken ? 'Force Remove' : 'Remove'} Storage Pool: ${pool.name}`,
+    message: broken
+      ? `Storage pool "${pool.name}" is ${pool.status}. Force remove it and detach orphaned references from Container Manager?`
+      : 'Unregisters this storage pool from Container Manager (files on disk or remote share are not deleted).',
+    confirmLabel: broken ? 'Force Remove Pool' : 'Remove Pool',
+    onConfirm: async () => {
+      await apiJson(`/api/v1/docker/storages/${encodeURIComponent(pool.id)}${broken ? '?force=1' : ''}`, { method: 'DELETE' })
+      await loadCMStorages()
+      setSimpleSuccess(`Storage pool ${pool.name} removed.`)
+    },
+  })
+}
+
+async function toggleBackupProtect(bkp: CMBackupItem) {
+  bannerError.value = ''
+  try {
+    await apiJson('/api/v1/docker/backups/meta', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backup_uri: bkp.backup_uri, protected: !bkp.protected }),
+    })
+    await loadCMBackups()
+    setSimpleSuccess(bkp.protected ? 'Backup protection removed.' : 'Backup protected.')
+  } catch (e: unknown) {
+    bannerError.value = e instanceof Error ? e.message : 'Failed to update backup metadata'
+  }
+}
+
+function requestDeleteBackup(bkp: CMBackupItem) {
+  openConfirmModal({
+    title: `Delete Backup: ${bkp.project_name}`,
+    message: `Delete backup archive from ${bkp.storage_name}?`,
+    confirmLabel: 'Delete Backup',
+    onConfirm: async () => {
+      await dockerTaskStore.enqueueAsyncDelete(`/api/v1/docker/backups?backup_uri=${encodeURIComponent(bkp.backup_uri)}`)
+      setTaskQueuedBanner(`Deleting backup ${bkp.project_name}...`, 'backups')
+    },
+  })
+}
+
+async function runBackupJobNow(job: CMBackupJobItem) {
+  bannerError.value = ''
+  try {
+    await dockerTaskStore.enqueueAsyncPost(`/api/v1/docker/backup-jobs/${encodeURIComponent(job.id)}/run`)
+    setTaskQueuedBanner(`Backup job ${job.name} started.`, 'backups')
+    void loadCMBackupJobs()
+  } catch (e: unknown) {
+    bannerError.value = e instanceof Error ? e.message : 'Failed to run backup job'
+  }
+}
+
+async function cancelBackupJobRun(job: CMBackupJobItem) {
+  if (!job.active_op_id) return
+  try {
+    await dockerTaskStore.cancelTask(job.active_op_id)
+    setSimpleSuccess(`Cancellation requested for ${job.name}.`)
+    void loadCMBackupJobs()
+  } catch (e: unknown) {
+    bannerError.value = e instanceof Error ? e.message : 'Failed to cancel backup job'
+  }
+}
+
+function requestDeleteBackupJob(job: CMBackupJobItem) {
+  openConfirmModal({
+    title: `Delete Backup Schedule: ${job.name}`,
+    message: 'Delete this scheduled backup job? Existing backup archives are kept.',
+    confirmLabel: 'Delete Schedule',
+    onConfirm: async () => {
+      await apiJson(`/api/v1/docker/backup-jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' })
+      await loadCMBackupJobs()
+      setSimpleSuccess(`Backup schedule ${job.name} deleted.`)
+    },
+  })
+}
+
 async function loadLogs() {
   const data = await apiJson<{ logs: any[] }>('/api/v1/docker/logs')
   cmLogs.value = data.logs || []
@@ -1633,7 +1913,13 @@ async function refreshActive(silent = false) {
         }
         break
       case 'quota-volumes':
-        await loadQuotaVolumes()
+        await Promise.all([loadQuotaVolumes(), loadCMStorages()])
+        break
+      case 'storage':
+        await loadCMStorages()
+        break
+      case 'backup':
+        await Promise.all([loadCMStorages(), loadProjects(), loadCMBackups(), loadCMBackupJobs()])
         break
       case 'image':
         await loadImages()
@@ -1646,6 +1932,15 @@ async function refreshActive(silent = false) {
         break
       case 'network':
         await loadNetworks()
+        break
+      case 'settings':
+        const loadedSettings = await apiJson<any>('/api/v1/docker/settings')
+        cmSettings.value = {
+          ...cmSettings.value,
+          ...loadedSettings,
+          max_concurrent_migrations: Math.max(1, Math.min(16, Number(loadedSettings?.max_concurrent_migrations) || 2)),
+          max_concurrent_backups: Math.max(1, Math.min(16, Number(loadedSettings?.max_concurrent_backups) || 2)),
+        }
         break
       case 'log':
         await loadLogs()
@@ -1669,6 +1964,7 @@ async function submitCreateProject() {
       const payload: any = {
         name: createProjName.value.trim(),
         path_mode: createProjMode.value === 'existing' ? 'existing' : createProjPathMode.value,
+        storage_id: createProjPathMode.value === 'default' ? createProjStorageId.value : '',
         custom_path: createProjCustomPath.value.trim(),
         auto_create_dirs: createProjAutoDirs.value,
         start_now: false,
@@ -1679,19 +1975,11 @@ async function submitCreateProject() {
         payload.compose_yaml = createProjYAML.value
         payload.env_text = createProjEnv.value
       }
-      const created = await apiJson<any>('/api/v1/docker/projects', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
+      payload.start_now = createProjStartNow.value
+      await dockerTaskStore.enqueueAsyncPost('/api/v1/docker/projects', payload)
       showCreateProject.value = false
       createProjName.value = ''
-      await loadProjects()
-      if (createProjStartNow.value && created?.project?.id) {
-        await runProjectActionSSE(created.project.id, created.project.name, 'up')
-      } else {
-        setSimpleSuccess(`Project ${created?.project?.name || ''} created.`)
-      }
+      setTaskQueuedBanner(`Creating project ${payload.name}...`, 'projects')
     } catch (e: unknown) {
       createProjectError.value = e instanceof Error ? e.message : 'Failed to create project'
     }
@@ -1792,51 +2080,12 @@ async function saveProjectConfig(fromVisual: boolean, redeploy: boolean) {
   })
 }
 
-async function openDeleteProjectModal(proj: { id: string; name: string }, defaultDeleteFiles = false) {
+function openDeleteProjectModal(proj: { id: string; name: string }, defaultDeleteFiles = false) {
   deleteProjectError.value = ''
-  await withBusy(`proj-del-open:${proj.id}`, async () => {
-    let matchingVDisks: any[] = []
-    try {
-      const data = await apiJson<{ volumes: any[] }>('/api/v1/docker/volumes/quota')
-      matchingVDisks = (data.volumes || []).filter((v) =>
-        v.project_name === proj.name
-        || v.project_id === proj.id
-        || (v.attached_containers || []).some((ac: any) => ac.project === proj.name || ac.project_id === proj.id),
-      )
-    } catch {
-      matchingVDisks = []
-    }
-    deleteProjectModal.value = {
-      open: true,
-      project: { id: proj.id, name: proj.name },
-      deleteFiles: defaultDeleteFiles,
-      vdisks: matchingVDisks,
-      deleteVDiskIds: [],
-      busy: false,
-    }
-  })
-}
-
-async function confirmDeleteProject() {
-  const proj = deleteProjectModal.value.project
-  if (!proj) return
-  deleteProjectModal.value.busy = true
-  deleteProjectError.value = ''
-  try {
-    const qs = new URLSearchParams({ delete_files: String(deleteProjectModal.value.deleteFiles) })
-    if (deleteProjectModal.value.deleteVDiskIds.length > 0) {
-      qs.set('delete_vdisks', deleteProjectModal.value.deleteVDiskIds.join(','))
-    }
-    await apiJson(`/api/v1/docker/projects/${encodeURIComponent(proj.id)}?${qs.toString()}`, { method: 'DELETE' })
-    projects.value = projects.value.filter((p) => p.id !== proj.id)
-    deleteProjectModal.value.open = false
-    if (selectedProject.value?.project?.id === proj.id) selectedProject.value = null
-    setSimpleSuccess(`Project ${proj.name} deleted.`)
-    void loadProjects()
-  } catch (e: unknown) {
-    deleteProjectError.value = e instanceof Error ? e.message : 'Failed to delete project'
-  } finally {
-    deleteProjectModal.value.busy = false
+  deleteProjectModal.value = {
+    open: true,
+    project: { id: proj.id, name: proj.name },
+    deleteFiles: defaultDeleteFiles,
   }
 }
 
@@ -1922,11 +2171,8 @@ function requestDeleteImage(im: any) {
     message: 'Are you sure you want to remove this Docker image from local storage?',
     confirmLabel: 'Delete Image',
     onConfirm: async () => {
-      await withBusy(`img-del:${im.id}`, async () => {
-        await apiJson(`/api/v1/docker/images/${encodeURIComponent(im.id)}?force=1`, { method: 'DELETE' })
-        await loadImages()
-        setSimpleSuccess(`Image ${im.repository}:${im.tag} deleted.`)
-      })
+      await dockerTaskStore.enqueueAsyncDelete(`/api/v1/docker/images/${encodeURIComponent(im.id)}?force=1&async=1`)
+      setTaskQueuedBanner(`Deleting image ${im.repository}:${im.tag}...`, 'images')
     },
   })
 }
@@ -1990,15 +2236,10 @@ async function createNetwork() {
   createNetworkError.value = ''
   await withBusy('net-create', async () => {
     try {
-      await apiJson('/api/v1/docker/networks', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(netForm.value),
-      })
+      await dockerTaskStore.enqueueAsyncPost('/api/v1/docker/networks', netForm.value)
       showCreateNetwork.value = false
       netForm.value = { name: '', driver: 'bridge', subnet: '', ip_range: '', gateway: '', enable_ipv6: false, internal: false, disable_masquerade: false }
-      await loadNetworks()
-      setSimpleSuccess('Docker network created.')
+      setTaskQueuedBanner('Creating Docker network...', 'projects')
     } catch (e: unknown) {
       createNetworkError.value = e instanceof Error ? e.message : 'Failed to create network'
     }
@@ -2011,11 +2252,8 @@ function requestDeleteNetwork(n: any) {
     message: 'Containers attached to this network will be disconnected. Delete this Docker network?',
     confirmLabel: 'Delete Network',
     onConfirm: async () => {
-      await withBusy(`net-del:${n.id}`, async () => {
-        await apiJson(`/api/v1/docker/networks/${encodeURIComponent(n.id)}`, { method: 'DELETE' })
-        await loadNetworks()
-        setSimpleSuccess(`Network ${n.name} deleted.`)
-      })
+      await dockerTaskStore.enqueueAsyncDelete(`/api/v1/docker/networks/${encodeURIComponent(n.id)}?async=1`)
+      setTaskQueuedBanner(`Deleting network ${n.name}...`, 'projects')
     },
   })
 }
@@ -2048,9 +2286,8 @@ async function mountQuotaVolume(id: string) {
   bannerError.value = ''
   await withBusy(`vdisk-mount:${id}`, async () => {
     try {
-      await apiJson(`/api/v1/docker/volumes/quota/${encodeURIComponent(id)}/mount`, { method: 'POST' })
-      setSimpleSuccess('Quota volume mounted.')
-      await loadQuotaVolumes()
+      await dockerTaskStore.enqueueAsyncPost(`/api/v1/docker/volumes/quota/${encodeURIComponent(id)}/mount?async=1`)
+      setTaskQueuedBanner('Mounting quota volume...', 'disks')
     } catch (e: unknown) {
       bannerError.value = e instanceof Error ? e.message : 'Mount quota volume failed'
     }
@@ -2061,9 +2298,8 @@ async function unmountQuotaVolume(id: string) {
   bannerError.value = ''
   await withBusy(`vdisk-unmount:${id}`, async () => {
     try {
-      await apiJson(`/api/v1/docker/volumes/quota/${encodeURIComponent(id)}/unmount`, { method: 'POST' })
-      setSimpleSuccess('Quota volume unmounted.')
-      await loadQuotaVolumes()
+      await dockerTaskStore.enqueueAsyncPost(`/api/v1/docker/volumes/quota/${encodeURIComponent(id)}/unmount?async=1`)
+      setTaskQueuedBanner('Unmounting quota volume...', 'disks')
     } catch (e: unknown) {
       bannerError.value = e instanceof Error ? e.message : 'Unmount quota volume failed'
     }
@@ -2083,22 +2319,19 @@ function openDeleteQuotaModal(v: any) {
 async function confirmDeleteQuotaVolume() {
   const v = deleteQuotaModal.value.volume
   if (!v) return
-  deleteQuotaModal.value.busy = true
   deleteQuotaError.value = ''
+  const keepFile = !deleteQuotaModal.value.deleteFile
+  deleteQuotaModal.value.open = false
   try {
-    const keepFile = !deleteQuotaModal.value.deleteFile
-    await apiJson(`/api/v1/docker/volumes/quota/${encodeURIComponent(v.id)}?keep_file=${keepFile ? '1' : '0'}`, { method: 'DELETE' })
-    deleteQuotaModal.value.open = false
-    await loadQuotaVolumes()
-    setSimpleSuccess(
+    await dockerTaskStore.enqueueAsyncDelete(`/api/v1/docker/volumes/quota/${encodeURIComponent(v.id)}?keep_file=${keepFile ? '1' : '0'}&async=1`)
+    setTaskQueuedBanner(
       keepFile
-        ? `Removed ${v.name} from Container Manager (kept .img file at ${v.image_path}).`
-        : `Deleted quota volume ${v.name}.`,
+        ? `Removing ${v.name} from Container Manager...`
+        : `Deleting quota volume ${v.name}...`,
+      'disks',
     )
   } catch (e: unknown) {
-    deleteQuotaError.value = e instanceof Error ? e.message : 'Delete quota volume failed'
-  } finally {
-    deleteQuotaModal.value.busy = false
+    bannerError.value = e instanceof Error ? e.message : 'Delete quota volume failed'
   }
 }
 
@@ -2117,31 +2350,32 @@ function requestClearLogs() {
   })
 }
 
-async function openSettingsModal() {
-  settingsModalError.value = ''
-  await withBusy('settings-open', async () => {
-    try {
-      cmSettings.value = await apiJson('/api/v1/docker/settings')
-    } catch {
-      // ignore
-    }
-    showSettingsModal.value = true
-  })
-}
-
 async function saveSettings() {
   settingsModalError.value = ''
+  bannerError.value = ''
   await withBusy('settings-save', async () => {
     try {
-      cmSettings.value = await apiJson('/api/v1/docker/settings', {
+      const payload = {
+        ...cmSettings.value,
+        max_concurrent_migrations: Math.max(1, Math.min(16, Math.round(Number(cmSettings.value.max_concurrent_migrations) || 2))),
+        max_concurrent_backups: Math.max(1, Math.min(16, Math.round(Number(cmSettings.value.max_concurrent_backups) || 2))),
+      }
+      const saved = await apiJson<any>('/api/v1/docker/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cmSettings.value),
+        body: JSON.stringify(payload),
       })
-      showSettingsModal.value = false
+      cmSettings.value = {
+        ...cmSettings.value,
+        ...saved,
+        max_concurrent_migrations: Math.max(1, Math.min(16, Number(saved?.max_concurrent_migrations) || 2)),
+        max_concurrent_backups: Math.max(1, Math.min(16, Number(saved?.max_concurrent_backups) || 2)),
+      }
       setSimpleSuccess('Container Manager settings saved.')
     } catch (e: unknown) {
-      settingsModalError.value = e instanceof Error ? e.message : 'Failed to save settings'
+      const msg = e instanceof Error ? e.message : 'Failed to save settings'
+      settingsModalError.value = msg
+      bannerError.value = msg
     }
   })
 }
@@ -2215,11 +2449,18 @@ watch(
       if (t.kind === 'container.delete') {
         containers.value = containers.value.filter((c) => c.id !== t.target && c.name !== t.target)
         if (selectedContainer.value?.id === t.target) selectedContainer.value = null
-      } else if (t.kind === 'project.delete') {
+      } else if (t.kind === 'project_delete' || t.kind === 'project.delete') {
         projects.value = projects.value.filter((p) => p.id !== t.target && p.name !== t.target)
-      } else if (t.kind === 'image.delete') {
+        if (selectedProject.value?.project?.id === t.project_id || selectedProject.value?.project?.name === t.target) {
+          selectedProject.value = null
+        }
+      } else if (t.kind === 'backup_delete') {
+        cmBackups.value = cmBackups.value.filter((b) => b.backup_uri !== t.target)
+      } else if (t.kind === 'vdisk_delete') {
+        quotaVolumes.value = quotaVolumes.value.filter((v) => v.id !== t.target)
+      } else if (t.kind === 'image_delete' || t.kind === 'image.delete') {
         images.value = images.value.filter((im) => im.id !== t.target)
-      } else if (t.kind === 'network.delete') {
+      } else if (t.kind === 'network_delete' || t.kind === 'network.delete') {
         networks.value = networks.value.filter((n) => n.id !== t.target && n.name !== t.target)
       }
     }
@@ -2230,12 +2471,22 @@ watch(
   },
 )
 
+watch(
+  () => dockerTaskStore.activeTasks.value.map((t) => `${t.id}:${t.project_id || ''}:${t.status}`).join(','),
+  () => {
+    if (dockerTaskStore.activeTasks.value.some((t) => t.kind === 'project_restore' || t.kind === 'project_backup')) {
+      void loadProjects()
+    }
+  },
+)
+
 onMounted(() => {
   if (props.initialSection && navItems.some((n) => n.id === props.initialSection)) {
     activeSection.value = props.initialSection as NavSection
   }
   document.addEventListener('selectionchange', updateLogSelectionState)
   void refreshActive()
+  void loadCMStorages().catch(() => {})
   void loadMigrationStatus()
   void dockerTaskStore.loadTasks()
   nowTimer = window.setInterval(() => {
@@ -2293,82 +2544,55 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex h-full w-full overflow-hidden text-xs" style="background-color: var(--puq-bg-window); color: var(--puq-text);">
+  <div class="flex h-full overflow-hidden text-xs" style="background-color: var(--puq-bg-window); color: var(--puq-text);">
     <!-- Sidebar -->
-    <aside class="w-48 shrink-0 border-r flex flex-col justify-between p-2.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-sidebar);">
-      <div class="space-y-1">
+    <aside
+      class="w-48 shrink-0 border-r p-2.5 flex flex-col justify-between"
+      style="border-color: var(--puq-border); background-color: var(--puq-bg-sidebar);"
+    >
+      <div class="space-y-1 overflow-y-auto">
+        <div class="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider" style="color: var(--puq-text-muted);">
+          Containers
+        </div>
         <button
           v-for="item in navItems"
           :key="item.id"
           type="button"
-          class="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left transition cursor-pointer"
-          :class="activeSection === item.id ? 'bg-sky-500/15 text-sky-500 font-semibold border border-sky-500/30' : 'hover:bg-sky-500/10'"
-          :style="activeSection === item.id ? undefined : { color: 'var(--puq-text)' }"
+          class="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left font-medium transition cursor-pointer"
+          :class="activeSection === item.id ? 'bg-[#0077e6] text-white' : 'hover:opacity-85'"
           @click="activeSection = item.id; selectedProject = null; selectedContainer = null"
         >
-          <component :is="item.icon" class="w-4 h-4 shrink-0" />
+          <component :is="item.icon" class="h-4 w-4 shrink-0" />
           <span class="truncate">{{ item.label }}</span>
         </button>
       </div>
 
-      <button
-        type="button"
-        :disabled="isBusy('settings-open')"
-        class="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left transition hover:bg-sky-500/10 cursor-pointer disabled:opacity-50"
-        style="color: var(--puq-text);"
-        @click="openSettingsModal"
-      >
-        <PuqLoader variant="spinner" v-if="isBusy('settings-open')" class="w-4 h-4 shrink-0" />
-        <Settings v-else class="w-4 h-4 shrink-0" />
-        <span>Settings</span>
-      </button>
+      <div class="space-y-1.5 pt-2 border-t" style="border-color: var(--puq-border);">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium cursor-pointer"
+          style="border-color: var(--puq-border); background-color: var(--puq-bg-card);"
+          @pointerdown.stop
+          @click="openTaskMonitor()"
+        >
+          <span class="flex items-center gap-2">
+            <PuqLoader v-if="dockerActiveCount > 0" variant="spinner" size="xs" />
+            <History v-else class="h-3.5 w-3.5 text-[#0077e6]" />
+            <span>Task Queue</span>
+          </span>
+          <span
+            v-if="dockerActiveCount > 0"
+            class="rounded-full bg-[#0077e6] px-1.5 py-0.5 text-[10px] font-bold text-white"
+          >
+            {{ dockerActiveCount }}
+          </span>
+        </button>
+      </div>
     </aside>
 
     <!-- Main Content -->
     <main class="relative flex-1 flex flex-col min-w-0 overflow-hidden">
-      <WindowLoaderOverlay :loading="loading" :label="loadingLabel" />
-      <div class="flex items-center justify-between px-5 py-3 border-b shrink-0" style="border-color: var(--puq-border);">
-        <div class="flex items-center gap-2 font-semibold text-sm">
-          <span>{{ navItems.find((i) => i.id === activeSection)?.label }}</span>
-          <span v-if="!loading && overview.engine?.state && overview.engine.state !== 'running' && overview.engine.state !== 'unknown'" class="px-2 py-0.5 rounded-full text-[11px] bg-amber-500/20 text-amber-500">
-            Docker Engine: {{ overview.engine.state }}
-          </span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition cursor-pointer"
-            :class="
-              dockerActiveCount > 0
-                ? 'bg-sky-500/20 border-sky-500/40 text-sky-500 hover:bg-sky-500/30 font-medium'
-                : 'hover:border-sky-500'
-            "
-            :style="dockerActiveCount > 0 ? undefined : { borderColor: 'var(--puq-border-strong)', backgroundColor: 'var(--puq-bg-muted)', color: 'var(--puq-text)' }"
-            @pointerdown.stop
-            @click="openTaskMonitor()"
-          >
-            <PuqLoader variant="spinner" v-if="dockerActiveCount> 0" class="w-3.5 h-3.5" />
-            <Archive v-else class="w-3.5 h-3.5" />
-            <span>Task Monitor</span>
-            <span
-              v-if="dockerActiveCount > 0"
-              class="rounded-full bg-sky-500 px-1.5 py-0.5 text-[10px] font-bold text-white leading-none"
-            >
-              {{ dockerActiveCount }}
-            </span>
-          </button>
-          <button
-            type="button"
-            :disabled="refreshing || loading"
-            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition hover:border-sky-500 cursor-pointer disabled:opacity-50"
-            style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
-            @click="refreshActive()"
-          >
-            <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': refreshing || loading }" />
-            <span>Refresh</span>
-          </button>
-        </div>
-      </div>
+      <WindowLoaderOverlay :loading="loading && !initialLoaded" :label="loadingLabel" />
 
       <div
         v-if="engineUnavailable || bannerError || migrationShowBanner"
@@ -2486,7 +2710,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="flex-1 overflow-y-auto p-5 space-y-4" style="background-color: var(--puq-bg-canvas);">
+      <div class="flex-1 overflow-y-auto p-5 space-y-4">
         <!-- OVERVIEW -->
         <template v-if="activeSection === 'overview'">
           <OverviewPanel
@@ -2509,28 +2733,48 @@ onBeforeUnmount(() => {
         <template v-else-if="activeSection === 'project'">
           <div v-if="!selectedProject" class="space-y-3">
             <div class="flex flex-wrap justify-between items-center gap-2">
-              <p style="color: var(--puq-text-muted);">Compose-first stacks stored as standard <code class="font-mono text-sky-500">compose.yaml</code> on disk.</p>
+              <div>
+                <div class="font-semibold text-sm">Compose Projects</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Compose-first stacks stored as standard <code class="font-mono text-[#0077e6]">compose.yaml</code> on disk.</div>
+              </div>
               <div class="flex items-center gap-2">
                 <button
                   type="button"
-                  class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-sky-500/50 bg-sky-500/10 text-sky-500 hover:bg-sky-500/20 font-semibold cursor-pointer"
+                  :disabled="refreshing || loading"
+                  class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);"
+                  @click="refreshActive()"
+                >
+                  <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing || loading }" />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium cursor-pointer"
+                  style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);"
                   @click="showImportProject = true"
                 >
-                  <Upload class="w-4 h-4" /> Import Project
+                  <Upload class="h-3.5 w-3.5" />
+                  <span>Import Project</span>
                 </button>
-                <button type="button" class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer" @click="showCreateProject = true">
-                  <Plus class="w-4 h-4" /> Create Project
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] px-3 py-1.5 text-white font-semibold cursor-pointer"
+                  @click="showCreateProject = true"
+                >
+                  <Plus class="h-3.5 w-3.5" />
+                  <span>Create Project</span>
                 </button>
               </div>
             </div>
 
-            <div v-if="projects.length === 0" class="rounded-2xl border p-10 text-center space-y-3" style="border-color: var(--puq-border);">
+            <div v-if="projects.length === 0" class="rounded-xl border p-10 text-center space-y-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-card);">
               <FolderKanban class="w-10 h-10 mx-auto text-slate-500" />
               <div class="text-sm font-semibold">No Compose Projects</div>
-              <div class="text-slate-400">Create a single-container or multi-service stack using the Visual Builder or compose.yaml.</div>
+              <div style="color: var(--puq-text-muted);">Create a single-container or multi-service stack using the Visual Builder or compose.yaml.</div>
             </div>
 
-            <div v-else class="rounded-2xl border overflow-hidden shadow-sm" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
+            <div v-else class="rounded-xl border overflow-hidden" style="border-color: var(--puq-border); background-color: var(--puq-bg-card);">
               <table class="w-full text-left">
                 <thead class="puq-table-head">
                   <tr>
@@ -2542,55 +2786,111 @@ onBeforeUnmount(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="p in projects" :key="p.id" class="border-t transition hover:bg-sky-500/5" style="border-color: var(--puq-border);">
+                  <tr v-for="op in incomingProjects" :key="op.id" class="border-t bg-sky-500/[0.06]" style="border-color: var(--puq-border);">
+                    <td class="px-3.5 py-2.5 whitespace-nowrap">
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-sky-500/15 text-sky-500">
+                        {{ dockerTaskStore.projectOpStatusBadge(op).label }}
+                      </span>
+                    </td>
+                    <td class="px-3.5 py-2.5 font-semibold text-sky-500">
+                      <div>{{ op.project_name || op.target || op.title }}</div>
+                      <div class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-normal text-sky-400">
+                        <PuqLoader variant="spinner" size="xs" />
+                        <span>{{ dockerTaskStore.formatCMOpLabel(op) }}</span>
+                      </div>
+                    </td>
+                    <td class="px-3.5 py-2.5 font-mono text-[11px] truncate max-w-xs" style="color: var(--puq-text-muted);">{{ op.dest_path || '—' }}</td>
+                    <td class="px-3.5 py-2.5">0 / 0</td>
+                    <td class="px-3.5 py-2.5 text-right whitespace-nowrap">
+                      <button v-if="op.can_cancel" type="button" class="px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer" @click="dockerTaskStore.cancelTask(op.id)">Cancel</button>
+                      <span v-else class="text-[11px]" style="color: var(--puq-text-muted);">In progress</span>
+                    </td>
+                  </tr>
+                  <tr v-for="p in visibleProjects" :key="p.id" class="border-t transition hover:bg-sky-500/5" style="border-color: var(--puq-border);">
                     <td class="px-3.5 py-2.5 whitespace-nowrap">
                       <button
-                        v-if="runningOpForProject(p.id)"
+                        v-if="runningOpForProject(p.id, p.name)"
                         type="button"
-                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
-                        :class="runningOpForProject(p.id)!.status === 'queued' ? 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25' : 'bg-sky-500/15 text-sky-500 hover:bg-sky-500/25'"
+                        class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase cursor-pointer"
+                        :class="
+                          dockerTaskStore.projectOpStatusBadge(runningOpForProject(p.id, p.name)!).tone === 'rose'
+                            ? 'bg-rose-500/15 text-rose-500'
+                            : dockerTaskStore.projectOpStatusBadge(runningOpForProject(p.id, p.name)!).tone === 'amber'
+                              ? 'bg-amber-500/15 text-amber-500'
+                              : 'bg-sky-500/15 text-sky-500'
+                        "
                         @pointerdown.stop
                         @click="openTaskMonitor('projects')"
                       >
-                        <PuqLoader variant="spinner" v-if="runningOpForProject(p.id)!.status !== 'queued'" class="w-3 h-3" />
-                        <Clock v-else class="w-3 h-3" />
-                        <span>{{ runningOpForProject(p.id)!.status === 'queued' ? `Queued (${runningOpForProject(p.id)!.action})...` : `${runningOpForProject(p.id)!.action}...` }}</span>
+                        <span>{{ dockerTaskStore.projectOpStatusBadge(runningOpForProject(p.id, p.name)!).label }}</span>
                       </button>
                       <span
                         v-else
                         class="px-2 py-0.5 rounded-full text-[11px] font-medium"
-                        :class="p.status === 'running' ? 'bg-emerald-500/15 text-emerald-500' : p.status === 'partial' ? 'bg-amber-500/15 text-amber-500' : ''"
-                        :style="p.status === 'running' || p.status === 'partial' ? undefined : { backgroundColor: 'var(--puq-bg-muted)', color: 'var(--puq-text-muted)' }"
+                        :title="(p as any).storage_error || ''"
+                        :class="
+                          p.status === 'storage_error' || (p as any).storage_broken
+                            ? ((p as any).storage_read_only ? 'bg-amber-500/15 text-amber-500' : 'bg-rose-500/15 text-rose-500')
+                            : p.status === 'running'
+                              ? 'bg-emerald-500/15 text-emerald-500'
+                              : p.status === 'partial'
+                                ? 'bg-amber-500/15 text-amber-500'
+                                : ''
+                        "
+                        :style="p.status === 'running' || p.status === 'partial' || p.status === 'storage_error' || (p as any).storage_broken ? undefined : { backgroundColor: 'var(--puq-bg-muted)', color: 'var(--puq-text-muted)' }"
                       >
-                        {{ p.status }}
+                        {{ (p as any).storage_broken ? ((p as any).storage_read_only ? 'Storage RO' : 'Storage Broken') : p.status }}
                       </span>
                     </td>
-                    <td class="px-3.5 py-2.5 font-semibold text-sky-500 cursor-pointer hover:underline" @click="openProjectDetail(p.id)">{{ p.name }}</td>
+                    <td class="px-3.5 py-2.5 font-semibold text-sky-500 cursor-pointer hover:underline" @click="openProjectDetail(p.id)">
+                      <div>
+                        <span>{{ p.name }}</span>
+                        <span v-if="p.legacy_path" class="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px] font-normal" title="Legacy project path; click Relocate to move to managed pool">legacy</span>
+                      </div>
+                      <div
+                        v-if="runningOpForProject(p.id, p.name)"
+                        class="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-normal no-underline"
+                        :class="runningOpForProject(p.id, p.name)!.action === 'delete' ? 'bg-rose-500/15 text-rose-400' : 'bg-sky-500/15 text-sky-400'"
+                      >
+                        <PuqLoader variant="spinner" size="xs" />
+                        <span>{{ dockerTaskStore.formatCMOpLabel(runningOpForProject(p.id, p.name)!) }}</span>
+                      </div>
+                    </td>
                     <td class="px-3.5 py-2.5 font-mono text-[11px] truncate max-w-xs" style="color: var(--puq-text-muted);">{{ p.path }}</td>
                     <td class="px-3.5 py-2.5">{{ p.running_count }} / {{ p.total_count }}</td>
                     <td class="px-3.5 py-2.5 text-right space-x-1.5 whitespace-nowrap">
                       <button
+                        v-if="runningOpForProject(p.id, p.name)?.can_cancel"
                         type="button"
-                        :disabled="composeActionsDisabled || Boolean(runningOpForProject(p.id)) || isBusy(`proj-action:${p.id}:up`)"
+                        class="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer"
+                        @click="dockerTaskStore.cancelTask(runningOpForProject(p.id, p.name)!.id)"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="composeActionsDisabled || Boolean((p as any).storage_broken) || Boolean(runningOpForProject(p.id, p.name)) || isBusy(`proj-action:${p.id}:up`)"
+                        :title="(p as any).storage_broken ? ((p as any).storage_error || 'Backing storage is broken') : ''"
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         @click="runProjectActionSSE(p.id, p.name, 'up')"
                       >
-                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:up`) || runningOpForProject(p.id)?.action === 'up'" class="w-3 h-3" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:up`) || runningOpForProject(p.id, p.name)?.action === 'up'" class="w-3 h-3" />
                         <span>Up</span>
                       </button>
                       <button
                         type="button"
-                        :disabled="composeActionsDisabled || Boolean(runningOpForProject(p.id)) || isBusy(`proj-action:${p.id}:stop`)"
+                        :disabled="composeActionsDisabled || (Boolean((p as any).storage_broken) && p.running_count === 0) || Boolean(runningOpForProject(p.id, p.name)) || isBusy(`proj-action:${p.id}:stop`)"
+                        :title="(p as any).storage_broken && p.running_count === 0 ? ((p as any).storage_error || 'Backing storage is broken') : ''"
                         class="inline-flex items-center gap-1 px-2 py-1 rounded border hover:border-sky-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
                         @click="runProjectActionSSE(p.id, p.name, 'stop')"
                       >
-                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:stop`) || runningOpForProject(p.id)?.action === 'stop'" class="w-3 h-3" />
+                        <PuqLoader variant="spinner" v-if="isBusy(`proj-action:${p.id}:stop`) || runningOpForProject(p.id, p.name)?.action === 'stop'" class="w-3 h-3" />
                         <span>Stop</span>
                       </button>
                       <button
                         type="button"
-                        :disabled="isBusy(`proj-open:${p.id}`)"
+                        :disabled="isBusy(`proj-open:${p.id}`) || Boolean(runningOpForProject(p.id, p.name))"
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 text-sky-500 hover:bg-sky-500/25 cursor-pointer disabled:opacity-45"
                         @click="openProjectDetail(p.id)"
                       >
@@ -2599,7 +2899,27 @@ onBeforeUnmount(() => {
                       </button>
                       <button
                         type="button"
-                        :disabled="isBusy(`proj-del-open:${p.id}`)"
+                        :disabled="Boolean((p as any).storage_broken) || Boolean(runningOpForProject(p.id, p.name))"
+                        :title="(p as any).storage_broken ? ((p as any).storage_error || 'Backing storage is broken') : ''"
+                        class="inline-flex items-center gap-1 px-2 py-1 rounded border hover:border-sky-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+                        @click="relocateModal = { open: true, project: p }"
+                      >
+                        <span>Relocate</span>
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="Boolean((p as any).storage_broken) || Boolean(runningOpForProject(p.id, p.name))"
+                        :title="(p as any).storage_broken ? ((p as any).storage_error || 'Backing storage is broken') : ''"
+                        class="inline-flex items-center gap-1 px-2 py-1 rounded border hover:border-sky-500 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                        style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+                        @click="backupModal = { open: true, projectId: p.id }"
+                      >
+                        <span>Backup</span>
+                      </button>
+                      <button
+                        type="button"
+                        :disabled="isBusy(`proj-del-open:${p.id}`) || Boolean(runningOpForProject(p.id, p.name))"
                         class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-45"
                         @click="openDeleteProjectModal(p, false)"
                       >
@@ -2623,14 +2943,19 @@ onBeforeUnmount(() => {
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button
-                  v-if="runningOpForProject(selectedProject.project.id)"
+                  v-if="runningOpForProject(selectedProject.project.id, selectedProject.project.name)"
                   type="button"
-                  class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-500 font-medium cursor-pointer hover:bg-sky-500/30"
+                  class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium cursor-pointer"
+                  :class="
+                    runningOpForProject(selectedProject.project.id, selectedProject.project.name)!.action === 'delete'
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-500'
+                      : 'bg-sky-500/15 border-sky-500/40 text-sky-500'
+                  "
                   @pointerdown.stop
                   @click="openTaskMonitor('projects')"
                 >
                   <PuqLoader variant="spinner" class="w-3.5 h-3.5" />
-                  <span>Running ({{ runningOpForProject(selectedProject.project.id)!.action }})...</span>
+                  <span>{{ dockerTaskStore.projectOpStatusBadge(runningOpForProject(selectedProject.project.id, selectedProject.project.name)!).label }} · {{ dockerTaskStore.formatCMOpLabel(runningOpForProject(selectedProject.project.id, selectedProject.project.name)!) }}</span>
                 </button>
                 <button
                   type="button"
@@ -2680,6 +3005,24 @@ onBeforeUnmount(() => {
                 >
                   <PuqLoader variant="spinner" v-if="isBusy(`proj-export:${selectedProject.project.id}`)" class="w-3.5 h-3.5" />
                   <span>Export</span>
+                </button>
+                <button
+                  type="button"
+                  :disabled="Boolean(runningOpForProject(selectedProject.project.id))"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border hover:border-sky-500 cursor-pointer disabled:opacity-45"
+                  style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+                  @click="relocateModal = { open: true, project: selectedProject.project }"
+                >
+                  <span>Relocate</span>
+                </button>
+                <button
+                  type="button"
+                  :disabled="Boolean(runningOpForProject(selectedProject.project.id, selectedProject.project.name))"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border hover:border-sky-500 cursor-pointer disabled:opacity-45"
+                  style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+                  @click="backupModal = { open: true, projectId: selectedProject.project.id }"
+                >
+                  <span>Backup Now</span>
                 </button>
               </div>
             </div>
@@ -2977,7 +3320,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   :disabled="isBusy('proj-save') || isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))"
-                  class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(true, true)"
                 >
                   <PuqLoader variant="spinner" v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5" />
@@ -2985,7 +3328,7 @@ onBeforeUnmount(() => {
                     isBusy('proj-redeploy')
                       ? 'Saving & Queuing...'
                       : runningOpForProject(selectedProject.project.id)
-                        ? 'Redeploying...'
+                        ? `${runningOpForProject(selectedProject.project.id)!.action}...`
                         : 'Save & Redeploy'
                   }}</span>
                 </button>
@@ -3039,7 +3382,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  :disabled="isBusy('proj-save') || isBusy('proj-redeploy')"
+                  :disabled="isBusy('proj-save') || isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id, selectedProject.project.name))"
                   class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-sky-500/40 text-sky-500 hover:bg-sky-500/10 font-medium cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(false, false)"
                 >
@@ -3049,7 +3392,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   :disabled="isBusy('proj-save') || isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))"
-                  class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50"
                   @click="saveProjectConfig(false, true)"
                 >
                   <PuqLoader variant="spinner" v-if="isBusy('proj-redeploy') || Boolean(runningOpForProject(selectedProject.project.id))" class="w-3.5 h-3.5" />
@@ -3057,7 +3400,7 @@ onBeforeUnmount(() => {
                     isBusy('proj-redeploy')
                       ? 'Saving & Queuing...'
                       : runningOpForProject(selectedProject.project.id)
-                        ? 'Redeploying...'
+                        ? `${runningOpForProject(selectedProject.project.id)!.action}...`
                         : 'Save & Redeploy'
                   }}</span>
                 </button>
@@ -3070,7 +3413,7 @@ onBeforeUnmount(() => {
               <div class="pt-2 flex gap-2">
                 <button
                   type="button"
-                  :disabled="isBusy(`proj-del-open:${selectedProject.project.id}`)"
+                  :disabled="isBusy(`proj-del-open:${selectedProject.project.id}`) || Boolean(runningOpForProject(selectedProject.project.id, selectedProject.project.name))"
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                   @click="openDeleteProjectModal(selectedProject.project, false)"
                 >
@@ -3079,7 +3422,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  :disabled="isBusy(`proj-del-open:${selectedProject.project.id}`)"
+                  :disabled="isBusy(`proj-del-open:${selectedProject.project.id}`) || Boolean(runningOpForProject(selectedProject.project.id, selectedProject.project.name))"
                   class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50"
                   @click="openDeleteProjectModal(selectedProject.project, true)"
                 >
@@ -3095,10 +3438,26 @@ onBeforeUnmount(() => {
         <template v-else-if="activeSection === 'container'">
           <div v-if="!selectedContainer" class="space-y-3">
             <div class="flex flex-wrap justify-between items-center gap-2">
-              <span style="color: var(--puq-text-muted);">User-scoped containers (<code class="font-mono">App Center</code> containers are isolated and hidden).</span>
-              <button type="button" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer" @click="activeSection = 'project'; showCreateProject = true">
-                <Plus class="w-4 h-4" /> Create Container
-              </button>
+              <div>
+                <div class="font-semibold text-sm">Containers</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">User-scoped containers (<code class="font-mono">App Center</code> containers are isolated and hidden).</div>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="refreshing || loading"
+                  class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);"
+                  @click="refreshActive()"
+                >
+                  <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing || loading }" />
+                  <span>Refresh</span>
+                </button>
+                <button type="button" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] px-3 py-1.5 text-white font-semibold cursor-pointer" @click="activeSection = 'project'; showCreateProject = true">
+                  <Plus class="h-3.5 w-3.5" />
+                  <span>Create Container</span>
+                </button>
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -3912,17 +4271,41 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="v in quotaVolumes" :key="v.id" class="border-t" style="border-color: var(--puq-border);">
+                <tr v-for="op in incomingQuotaVolumes" :key="op.id" class="border-t bg-sky-500/[0.06]" style="border-color: var(--puq-border);">
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-sky-500/15 text-sky-500">
+                      {{ op.kind === 'vdisk_import' ? 'IMPORTING' : 'CREATING' }}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2.5">
+                    <div class="font-semibold text-sky-500">{{ op.target || op.title }}</div>
+                    <div class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-400">
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ dockerTaskStore.formatCMOpLabel(op) }}</span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2.5">{{ op.project_name || 'shared' }}</td>
+                  <td class="px-3 py-2.5">—</td>
+                  <td class="px-3 py-2.5">—</td>
+                  <td class="px-3 py-2.5 font-mono">{{ op.bytes_total ? formatBytes(op.bytes_total) : '—' }}</td>
+                  <td class="px-3 py-2.5 font-mono">—</td>
+                  <td class="px-3 py-2.5 font-mono">—</td>
+                  <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                    <button v-if="op.can_cancel" type="button" class="px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer" @click="dockerTaskStore.cancelTask(op.id)">Cancel</button>
+                    <span v-else class="text-[11px]" style="color: var(--puq-text-muted);">In progress</span>
+                  </td>
+                </tr>
+                <tr v-for="v in visibleQuotaVolumes" :key="v.id" class="border-t" style="border-color: var(--puq-border);">
                   <td class="px-3 py-2.5 whitespace-nowrap">
                     <button
                       v-if="runningOpForVDisk(v)"
                       type="button"
-                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-500 cursor-pointer hover:bg-sky-500/25"
+                      class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase cursor-pointer"
+                      :class="runningOpForVDisk(v)!.action === 'delete' ? 'bg-rose-500/15 text-rose-500' : 'bg-sky-500/15 text-sky-500'"
                       @pointerdown.stop
                       @click="openTaskMonitor('disks')"
                     >
-                      <PuqLoader variant="spinner" class="w-3 h-3" />
-                      <span>{{ runningOpForVDisk(v)!.action }} {{ runningOpForVDisk(v)!.percent.toFixed(0) }}%</span>
+                      <span>{{ runningOpForVDisk(v)!.action === 'delete' ? 'DELETING' : runningOpForVDisk(v)!.action.toUpperCase() }}</span>
                     </button>
                     <span
                       v-else
@@ -3931,7 +4314,7 @@ onBeforeUnmount(() => {
                       :class="
                         v.status === 'mounted'
                           ? 'bg-emerald-500/15 text-emerald-500'
-                          : v.status === 'missing' || v.status === 'orphaned_mount'
+                          : v.status === 'missing' || v.status === 'orphaned_mount' || v.status === 'crashed'
                             ? 'bg-rose-500/15 text-rose-500'
                             : 'bg-amber-500/15 text-amber-500'
                       "
@@ -3939,23 +4322,35 @@ onBeforeUnmount(() => {
                       {{
                         v.status === 'mounted'
                           ? 'Mounted'
-                          : v.status === 'unmounted'
-                            ? 'Unmounted'
-                            : v.status === 'missing'
-                              ? 'Missing (.img)'
-                              : v.status === 'orphaned_mount'
-                                ? 'Orphaned'
-                                : v.status === 'volume_locked'
-                                  ? 'Vol Locked'
-                                  : v.mounted
-                                    ? 'Mounted'
-                                    : 'Unmounted'
+                          : v.status === 'crashed'
+                            ? 'Crashed'
+                            : v.status === 'read_only'
+                              ? 'Read-Only'
+                              : v.status === 'unmounted'
+                                ? 'Unmounted'
+                                : v.status === 'missing'
+                                  ? 'Missing (.img)'
+                                  : v.status === 'orphaned_mount'
+                                    ? 'Orphaned'
+                                    : v.status === 'volume_locked'
+                                      ? 'Vol Locked'
+                                      : v.mounted
+                                        ? 'Mounted'
+                                        : 'Unmounted'
                       }}
                     </span>
                   </td>
                   <td class="px-3 py-2.5">
                     <div class="font-semibold">{{ v.name }}</div>
                     <div class="font-mono text-[10px] truncate max-w-[200px]" style="color: var(--puq-text-muted);" :title="v.image_path">{{ v.image_path }}</div>
+                    <div
+                      v-if="runningOpForVDisk(v)"
+                      class="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+                      :class="runningOpForVDisk(v)!.action === 'delete' ? 'bg-rose-500/15 text-rose-400' : 'bg-sky-500/15 text-sky-400'"
+                    >
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ dockerTaskStore.formatCMOpLabel(runningOpForVDisk(v)!) }}</span>
+                    </div>
                   </td>
                   <td class="px-3 py-2.5">
                     <button
@@ -4055,7 +4450,7 @@ onBeforeUnmount(() => {
                     </button>
                   </td>
                 </tr>
-                <tr v-if="quotaVolumes.length === 0">
+                <tr v-if="visibleQuotaVolumes.length === 0 && incomingQuotaVolumes.length === 0">
                   <td colspan="9" class="px-3 py-8 text-center" style="color: var(--puq-text-muted);">No quota volumes created yet.</td>
                 </tr>
               </tbody>
@@ -4071,7 +4466,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :disabled="runtimeActionsDisabled || isBusy('img-pull') || !pullImageInput.trim()"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer disabled:opacity-50"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-medium cursor-pointer disabled:opacity-50"
                 @click="pullImageSSE(pullImageInput)"
               >
                 <PuqLoader variant="spinner" v-if="isBusy('img-pull') || Boolean(runningPullForImage(pullImageInput))" class="w-3.5 h-3.5" />
@@ -4104,59 +4499,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="pullProgress.active" class="rounded-xl border p-3 space-y-1.5" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
-            <div class="flex justify-between"><span>Pulling {{ pullProgress.image }} · {{ pullProgress.status }}</span><span>{{ pullProgress.percent }}%</span></div>
-            <div class="h-2 rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);"><div class="h-full bg-sky-500 transition-all" :style="{ width: pullProgress.percent + '%' }" /></div>
-          </div>
-
-          <div v-if="dockerPruneTask" class="rounded-2xl border p-4 space-y-3 shadow-sm" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="font-semibold text-xs">Scheduled Unused Image Cleanup</div>
-                <div class="text-[11px]" style="color: var(--puq-text-muted);">Automatically prune dangling / unused container images on schedule (synced with Task Scheduler).</div>
-              </div>
-              <label class="flex items-center gap-2 cursor-pointer font-medium">
-                <input v-model="dockerPruneDraft.enabled" type="checkbox" class="accent-sky-500" />
-                <span>Enable schedule</span>
-              </label>
-            </div>
-            <div class="flex flex-wrap items-end gap-3">
-              <div>
-                <label class="block text-[11px] mb-1" style="color: var(--puq-text-muted);">Frequency</label>
-                <select v-model="dockerPruneDraft.frequency" class="rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);">
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
-                  <option value="monthly">Monthly</option>
-                </select>
-              </div>
-              <div v-if="dockerPruneDraft.frequency === 'weekly'">
-                <label class="block text-[11px] mb-1" style="color: var(--puq-text-muted);">Day of Week</label>
-                <select v-model.number="dockerPruneDraft.weekday" class="rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);">
-                  <option :value="0">Sunday</option>
-                  <option :value="1">Monday</option>
-                  <option :value="2">Tuesday</option>
-                  <option :value="3">Wednesday</option>
-                  <option :value="4">Thursday</option>
-                  <option :value="5">Friday</option>
-                  <option :value="6">Saturday</option>
-                </select>
-              </div>
-              <div v-else-if="dockerPruneDraft.frequency === 'monthly'">
-                <label class="block text-[11px] mb-1" style="color: var(--puq-text-muted);">Day of Month</label>
-                <input v-model.number="dockerPruneDraft.day_of_month" type="number" min="1" max="28" class="w-20 rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
-              </div>
-              <div>
-                <label class="block text-[11px] mb-1" style="color: var(--puq-text-muted);">Run Time</label>
-                <input v-model="dockerPruneDraft.start_time" type="time" class="rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
-              </div>
-              <button type="button" :disabled="dockerPruneSaving" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-60" @click="saveDockerPruneSchedule">
-                <PuqLoader variant="spinner" v-if="dockerPruneSaving" class="w-3.5 h-3.5" />
-                <span>{{ dockerPruneSaving ? 'Saving...' : 'Save Schedule' }}</span>
-              </button>
-            </div>
-            <div v-if="dockerPruneNotice" class="text-[11px] text-emerald-500">{{ dockerPruneNotice }}</div>
-          </div>
-
           <div class="rounded-2xl border overflow-hidden shadow-sm" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
             <table class="w-full text-left">
               <thead class="puq-table-head">
@@ -4170,19 +4512,87 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="im in images" :key="im.id" class="border-t hover:bg-sky-500/5" style="border-color: var(--puq-border);">
+                <tr v-for="im in dockerTaskStore.activeImports.value" :key="im.id" class="border-t bg-sky-500/[0.06]" style="border-color: var(--puq-border);">
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-sky-500/15 text-sky-500">IMPORTING</span>
+                  </td>
+                  <td class="px-3 py-2.5 font-semibold">
+                    <div>{{ im.name }}</div>
+                    <div class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-normal text-sky-400">
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>Uploading archive ({{ Math.round(im.percent || 0) }}%)</span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2.5 font-mono">.tar</td>
+                  <td class="px-3 py-2.5 font-mono" style="color: var(--puq-text-muted);">—</td>
+                  <td class="px-3 py-2.5 font-mono">{{ formatBytes(im.sizeBytes) }}</td>
+                  <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                    <button type="button" class="px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer" @click="dockerTaskStore.cancelImageImport(im.id)">Cancel</button>
+                  </td>
+                </tr>
+                <tr v-for="op in incomingImageTasks" :key="op.id" class="border-t bg-sky-500/[0.06]" style="border-color: var(--puq-border);">
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-sky-500/15 text-sky-500">
+                      {{ op.kind === 'image_import' ? 'IMPORTING' : 'PULLING' }}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2.5 font-semibold">
+                    <div>{{ op.kind === 'image_pull' ? (op.target || '').split(':')[0] || op.target : op.target || op.title }}</div>
+                    <div class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-normal text-sky-400">
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ dockerTaskStore.formatCMOpLabel(op) }}</span>
+                    </div>
+                  </td>
+                  <td class="px-3 py-2.5 font-mono">{{ op.kind === 'image_pull' ? ((op.target || '').includes(':') ? (op.target || '').split(':').slice(1).join(':') : 'latest') : '.tar' }}</td>
+                  <td class="px-3 py-2.5 font-mono" style="color: var(--puq-text-muted);">—</td>
+                  <td class="px-3 py-2.5 font-mono">
+                    <span v-if="op.bytes_total">{{ formatBytes(op.bytes_done || 0) }} / {{ formatBytes(op.bytes_total) }}</span>
+                    <span v-else>—</span>
+                  </td>
+                  <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                    <button v-if="op.can_cancel" type="button" class="px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer" @click="dockerTaskStore.cancelTask(op.id)">Cancel</button>
+                    <span v-else class="text-[11px]" style="color: var(--puq-text-muted);">In progress</span>
+                  </td>
+                </tr>
+                <tr v-for="im in visibleImages" :key="im.id" class="border-t hover:bg-sky-500/5" style="border-color: var(--puq-border);">
                   <td class="px-3 py-2.5 whitespace-nowrap">
                     <span
+                      v-if="dockerTaskStore.getImageActiveOp(im)"
+                      class="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase"
+                      :class="dockerTaskStore.getImageActiveOp(im)?.action === 'delete' || dockerTaskStore.getImageActiveOp(im)?.kind === 'image_prune' ? 'bg-rose-500/15 text-rose-500' : 'bg-sky-500/15 text-sky-500'"
+                    >
+                      {{ dockerTaskStore.getImageActiveOp(im)?.action === 'delete' || dockerTaskStore.getImageActiveOp(im)?.kind === 'image_prune' ? 'DELETING' : 'PULLING' }}
+                    </span>
+                    <span
+                      v-else
                       class="px-2 py-0.5 rounded-full text-[10px] font-semibold"
                       :class="im.in_use ? 'bg-emerald-500/15 text-emerald-500' : ''"
                       :style="im.in_use ? undefined : { backgroundColor: 'var(--puq-bg-muted)', color: 'var(--puq-text-muted)' }"
                     >{{ im.in_use ? 'In Use' : 'Unused' }}</span>
                   </td>
-                  <td class="px-3 py-2.5 font-semibold">{{ im.repository }}</td>
+                  <td class="px-3 py-2.5 font-semibold">
+                    <div>{{ im.repository }}</div>
+                    <div
+                      v-if="dockerTaskStore.getImageActiveOp(im)"
+                      class="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-normal"
+                      :class="dockerTaskStore.getImageActiveOp(im)?.action === 'delete' || dockerTaskStore.getImageActiveOp(im)?.kind === 'image_prune' ? 'bg-rose-500/15 text-rose-400' : 'bg-sky-500/15 text-sky-400'"
+                    >
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ dockerTaskStore.formatCMOpLabel(dockerTaskStore.getImageActiveOp(im)!) }}</span>
+                    </div>
+                  </td>
                   <td class="px-3 py-2.5 font-mono">{{ im.tag }}</td>
                   <td class="px-3 py-2.5 font-mono" style="color: var(--puq-text-muted);">{{ im.short_id }}</td>
                   <td class="px-3 py-2.5">{{ formatBytes(im.size) }}</td>
                   <td class="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                    <button
+                      v-if="dockerTaskStore.getImageActiveOp(im)?.can_cancel"
+                      type="button"
+                      class="px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer"
+                      @click="dockerTaskStore.cancelTask(dockerTaskStore.getImageActiveOp(im)!.id)"
+                    >
+                      Cancel
+                    </button>
                     <button
                       type="button"
                       class="px-2 py-1 rounded border hover:border-sky-500 cursor-pointer"
@@ -4193,7 +4603,7 @@ onBeforeUnmount(() => {
                     </button>
                     <button
                       type="button"
-                      :disabled="runtimeActionsDisabled || isBusy(`img-del:${im.id}`)"
+                      :disabled="runtimeActionsDisabled || isBusy(`img-del:${im.id}`) || Boolean(dockerTaskStore.getImageActiveOp(im))"
                       class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                       @click="requestDeleteImage(im)"
                     >
@@ -4202,7 +4612,7 @@ onBeforeUnmount(() => {
                     </button>
                   </td>
                 </tr>
-                <tr v-if="images.length === 0">
+                <tr v-if="visibleImages.length === 0 && incomingImageTasks.length === 0 && dockerTaskStore.activeImports.value.length === 0">
                   <td colspan="6" class="px-3 py-8 text-center" style="color: var(--puq-text-muted);">No user images stored yet.</td>
                 </tr>
               </tbody>
@@ -4210,12 +4620,48 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
+        <!-- STORAGE -->
+        <template v-else-if="activeSection === 'storage'">
+          <CMStoragePanel
+            :storages="cmStorages"
+            :loading="cmStoragesLoading"
+            @refresh="loadCMStorages()"
+            @add="storageModal = { open: true, pool: null }"
+            @edit="(pool) => (storageModal = { open: true, pool })"
+            @inspect="(pool) => (storageInspectModal = { open: true, pool })"
+            @set-default="setDefaultStoragePool"
+            @remove="requestRemoveStoragePool"
+          />
+        </template>
+
+        <!-- BACKUP -->
+        <template v-else-if="activeSection === 'backup'">
+          <CMBackupPanel
+            :backups="cmBackups"
+            :jobs="cmBackupJobs"
+            :projects="projects.map((p) => ({ id: p.id, name: p.name }))"
+            :storages="cmStorages"
+            :loading="cmBackupsLoading"
+            @refresh="refreshCMBackupsAndJobs"
+            @backup-now="backupModal = { open: true }"
+            @restore="(bkp) => (restoreModal = { open: true, backup: bkp })"
+            @move-backup="(bkp) => openMoveCMBackupModal(bkp.backup_uri, bkp.storage_id)"
+            @toggle-protect="toggleBackupProtect"
+            @delete-backup="requestDeleteBackup"
+            @add-job="backupJobModal = { open: true, job: null }"
+            @edit-job="(job) => (backupJobModal = { open: true, job })"
+            @run-job="runBackupJobNow"
+            @cancel-job="cancelBackupJobRun"
+            @delete-job="requestDeleteBackupJob"
+          />
+        </template>
+
         <!-- REGISTRY -->
         <template v-else-if="activeSection === 'registry'">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2 flex-1 max-w-md">
               <input v-model="registryQuery" type="text" placeholder="Search Docker Hub..." class="flex-1 rounded-lg border px-3 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" @keyup.enter="searchRegistry" />
-              <button type="button" :disabled="registrySearching" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer disabled:opacity-50" @click="searchRegistry">
+              <button type="button" :disabled="registrySearching" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-medium cursor-pointer disabled:opacity-50" @click="searchRegistry">
                 <PuqLoader variant="spinner" v-if="registrySearching" class="w-3.5 h-3.5" />
                 <Search v-else class="w-3.5 h-3.5" />
                 <span>{{ registrySearching ? 'Searching...' : 'Search' }}</span>
@@ -4237,13 +4683,37 @@ onBeforeUnmount(() => {
               <tbody>
                 <tr v-for="r in registryResults" :key="r.name" class="border-t hover:bg-sky-500/5" style="border-color: var(--puq-border);">
                   <td class="px-3 py-2.5 font-semibold">
-                    {{ r.name }}
-                    <span v-if="r.is_official" class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-500 text-[10px]">Official</span>
+                    <div>
+                      {{ r.name }}
+                      <span v-if="r.is_official" class="ml-1.5 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-500 text-[10px]">Official</span>
+                    </div>
+                    <div
+                      v-if="runningPullForImage(r.name)"
+                      class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-normal text-sky-400"
+                    >
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ dockerTaskStore.formatCMOpLabel(runningPullForImage(r.name)!) }}</span>
+                    </div>
                   </td>
                   <td class="px-3 py-2.5 truncate max-w-md" style="color: var(--puq-text-muted);">{{ r.description }}</td>
                   <td class="px-3 py-2.5">★ {{ r.star_count }}</td>
-                  <td class="px-3 py-2.5 text-right">
-                    <button type="button" :disabled="runtimeActionsDisabled" class="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer disabled:opacity-50" @click="downloadTagModal = { open: true, repo: r.name, tag: 'latest' }">Download</button>
+                  <td class="px-3 py-2.5 text-right whitespace-nowrap">
+                    <button
+                      v-if="runningPullForImage(r.name)?.can_cancel"
+                      type="button"
+                      class="mr-1.5 px-2 py-1 rounded border border-rose-500/40 text-rose-400 text-[11px] cursor-pointer"
+                      @click="dockerTaskStore.cancelTask(runningPullForImage(r.name)!.id)"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      :disabled="runtimeActionsDisabled || Boolean(runningPullForImage(r.name))"
+                      class="px-2.5 py-1 rounded bg-[#0077e6] hover:bg-[#0066cc] text-white font-medium cursor-pointer disabled:opacity-50"
+                      @click="downloadTagModal = { open: true, repo: r.name, tag: 'latest' }"
+                    >
+                      {{ runningPullForImage(r.name) ? 'Pulling...' : 'Download' }}
+                    </button>
                   </td>
                 </tr>
                 <tr v-if="registryResults.length === 0">
@@ -4258,28 +4728,61 @@ onBeforeUnmount(() => {
 
         <!-- NETWORK -->
         <template v-else-if="activeSection === 'network'">
-          <div class="flex justify-between items-center">
-            <span style="color: var(--puq-text-muted);">User-accessible Docker networks (<code class="font-mono">puqapp-*</code> networks are isolated).</span>
-            <button type="button" :disabled="runtimeActionsDisabled" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="createNetworkError = ''; showCreateNetwork = true">
-              <Plus class="w-4 h-4" /> Add Network
-            </button>
+          <div class="flex flex-wrap justify-between items-center gap-2">
+            <div>
+              <div class="font-semibold text-sm">Docker Networks</div>
+              <div class="text-[11px]" style="color: var(--puq-text-muted);">User-accessible Docker networks (<code class="font-mono">puqapp-*</code> networks are isolated).</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                :disabled="refreshing || loading"
+                class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);"
+                @click="refreshActive()"
+              >
+                <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing || loading }" />
+                <span>Refresh</span>
+              </button>
+              <button type="button" :disabled="runtimeActionsDisabled" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50" @click="createNetworkError = ''; showCreateNetwork = true">
+                <Plus class="w-3.5 h-3.5" />
+                <span>Add Network</span>
+              </button>
+            </div>
           </div>
-          <div v-if="networks.length === 0" class="rounded-2xl border p-8 text-center" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong); color: var(--puq-text-muted);">
+          <div v-if="visibleNetworks.length === 0 && incomingNetworks.length === 0" class="rounded-2xl border p-8 text-center" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong); color: var(--puq-text-muted);">
             No user Docker networks found.
           </div>
           <div v-else class="space-y-2">
-            <div v-for="n in networks" :key="n.id" class="rounded-xl border overflow-hidden shadow-sm" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
+            <div v-for="op in incomingNetworks" :key="op.id" class="rounded-xl border px-4 py-2.5 flex items-center justify-between bg-sky-500/[0.06]" style="border-color: var(--puq-border-strong);">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold text-sky-500">{{ op.target }}</span>
+                <span class="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-400">
+                  <PuqLoader variant="spinner" size="xs" />
+                  <span>{{ dockerTaskStore.formatCMOpLabel(op) }}</span>
+                </span>
+              </div>
+              <span class="text-[11px]" style="color: var(--puq-text-muted);">Creating...</span>
+            </div>
+            <div v-for="n in visibleNetworks" :key="n.id" class="rounded-xl border overflow-hidden shadow-sm" style="background-color: var(--puq-bg-card); border-color: var(--puq-border-strong);">
               <div class="flex items-center justify-between px-4 py-2.5 cursor-pointer hover:bg-sky-500/5" @click="expandedNetworks[n.id] = !expandedNetworks[n.id]">
                 <div class="flex items-center gap-2">
                   <component :is="expandedNetworks[n.id] ? ChevronDown : ChevronRight" class="w-4 h-4" style="color: var(--puq-text-muted);" />
                   <span class="font-semibold">{{ n.name }}</span>
                   <span class="px-2 py-0.5 rounded text-[10px] font-mono" style="background-color: var(--puq-bg-muted); color: var(--puq-text-muted);">{{ n.name === 'none' && n.driver === 'null' ? 'none' : n.driver }}</span>
                   <span v-if="n.internal" class="px-2 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px]">internal</span>
+                  <span
+                    v-if="dockerTaskStore.getNetworkActiveOp(n.id) || dockerTaskStore.getNetworkActiveOp(n.name)"
+                    class="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-400"
+                  >
+                    <PuqLoader variant="spinner" size="xs" />
+                    <span>{{ dockerTaskStore.formatCMOpLabel((dockerTaskStore.getNetworkActiveOp(n.id) || dockerTaskStore.getNetworkActiveOp(n.name))!) }}</span>
+                  </span>
                 </div>
                 <button
                   v-if="!n.system"
                   type="button"
-                  :disabled="runtimeActionsDisabled || isBusy(`net-del:${n.id}`)"
+                  :disabled="runtimeActionsDisabled || isBusy(`net-del:${n.id}`) || Boolean(dockerTaskStore.getNetworkActiveOp(n.id) || dockerTaskStore.getNetworkActiveOp(n.name))"
                   class="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 cursor-pointer disabled:opacity-50"
                   @click.stop="requestDeleteNetwork(n)"
                 >
@@ -4313,6 +4816,94 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- SETTINGS -->
+        <template v-else-if="activeSection === 'settings'">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-semibold text-sm">Container Manager Settings</div>
+              <div class="text-[11px]" style="color: var(--puq-text-muted);">Global container logging defaults, quota volume alert thresholds, and scheduled cleanup actions.</div>
+            </div>
+            <button
+              type="button"
+              :disabled="isBusy('settings-save')"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] px-3.5 py-1.5 text-white font-semibold cursor-pointer disabled:opacity-50"
+              @click="saveSettings"
+            >
+              <PuqLoader variant="spinner" v-if="isBusy('settings-save')" class="w-3.5 h-3.5" />
+              <span>{{ isBusy('settings-save') ? 'Saving...' : 'Save Settings' }}</span>
+            </button>
+          </div>
+
+          <InlineErrorAlert :message="settingsModalError || null" />
+
+          <div class="grid gap-4 lg:grid-cols-2">
+            <div class="rounded-xl border p-4 space-y-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-card);">
+              <div class="font-semibold text-xs">Logging &amp; Quota Thresholds</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Default Log Driver</label>
+                  <input v-model="cmSettings.default_log_driver" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                </div>
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Log Size</label>
+                  <input v-model="cmSettings.default_log_max_size" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                </div>
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Log Files</label>
+                  <input v-model="cmSettings.default_log_max_file" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                </div>
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Quota Disk Warn (%)</label>
+                  <input v-model.number="cmSettings.warn_threshold_pct" type="number" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                </div>
+              </div>
+            </div>
+
+            <div class="rounded-xl border p-4 space-y-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-card);">
+              <div class="font-semibold text-xs">Task Queue &amp; Concurrency Limits</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Concurrent Migrations</label>
+                  <input v-model.number="cmSettings.max_concurrent_migrations" type="number" min="1" max="16" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                  <p class="mt-1 text-[10px]" style="color: var(--puq-text-muted);">Project relocations, quota volume moves &amp; backup moves (default 2).</p>
+                </div>
+                <div>
+                  <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Concurrent Backups</label>
+                  <input v-model.number="cmSettings.max_concurrent_backups" type="number" min="1" max="16" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
+                  <p class="mt-1 text-[10px]" style="color: var(--puq-text-muted);">Project backups &amp; restores queued beyond limit (default 2).</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="rounded-xl border p-4 space-y-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-card);">
+              <div class="font-semibold text-xs">Maintenance &amp; Scheduled Cleanup</div>
+              <p class="text-[11px]" style="color: var(--puq-text-muted);">
+                Weekly cron task <code class="font-mono text-[#0077e6]">Unused User Container Images Cleanup</code> runs automatically (configurable in <strong>Control Panel → Task Scheduler</strong> and <strong>Container Manager → Image</strong>).
+              </p>
+              <div class="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  :disabled="isBusy('img-prune') || isImagePruneRunning"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 font-medium cursor-pointer disabled:opacity-50"
+                  @click="pruneImages"
+                >
+                  <PuqLoader variant="spinner" v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3.5 h-3.5" />
+                  <span>{{ isImagePruneRunning ? 'Pruning...' : 'Prune Unused Images Now' }}</span>
+                </button>
+                <button
+                  type="button"
+                  :disabled="isBusy('vdisk-trim-all') || isTrimAllRunning"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50"
+                  @click="trimAllQuotaVolumes"
+                >
+                  <PuqLoader variant="spinner" v-if="isBusy('vdisk-trim-all') || isTrimAllRunning" class="w-3.5 h-3.5" />
+                  <span>{{ isTrimAllRunning ? 'Trimming All...' : 'TRIM All Quota Volumes' }}</span>
+                </button>
               </div>
             </div>
           </div>
@@ -4441,7 +5032,6 @@ onBeforeUnmount(() => {
     <!-- Create Project Modal -->
     <div v-if="showCreateProject" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('proj-create') && (showCreateProject = false)">
       <div class="relative w-full max-w-4xl max-h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="isBusy('proj-create')" label="Creating project..." />
         <div :inert="isBusy('proj-create')" class="flex flex-col flex-1 min-h-0">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm">Create Compose Project</span>
@@ -4457,11 +5047,19 @@ onBeforeUnmount(() => {
             <div>
               <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Storage Location</label>
               <select v-model="createProjPathMode" :disabled="isBusy('proj-create')" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);">
-                <option value="default">Default (@puq-docker-user)</option>
+                <option value="default">Managed Storage Pool</option>
                 <option value="share">Custom Shared Folder</option>
               </select>
             </div>
-            <div v-if="createProjPathMode === 'share'">
+            <div v-if="createProjPathMode === 'default'">
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Storage Pool</label>
+              <select v-model="createProjStorageId" :disabled="isBusy('proj-create')" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);">
+                <option v-for="s in cmStorages.filter((x) => x.enabled && x.type !== 'pbs' && x.content_types?.includes('projects'))" :key="s.id" :value="s.id">
+                  {{ s.name }}{{ s.is_default ? ' (Default)' : '' }}
+                </option>
+              </select>
+            </div>
+            <div v-else-if="createProjPathMode === 'share'">
               <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Folder Path</label>
               <div class="flex gap-1.5">
                 <input v-model="createProjCustomPath" type="text" :disabled="isBusy('proj-create')" class="flex-1 rounded-lg border px-2.5 py-1.5 font-mono" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
@@ -4489,7 +5087,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" :disabled="isBusy('proj-create')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showCreateProject = false">Cancel</button>
-          <button type="button" :disabled="isBusy('proj-create')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="submitCreateProject">
+          <button type="button" :disabled="isBusy('proj-create')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50" @click="submitCreateProject">
             <PuqLoader variant="spinner" v-if="isBusy('proj-create')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('proj-create') ? 'Creating...' : 'Create Project' }}</span>
           </button>
@@ -4498,42 +5096,14 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Create Network Modal -->
-    <div v-if="showCreateNetwork" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('net-create') && (showCreateNetwork = false)">
-      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="isBusy('net-create')" label="Creating network..." />
-        <div :inert="isBusy('net-create')">
-        <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <span class="font-semibold text-sm">Create Docker Network</span>
-          <button type="button" :disabled="isBusy('net-create')" class="cursor-pointer disabled:opacity-40" style="color: var(--puq-text-muted);" @click="showCreateNetwork = false"><X class="w-4 h-4" /></button>
-        </div>
-        <div class="p-5 space-y-3">
-          <InlineErrorAlert :message="createNetworkError || null" />
-          <input v-model="netForm.name" type="text" placeholder="Network Name" class="w-full rounded-lg border px-3 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
-          <select v-model="netForm.driver" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);">
-            <option value="bridge">bridge</option>
-            <option value="macvlan">macvlan</option>
-            <option value="ipvlan">ipvlan</option>
-          </select>
-          <input v-model="netForm.subnet" type="text" placeholder="Subnet (optional, e.g. 172.28.0.0/16)" class="w-full rounded-lg border px-3 py-1.5 font-mono" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
-          <input v-model="netForm.gateway" type="text" placeholder="Gateway (optional)" class="w-full rounded-lg border px-3 py-1.5 font-mono" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" />
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="netForm.internal" type="checkbox" /> Internal network (isolated)</label>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="netForm.enable_ipv6" type="checkbox" /> Enable IPv6</label>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="netForm.disable_masquerade" type="checkbox" /> Disable IP Masquerade</label>
-        </div>
-        <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <button type="button" :disabled="isBusy('net-create')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showCreateNetwork = false">Cancel</button>
-          <button type="button" :disabled="isBusy('net-create')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="createNetwork">
-            <PuqLoader variant="spinner" v-if="isBusy('net-create')" class="w-3.5 h-3.5" />
-            <span>{{ isBusy('net-create') ? 'Creating...' : 'Create' }}</span>
-          </button>
-        </div>
-        </div>
-      </div>
-    </div>
+    <CMNetworkModal
+      :open="showCreateNetwork"
+      @close="showCreateNetwork = false"
+      @queued="(msg) => { showCreateNetwork = false; setTaskQueuedBanner(msg, 'projects'); void loadNetworks() }"
+    />
 
     <!-- Registry Tag Download Modal -->
-    <div v-if="downloadTagModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="downloadTagModal.open = false">
+    <div v-if="downloadTagModal.open" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="downloadTagModal.open = false">
       <div class="w-full max-w-sm rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm truncate">Download {{ downloadTagModal.repo }}</span>
@@ -4544,7 +5114,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <button type="button" class="px-3 py-1.5 rounded-lg border cursor-pointer" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="downloadTagModal.open = false">Cancel</button>
-          <button type="button" :disabled="isBusy('img-pull')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="pullImageSSE(`${downloadTagModal.repo}:${downloadTagModal.tag || 'latest'}`); downloadTagModal.open = false; activeSection = 'image'">
+          <button type="button" :disabled="isBusy('img-pull')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50" @click="pullImageSSE(`${downloadTagModal.repo}:${downloadTagModal.tag || 'latest'}`); downloadTagModal.open = false; activeSection = 'image'">
             <PuqLoader variant="spinner" v-if="isBusy('img-pull')" class="w-3.5 h-3.5" />
             <span>{{ isBusy('img-pull') ? 'Downloading...' : 'Download' }}</span>
           </button>
@@ -4553,7 +5123,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Registry Settings Modal -->
-    <div v-if="showRegistrySettings" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="showRegistrySettings = false">
+    <div v-if="showRegistrySettings" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="showRegistrySettings = false">
       <div class="w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
         <div class="flex justify-between items-center px-5 py-3.5 border-b font-semibold text-sm" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span>Registry Settings</span>
@@ -4601,7 +5171,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               :disabled="isBusy('reg-save')"
-              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+              class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50"
               @click="saveRegistry"
             >
               <PuqLoader variant="spinner" v-if="isBusy('reg-save')" class="w-3.5 h-3.5" />
@@ -4612,50 +5182,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Settings Modal -->
-    <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('settings-save') && (showSettingsModal = false)">
-      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="isBusy('settings-save')" label="Saving settings..." />
-        <div :inert="isBusy('settings-save')">
-        <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <span class="font-semibold text-sm">Container Manager Global Settings</span>
-          <button type="button" :disabled="isBusy('settings-save')" class="cursor-pointer disabled:opacity-40" style="color: var(--puq-text-muted);" @click="showSettingsModal = false"><X class="w-4 h-4" /></button>
-        </div>
-        <div class="p-5 space-y-3">
-          <InlineErrorAlert :message="settingsModalError || null" />
-          <div class="grid grid-cols-2 gap-3">
-            <div><label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Default Log Driver</label><input v-model="cmSettings.default_log_driver" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" /></div>
-            <div><label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Log Size</label><input v-model="cmSettings.default_log_max_size" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" /></div>
-            <div><label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Max Log Files</label><input v-model="cmSettings.default_log_max_file" type="text" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" /></div>
-            <div><label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Quota Disk Warn (%)</label><input v-model.number="cmSettings.warn_threshold_pct" type="number" class="w-full rounded-lg border px-2.5 py-1.5" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong);" /></div>
-          </div>
-          <div class="rounded-xl border p-3 space-y-2 text-[11px]" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);">
-            <div class="font-semibold">Scheduled Unused Image Cleanup</div>
-            <div style="color: var(--puq-text-muted);">Weekly cron task <code class="font-mono text-sky-500">Unused User Container Images Cleanup</code> runs automatically (configurable in <strong>Control Panel → Task Scheduler</strong>).</div>
-            <button
-              type="button"
-              :disabled="isBusy('img-prune') || isImagePruneRunning"
-              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 cursor-pointer disabled:opacity-50"
-              @click="pruneImages"
-            >
-              <PuqLoader variant="spinner" v-if="isBusy('img-prune') || isImagePruneRunning" class="w-3 h-3" />
-              <span>{{ isImagePruneRunning ? 'Pruning...' : 'Prune Unused Images Now' }}</span>
-            </button>
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <button type="button" :disabled="isBusy('settings-save')" class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-45" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input); color: var(--puq-text);" @click="showSettingsModal = false">Cancel</button>
-          <button type="button" :disabled="isBusy('settings-save')" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50" @click="saveSettings">
-            <PuqLoader variant="spinner" v-if="isBusy('settings-save')" class="w-3.5 h-3.5" />
-            <span>{{ isBusy('settings-save') ? 'Saving...' : 'Save' }}</span>
-          </button>
-        </div>
-        </div>
-      </div>
-    </div>
-
     <!-- Image Details Modal -->
-    <div v-if="imageDetailsTarget" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="imageDetailsTarget = null">
+    <div v-if="imageDetailsTarget" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="imageDetailsTarget = null">
       <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <span class="font-semibold text-sm">{{ imageDetailsTarget.repository }}:{{ imageDetailsTarget.tag }}</span>
@@ -4667,7 +5195,7 @@ onBeforeUnmount(() => {
           <div>Tags: {{ imageDetailsTarget.repo_tags?.join(', ') || 'none' }}</div>
         </div>
         <div class="flex justify-end px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <button type="button" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer" @click="imageDetailsTarget = null">Close</button>
+          <button type="button" class="px-3 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer" @click="imageDetailsTarget = null">Close</button>
         </div>
       </div>
     </div>
@@ -4688,61 +5216,95 @@ onBeforeUnmount(() => {
       @done="quotaModal.open = false; loadQuotaVolumes()"
     />
 
-    <!-- Delete Project Confirmation Modal -->
-    <div v-if="deleteProjectModal.open && deleteProjectModal.project" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!deleteProjectModal.busy && (deleteProjectModal.open = false)">
-      <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="deleteProjectModal.busy" label="Deleting project..." />
-        <div :inert="deleteProjectModal.busy">
-        <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <div class="flex items-center gap-2 font-semibold text-sm text-rose-500">
-            <AlertTriangle class="w-4 h-4" />
-            <span>Delete Project: {{ deleteProjectModal.project.name }}</span>
-          </div>
-          <button type="button" :disabled="deleteProjectModal.busy" class="cursor-pointer" style="color: var(--puq-text-muted);" @click="deleteProjectModal.open = false"><X class="w-4 h-4" /></button>
-        </div>
-        <div class="p-5 space-y-3.5 text-xs">
-          <InlineErrorAlert :message="deleteProjectError || null" />
-          <p style="color: var(--puq-text-muted);">
-            Containers in this stack will be stopped and removed. Choose what to do with project files and Quota Volumes:
-          </p>
-          <label class="flex items-center gap-2 cursor-pointer p-2.5 rounded-xl border" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);">
-            <input v-model="deleteProjectModal.deleteFiles" type="checkbox" />
-            <span>Also delete project files (<code class="font-mono">compose.yaml</code> &amp; <code class="font-mono">.env</code>)</span>
-          </label>
-          <div v-if="deleteProjectModal.vdisks.length > 0" class="space-y-2">
-            <div class="font-semibold" style="color: var(--puq-text-muted);">Associated Quota Volumes (unchecked disks are kept and moved to <code class="font-mono">shared</code>):</div>
-            <label
-              v-for="vd in deleteProjectModal.vdisks"
-              :key="vd.id"
-              class="flex items-center justify-between gap-2 p-2.5 rounded-xl border cursor-pointer"
-              style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-card);"
-            >
-              <div class="flex items-center gap-2 min-w-0">
-                <input v-model="deleteProjectModal.deleteVDiskIds" type="checkbox" :value="vd.id" />
-                <div class="min-w-0">
-                  <div class="font-semibold truncate">Delete disk: {{ vd.name }}</div>
-                  <div class="font-mono text-[10px] truncate" style="color: var(--puq-text-muted);">{{ vd.image_path }}</div>
-                </div>
-              </div>
-              <span class="font-mono text-[11px] shrink-0">{{ formatBytes(vd.quota_bytes) }}</span>
-            </label>
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 px-5 py-3 border-t" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
-          <button type="button" :disabled="deleteProjectModal.busy" class="px-3 py-1.5 rounded-lg border text-xs cursor-pointer" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-input);" @click="deleteProjectModal.open = false">Cancel</button>
-          <button type="button" :disabled="deleteProjectModal.busy" class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50" @click="confirmDeleteProject">
-            <PuqLoader variant="spinner" v-if="deleteProjectModal.busy" class="w-3.5 h-3.5" />
-            <span>{{ deleteProjectModal.busy ? 'Deleting...' : 'Confirm Delete' }}</span>
+    <CMDeleteProjectModal
+      :open="deleteProjectModal.open"
+      :project="deleteProjectModal.project"
+      :default-delete-files="deleteProjectModal.deleteFiles"
+      @close="deleteProjectModal.open = false"
+      @queued="(id, name) => { deleteProjectModal.open = false; if (selectedProject?.project?.id === id) selectedProject = null; setTaskQueuedBanner(`Deleting project ${name}...`, 'projects'); void loadProjects() }"
+    />
+
+    <CMStorageModal
+      :open="storageModal.open"
+      :pool="storageModal.pool"
+      @close="storageModal.open = false"
+      @saved="loadCMStorages()"
+    />
+
+    <CMStorageInspectModal
+      :open="storageInspectModal.open"
+      :pool="storageInspectModal.pool"
+      :storages="cmStorages"
+      @close="storageInspectModal.open = false"
+      @cleaned="loadCMStorages()"
+      @open-project="(pid) => { activeSection = 'project'; void openProjectDetail(pid) }"
+      @relocate-project="(pid) => { const p = projects.find((x) => x.id === pid); if (p) { relocateModal = { open: true, project: p } } }"
+      @move-backup="(uri, srcId) => openMoveCMBackupModal(uri, srcId)"
+    />
+
+    <!-- Move Container Backup Modal -->
+    <div v-if="moveBackupModal.open" class="fixed inset-0 z-[95] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!moveBackupModal.busy && (moveBackupModal.open = false)">
+      <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <div class="font-semibold text-sm">Move / Copy Backup Archive</div>
+        <div class="font-mono text-[11px] truncate" style="color: var(--puq-text-muted);">{{ moveBackupModal.backupUri.split('/').pop() }}</div>
+        <label class="block">Target Storage Pool:
+          <select v-model="moveBackupModal.targetPoolId" class="mt-1 w-full rounded border px-2.5 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+            <option v-for="s in cmStorages.filter((x) => x.online && x.type !== 'pbs' && x.id !== moveBackupModal.sourcePoolId && x.content_types?.includes('backup'))" :key="s.id" :value="s.id">
+              {{ s.name }} ({{ s.type.toUpperCase() }})
+            </option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="moveBackupModal.deleteSource" type="checkbox" />
+          <span>Delete source archive after transfer (Move)</span>
+        </label>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" :disabled="moveBackupModal.busy" class="rounded-lg border px-3 py-1.5 cursor-pointer" style="border-color: var(--puq-border);" @click="moveBackupModal.open = false">Cancel</button>
+          <button type="button" :disabled="!moveBackupModal.targetPoolId || moveBackupModal.busy" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-4 py-1.5 text-white font-semibold disabled:opacity-50 cursor-pointer" @click="submitMoveCMBackup">
+            <PuqLoader v-if="moveBackupModal.busy" variant="spinner" size="xs" />
+            <span>{{ moveBackupModal.deleteSource ? 'Move' : 'Copy' }}</span>
           </button>
-        </div>
         </div>
       </div>
     </div>
 
+    <CMBackupModal
+      :open="backupModal.open"
+      :projects="projects.map((p) => ({ id: p.id, name: p.name }))"
+      :storages="cmStorages"
+      :initial-project-id="backupModal.projectId"
+      @close="backupModal.open = false"
+      @queued="(msg) => { backupModal.open = false; setTaskQueuedBanner(msg, 'backups') }"
+    />
+
+    <CMRestoreModal
+      :open="restoreModal.open"
+      :backup="restoreModal.backup"
+      :storages="cmStorages"
+      @close="restoreModal.open = false"
+      @queued="(msg) => { restoreModal.open = false; setTaskQueuedBanner(msg, 'backups') }"
+    />
+
+    <CMBackupJobModal
+      :open="backupJobModal.open"
+      :job="backupJobModal.job"
+      :projects="projects.map((p) => ({ id: p.id, name: p.name }))"
+      :storages="cmStorages"
+      @close="backupJobModal.open = false"
+      @saved="loadCMBackupJobs()"
+    />
+
+    <CMRelocateModal
+      :open="relocateModal.open"
+      :project="relocateModal.project"
+      :storages="cmStorages"
+      @close="relocateModal.open = false"
+      @queued="(msg) => { relocateModal.open = false; setTaskQueuedBanner(msg, 'storage') }"
+    />
+
     <!-- Delete Quota Volume Confirmation Modal -->
     <div v-if="deleteQuotaModal.open && deleteQuotaModal.volume" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!deleteQuotaModal.busy && (deleteQuotaModal.open = false)">
       <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="deleteQuotaModal.busy" label="Deleting quota volume..." />
         <div :inert="deleteQuotaModal.busy">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <div class="flex items-center gap-2 font-semibold text-sm text-rose-500">
@@ -4780,7 +5342,6 @@ onBeforeUnmount(() => {
     <!-- Reusable Confirmation Modal -->
     <div v-if="confirmModal.open" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!confirmModal.busy && (confirmModal.open = false)">
       <div class="relative w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <WindowLoaderOverlay :loading="confirmModal.busy" label="Applying..." />
         <div :inert="confirmModal.busy">
         <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
           <div class="flex items-center gap-2 font-semibold text-sm" :class="confirmModal.danger ? 'text-rose-500' : 'text-sky-500'">
@@ -4799,7 +5360,7 @@ onBeforeUnmount(() => {
             type="button"
             :disabled="confirmModal.busy"
             class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-            :class="confirmModal.danger ? 'bg-rose-600 hover:bg-rose-500' : 'bg-sky-600 hover:bg-sky-500'"
+            :class="confirmModal.danger ? 'bg-rose-600 hover:bg-rose-500' : 'bg-[#0077e6] hover:bg-[#0066cc]'"
             @click="runConfirmModal"
           >
             <PuqLoader variant="spinner" v-if="confirmModal.busy" class="w-3.5 h-3.5" />

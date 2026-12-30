@@ -13,10 +13,14 @@ export interface VisualPort {
 }
 
 export interface VisualMount {
+  mount_id?: string
+  volume_uuid?: string
+  storage_id?: string
   source: string
   target: string
   read_only?: boolean
   type?: string
+  backup?: boolean
 }
 
 export interface VisualService {
@@ -257,16 +261,25 @@ const hasHostTimezone = computed(() =>
   Boolean(svc.value?.mount_timezone) || hasVolumeTarget('/etc/localtime') || hasVolumeTarget('/usr/share/zoneinfo'),
 )
 
+function defaultMountBackup(source: string, target: string): boolean {
+  const s = (source || '').trim()
+  const t = (target || '').trim()
+  for (const sysPath of ['/etc/localtime', '/usr/share/zoneinfo', '/var/run/docker.sock', '/run/docker.sock']) {
+    if (s === sysPath || s.startsWith(sysPath + '/') || t === sysPath) return false
+  }
+  return true
+}
+
 function toggleHostTimezone(checked: boolean) {
   if (!svc.value) return
   svc.value.volumes = svc.value.volumes || []
   svc.value.mount_timezone = checked
   if (checked) {
     if (!hasVolumeTarget('/etc/localtime')) {
-      svc.value.volumes.push({ source: '/etc/localtime', target: '/etc/localtime', read_only: true, type: 'bind' })
+      svc.value.volumes.push({ source: '/etc/localtime', target: '/etc/localtime', read_only: true, type: 'bind', backup: false })
     }
     if (!hasVolumeTarget('/usr/share/zoneinfo')) {
-      svc.value.volumes.push({ source: '/usr/share/zoneinfo', target: '/usr/share/zoneinfo', read_only: true, type: 'bind' })
+      svc.value.volumes.push({ source: '/usr/share/zoneinfo', target: '/usr/share/zoneinfo', read_only: true, type: 'bind', backup: false })
     }
   } else {
     svc.value.volumes = svc.value.volumes.filter((v) => v.target !== '/etc/localtime' && v.target !== '/usr/share/zoneinfo')
@@ -278,7 +291,7 @@ function togglePresetMount(source: string, target: string, checked: boolean) {
   svc.value.volumes = svc.value.volumes || []
   if (checked) {
     if (!hasVolumeTarget(target)) {
-      svc.value.volumes.push({ source, target, read_only: true, type: 'bind' })
+      svc.value.volumes.push({ source, target, read_only: true, type: 'bind', backup: defaultMountBackup(source, target) })
     }
   } else {
     svc.value.volumes = svc.value.volumes.filter((v) => v.target !== target)
@@ -553,14 +566,15 @@ onMounted(async () => {
         <div class="p-3.5 space-y-2">
           <div v-if="!svc.volumes?.length" class="text-[11px]" style="color: var(--puq-text-subtle);">No volume mounts configured.</div>
           <div v-if="svc.volumes?.length" class="grid grid-cols-12 gap-2 text-[10px] uppercase tracking-wider px-0.5 font-semibold" style="color: var(--puq-text-muted);">
-            <div class="col-span-5">Host Path (NAS)</div>
+            <div class="col-span-4">Host Path (NAS)</div>
             <div class="col-span-1 text-center">→</div>
             <div class="col-span-3">Container Path</div>
             <div class="col-span-2">Access</div>
+            <div class="col-span-1 text-center">Backup</div>
             <div class="col-span-1" />
           </div>
           <div v-for="(v, vi) in svc.volumes" :key="vi" class="grid grid-cols-12 gap-2 items-center">
-            <div class="col-span-5 flex items-center gap-1">
+            <div class="col-span-4 flex items-center gap-1">
               <input v-model="v.source" type="text" placeholder="/mnt/volumes/.../@shares/..." class="flex-1 min-w-0 rounded-lg border px-2 py-1 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20" style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);" />
               <button
                 type="button"
@@ -583,6 +597,13 @@ onMounted(async () => {
               <option value="false">Read/Write (rw)</option>
               <option value="true">Read-Only (ro)</option>
             </select>
+            <label class="col-span-1 flex items-center justify-center gap-1 cursor-pointer" title="Include this mount in container project backups">
+              <input
+                type="checkbox"
+                :checked="v.backup !== undefined ? v.backup : defaultMountBackup(v.source, v.target)"
+                @change="v.backup = ($event.target as HTMLInputElement).checked"
+              />
+            </label>
             <button type="button" class="col-span-1 text-rose-500 hover:text-rose-400 cursor-pointer flex justify-center" @click="svc.volumes?.splice(vi, 1)">
               <Trash2 class="w-3.5 h-3.5" />
             </button>

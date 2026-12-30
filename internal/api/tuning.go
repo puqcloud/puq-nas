@@ -5,8 +5,11 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"time"
 
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
@@ -91,6 +94,12 @@ func (s *Server) handleSystemKernelTuningApply(w http.ResponseWriter, r *http.Re
 	if prof := r.URL.Query().Get("profile"); prof != "" {
 		opts.ProfileOverride = prof
 	}
+	jobID := fmt.Sprintf("kernel-tuning-%d", time.Now().UTC().UnixNano())
 	rep := system.ApplyKernelTuning(opts)
+	jobs.MirrorJob(jobs.Job{
+		ID: jobID, Zone: jobs.ZoneSystem, Title: "Apply Kernel Tuning Profile",
+		Phase: "Completed", Type: "kernel_tuning_apply", Service: "system", Target: cfg.Mode,
+		Status: jobs.StatusCompleted, Progress: 100,
+	})
 	writeJSON(w, http.StatusOK, rep)
 }

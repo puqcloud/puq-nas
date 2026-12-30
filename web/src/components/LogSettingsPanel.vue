@@ -55,6 +55,7 @@ const form = reactive<LogSettings>({
   categories: {
     services: true,
     system: true,
+    storage: true,
     audit: true,
     apps: true,
     docker: true,
@@ -110,7 +111,7 @@ function applySettings(s: LogSettings) {
   form.docker_min_level = s.docker_min_level || 'INFO'
   form.rate_limit_per_min = s.rate_limit_per_min ?? 600
   form.muted_sources = Array.isArray(s.muted_sources) ? [...s.muted_sources] : []
-  form.categories = { ...s.categories, vms: s.categories?.vms ?? true }
+  form.categories = { ...s.categories, storage: s.categories?.storage ?? true, vms: s.categories?.vms ?? true }
   form.syslog = { ...s.syslog }
 }
 
@@ -416,12 +417,12 @@ onMounted(() => {
       <div class="border-t border-slate-800/80 pt-3">
         <div class="mb-2 text-[11px] font-semibold uppercase text-slate-400">Collected Sources</div>
         <div class="flex flex-wrap gap-4 text-slate-200">
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.services" type="checkbox" class="rounded" /><span>PUQ-NAS Services</span></label>
           <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.system" type="checkbox" class="rounded" /><span>System &amp; Kernel (dmesg)</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.storage" type="checkbox" class="rounded" /><span>Storage &amp; File Services</span></label>
           <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.audit" type="checkbox" class="rounded" /><span>Audit &amp; Security</span></label>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.apps" type="checkbox" class="rounded" /><span>PUQ Applications</span></label>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.docker" type="checkbox" class="rounded" /><span>Docker Containers</span></label>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.vms" type="checkbox" class="rounded" /><span>Virtual Machines</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.apps" type="checkbox" class="rounded" /><span>App Center &amp; Packages</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.docker" type="checkbox" class="rounded" /><span>Container Manager</span></label>
+          <label class="flex items-center gap-2 cursor-pointer"><input v-model="form.categories.vms" type="checkbox" class="rounded" /><span>Virtual Machine Manager</span></label>
         </div>
       </div>
     </div>

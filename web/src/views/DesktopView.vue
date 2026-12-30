@@ -23,6 +23,7 @@ import {
   RotateCcw,
   ScrollText,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
   Thermometer,
@@ -39,15 +40,21 @@ import DesktopWindow from '../desktop/DesktopWindow.vue'
 import { DESKTOP_APPS, getAppDef, useWindowManager } from '../desktop/useWindowManager'
 import { useTheme, type ThemeMode } from '../desktop/useTheme'
 import { onServerEvent, closeEventSource } from '../desktop/useEventStream'
-import { clearToasts } from '../desktop/useToastStore'
+import { clearToasts, pushToast } from '../desktop/useToastStore'
 import { useConnectionWatchdog } from '../desktop/useConnectionWatchdog'
 import { useFileTaskStore } from '../desktop/useFileTaskStore'
 import { useDockerTaskStore, type DockerTaskFilterTab } from '../desktop/useDockerTaskStore'
 import { useVMTaskStore } from '../desktop/useVMTaskStore'
+import { useTaskStore } from '../desktop/useTaskStore'
 import { useVMDetailWindows } from '../desktop/useVMDetailWindows'
 import { PAYPAL_DONATE_URL, PUQ_GITHUB_URL, PUQ_WEBSITE_URL } from '../desktop/links'
 import { generateQRCodeDataURL } from '../utils/qrcode'
 import { fetchWithTimeout } from '../utils/fetchWithTimeout'
+import {
+  deriveServiceHealthOverride,
+  deriveStorageHealthTone,
+  type ServiceHealthItem,
+} from '../desktop/healthStatus'
 import type {
   AppId,
   DesktopShortcut,
@@ -86,6 +93,7 @@ import AppTrayBar from '../components/AppTrayBar.vue'
 import FileTaskMonitor from '../components/FileTaskMonitor.vue'
 import ContainerTaskMonitor from '../components/ContainerTaskMonitor.vue'
 import VMTaskMonitor from '../components/VMTaskMonitor.vue'
+import BaseTaskMonitor from '../components/BaseTaskMonitor.vue'
 import VMDetailWindow from '../components/vmm/VMDetailWindow.vue'
 
 const props = defineProps<{ state: RuntimeState }>()
@@ -93,6 +101,7 @@ const emit = defineEmits<{ (e: 'refresh'): void; (e: 'auth-expired'): void }>()
 
 const { theme, setTheme } = useTheme()
 const vmTaskStore = useVMTaskStore()
+const unifiedTaskStore = useTaskStore('all')
 const {
   vmWindows,
   closeVMWindow,
@@ -131,6 +140,7 @@ const APP_PERM_KEY: Record<AppId, string> = {
   'file-tasks': 'file_manager',
   'docker-tasks': 'container_manager',
   'vm-tasks': 'virtual_machine_manager',
+  'system-tasks': 'web_ui',
   about: 'web_ui',
   'web-shell': 'ssh',
 }
@@ -225,15 +235,30 @@ const showMainMenu = ref(false)
 const showWidgets = ref(true)
 const widgetsZIndex = ref(10)
 const showWidgetPicker = ref(false)
-const enabledWidgets = ref<Record<WidgetKey, boolean>>({
+const enabledWidgets = ref<Record<string, boolean>>({
   users: true,
   storage: true,
   health: true,
   resources: true,
   thermal: true,
 })
+const storageFetchError = ref(false)
+let storageConsecutiveErrors = 0
+let lastStorageFetchAt = 0
+const servicesHealth = ref<ServiceHealthItem[]>([])
+const servicesFetchError = ref(false)
 const thermalSensors = ref<SensorsSnapshot | null>(null)
 const fanCtrlStatus = ref<FanControllerStatus | null>(null)
+
+interface AppWidgetItem {
+  app_id: string
+  app_name: string
+  title: string
+  status: string
+  refresh_sec: number
+  data?: Record<string, unknown>
+}
+const appWidgets = ref<AppWidgetItem[]>([])
 const desktopShortcuts = ref<DesktopShortcut[]>([{ app_id: 'control-panel', col: 0, row: 0 }])
 
 const selectedLanNIC = ref('')
@@ -374,7 +399,7 @@ const powerPreflight = ref<PowerPreflight | null>(null)
 const powerPreflightLoading = ref(false)
 const powerForceAck = ref(false)
 const activePowerMode = ref<'restarting' | 'reconnecting' | 'shutting_down' | 'powered_off' | null>(null)
-const rebootCountdown = ref(180)
+const rebootCountdown = ref(600)
 const powerStatusNote = ref('')
 
 const {
@@ -406,6 +431,8 @@ let lastJobFetchAt = 0
 
 let fastTimer: number | null = null
 let tickTimer: number | null = null
+let servicesTimer: number | null = null
+let servicesInFlight = false
 let powerTimer: number | null = null
 let powerCountdownTimer: number | null = null
 const sseUnsubs: Array<() => void> = []
@@ -429,6 +456,7 @@ const APP_ICONS: Record<AppId, typeof Settings> = {
   'file-tasks': Archive,
   'docker-tasks': Box,
   'vm-tasks': Cpu,
+  'system-tasks': Activity,
   about: Info,
   'web-shell': Terminal,
 }
@@ -643,9 +671,114 @@ const activeLanNIC = computed(() => {
 })
 
 const lanPrimaryIP = computed(() => {
-  const ip = activeLanNIC.value?.ipv4?.[0] || ''
+  const direct = activeLanNIC.value?.ipv4?.[0] || ''
+  if (direct) return direct.split('/')[0]
+  const nics = sysInfo.value?.interfaces || []
+  const withIP = nics.filter((n) => Array.isArray(n.ipv4) && n.ipv4.length > 0)
+  const preferred =
+    withIP.find((n) => /^(vmbr|br|bond)/i.test(n.name)) ||
+    withIP.find((n) => n.name !== 'lo') ||
+    withIP[0]
+  const ip = preferred?.ipv4?.[0] || ''
   return ip ? ip.split('/')[0] : 'No IP'
 })
+
+const WIDGET_ORDER_KEY = 'puqnas.desktop.widgetOrder.v1'
+const DEFAULT_WIDGET_ORDER: string[] = ['users', 'storage', 'health', 'resources', 'thermal']
+const widgetOrder = ref<string[]>(loadWidgetOrder())
+const draggingWidget = ref<string | null>(null)
+const widgetDropTarget = ref<{ key: string; position: 'before' | 'after' } | null>(null)
+
+function appWidgetKey(aw: AppWidgetItem): string {
+  return `app:${aw.app_id}`
+}
+
+function isWidgetEnabled(key: string): boolean {
+  return enabledWidgets.value[key] !== false
+}
+
+function getWidgetOrder(key: string): number {
+  const idx = widgetOrder.value.indexOf(key)
+  if (idx >= 0) return idx
+  return widgetOrder.value.length + 1
+}
+
+function syncAppWidgetsIntoOrder(items: AppWidgetItem[]) {
+  const next = [...widgetOrder.value]
+  let changed = false
+  for (const aw of items) {
+    const k = appWidgetKey(aw)
+    if (!next.includes(k)) {
+      next.push(k)
+      changed = true
+    }
+  }
+  if (changed) {
+    widgetOrder.value = next
+  }
+}
+
+function loadWidgetOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(WIDGET_ORDER_KEY)
+    if (!raw) return [...DEFAULT_WIDGET_ORDER]
+    const parsed = JSON.parse(raw) as string[]
+    if (!Array.isArray(parsed)) return [...DEFAULT_WIDGET_ORDER]
+    const valid = parsed.filter(
+      (k): k is string =>
+        typeof k === 'string' && (DEFAULT_WIDGET_ORDER.includes(k) || k.startsWith('app:')),
+    )
+    for (const k of DEFAULT_WIDGET_ORDER) {
+      if (!valid.includes(k)) valid.push(k)
+    }
+    return valid
+  } catch {
+    return [...DEFAULT_WIDGET_ORDER]
+  }
+}
+
+function onWidgetDragStart(key: string) {
+  draggingWidget.value = key
+  widgetDropTarget.value = null
+}
+
+function onWidgetDragOver(evt: DragEvent, targetKey: string) {
+  if (!draggingWidget.value || draggingWidget.value === targetKey) return
+  const el = evt.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const pos: 'before' | 'after' = evt.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  widgetDropTarget.value = { key: targetKey, position: pos }
+}
+
+function clearWidgetDragState() {
+  draggingWidget.value = null
+  widgetDropTarget.value = null
+}
+
+function onWidgetDrop(targetKey: string) {
+  const src = draggingWidget.value
+  const pos = widgetDropTarget.value?.key === targetKey ? widgetDropTarget.value.position : 'before'
+  clearWidgetDragState()
+  if (!src || src === targetKey) return
+  const next = [...widgetOrder.value]
+  if (!next.includes(src)) next.push(src)
+  if (!next.includes(targetKey)) next.push(targetKey)
+  const fromIdx = next.indexOf(src)
+  if (fromIdx < 0) return
+  next.splice(fromIdx, 1)
+  const toIdx = next.indexOf(targetKey)
+  if (toIdx < 0) return
+  const insertAt = pos === 'after' ? toIdx + 1 : toIdx
+  next.splice(insertAt, 0, src)
+  widgetOrder.value = next
+  try {
+    localStorage.setItem(WIDGET_ORDER_KEY, JSON.stringify(next))
+  } catch {
+    // ignore quota errors
+  }
+  void savePreferences({ widget_order: next } as Partial<UserPreferences>).catch(() => {})
+}
 
 const widgetNetSeries = computed(() => {
   const txVals = history.value.map((h) => {
@@ -680,58 +813,83 @@ const widgetNetSeries = computed(() => {
   }
 })
 
+const hasCrashedPoolOrVolume = computed(() => {
+  const ov = storageOverview.value
+  if (!ov) return false
+  if (ov.pools?.some((p) => p.health_status === 'crashed' || p.state === 'critical')) return true
+  if (ov.volumes?.some((v) => v.state === 'critical' || v.pool_health_status === 'crashed' || Boolean(v.read_only))) return true
+  return false
+})
+
 const storageDisplayState = computed(() => storageOverview.value?.state || storageOverview.value?.health_status || '')
 
+const serviceHealthOverride = computed(() =>
+  deriveServiceHealthOverride(servicesHealth.value, servicesFetchError.value),
+)
+
+const storageStartingDuringBoot = computed(() => {
+  if (storageOverview.value) return false
+  if (props.state.startup_initializing) return true
+  return servicesHealth.value.some((s) => s.id === 'storage' && (s.state === 'starting' || s.state === 'stopped'))
+})
+
 const healthOverallTone = computed<'healthy' | 'syncing' | 'warn' | 'degraded'>(() => {
-  const st = storageDisplayState.value
-  if (st === 'critical' || st === 'crashed' || st === 'degraded') return 'degraded'
-  if (
-    ['syncing', 'synchronizing', 'scrubbing', 'defragmenting', 'resyncing', 'repairing', 'replacing', 'expanding', 'reshaping', 'creating', 'removing'].includes(st)
-  ) {
-    return 'syncing'
-  }
-  if (st === 'warning' || st === 'locked' || !props.state.md0_ro) return 'warn'
+  if (storageStartingDuringBoot.value) return 'syncing'
+  const storageTone = deriveStorageHealthTone(
+    storageOverview.value,
+    storageFetchError.value,
+    storageLoadAttempted.value,
+    props.state.md0_ro,
+  )
+  const svcOv = serviceHealthOverride.value
+  if (storageTone === 'degraded' || svcOv?.tone === 'degraded') return 'degraded'
+  if (storageTone === 'syncing') return 'syncing'
+  if (storageTone === 'warn' || svcOv?.tone === 'warn') return 'warn'
   return 'healthy'
 })
 
 const healthOverallLabel = computed(() => {
-  switch (storageDisplayState.value) {
-    case 'degraded':
-      return 'Degraded'
-    case 'critical':
-    case 'crashed':
-      return 'Critical'
-    case 'synchronizing':
-    case 'syncing':
-      return 'Synchronizing'
-    case 'scrubbing':
-      return 'Scrubbing'
-    case 'defragmenting':
-      return 'Defragmenting'
-    case 'resyncing':
-      return 'Resyncing'
-    case 'repairing':
-      return 'Repairing'
-    case 'replacing':
-      return 'Replacing'
-    case 'expanding':
-      return 'Expanding'
-    case 'reshaping':
-      return 'Reshaping'
-    case 'creating':
-      return 'Creating'
-    case 'removing':
-      return 'Removing'
-    case 'warning':
-      return 'Attention'
-    case 'locked':
-      return 'Locked'
-    default:
-      return !props.state.md0_ro ? 'Attention' : 'Healthy'
+  if (storageStartingDuringBoot.value) {
+    return 'Starting Storage…'
   }
+  if (storageFetchError.value || (!storageOverview.value && storageLoadAttempted.value)) {
+    return 'Storage Unavailable'
+  }
+  if (storageOverview.value?.pools?.some((p) => p.health_status === 'crashed' || p.state === 'critical')) {
+    return 'Storage Crashed'
+  }
+  if (storageOverview.value?.volumes?.some((v) => Boolean(v.read_only))) {
+    return 'Volume Read-Only'
+  }
+  const st = storageDisplayState.value
+  if (st === 'degraded') return 'Degraded'
+  if (st === 'critical' || st === 'crashed') return 'Critical'
+  if (st === 'synchronizing' || st === 'syncing') return 'Synchronizing'
+  if (st === 'scrubbing') return 'Scrubbing'
+  if (st === 'defragmenting') return 'Defragmenting'
+  if (st === 'resyncing') return 'Resyncing'
+  if (st === 'repairing') return 'Repairing'
+  if (st === 'replacing') return 'Replacing'
+  if (st === 'expanding') return 'Expanding'
+  if (st === 'reshaping') return 'Reshaping'
+  if (st === 'creating') return 'Creating'
+  if (st === 'removing') return 'Removing'
+  if (st === 'warning') return 'Attention'
+  if (st === 'locked') return 'Locked'
+  if (serviceHealthOverride.value) return serviceHealthOverride.value.label
+  return !props.state.md0_ro ? 'Attention' : 'Healthy'
 })
 
 const healthOverallSummary = computed(() => {
+  if (storageStartingDuringBoot.value) {
+    return 'Storage service is starting up…'
+  }
+  if (storageFetchError.value || (!storageOverview.value && storageLoadAttempted.value)) {
+    return 'Storage service did not respond or is recovering.'
+  }
+  if (serviceHealthOverride.value) {
+    return serviceHealthOverride.value.summary
+  }
   if (healthOverallTone.value === 'healthy') {
     const h = (props.state.hostname || '').trim()
     return h ? `${h} is working well.` : 'Your PUQ-NAS is working well.'
@@ -806,12 +964,21 @@ async function loadUserPreferences() {
     }
     if (prefs.enabled_widgets) {
       enabledWidgets.value = {
+        ...prefs.enabled_widgets,
         users: prefs.enabled_widgets.users ?? true,
         storage: prefs.enabled_widgets.storage ?? true,
         health: prefs.enabled_widgets.health ?? true,
         resources: prefs.enabled_widgets.resources ?? true,
         thermal: prefs.enabled_widgets.thermal ?? true,
       }
+    }
+    const savedOrder = (prefs as UserPreferences & { widget_order?: string[] }).widget_order
+    if (Array.isArray(savedOrder) && savedOrder.length > 0) {
+      const merged = savedOrder.filter((k) => DEFAULT_WIDGET_ORDER.includes(k) || k.startsWith('app:'))
+      for (const k of DEFAULT_WIDGET_ORDER) {
+        if (!merged.includes(k)) merged.push(k)
+      }
+      widgetOrder.value = merged
     }
     showWidgets.value = prefs.show_widgets ?? true
   } catch {
@@ -908,24 +1075,57 @@ async function fetchSystemAndStorage() {
   if (systemStorageInFlight) return
   systemStorageInFlight = true
   try {
-    const [infoRes, stRes] = await Promise.all([
-      fetchWithTimeout('/api/v1/system/info', { cache: 'no-store' }, 8000),
-      fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 8000),
+    const [infoOutcome, stOutcome] = await Promise.allSettled([
+      fetchWithTimeout('/api/v1/system/info', { cache: 'no-store' }, 12000),
+      fetchWithTimeout('/api/v1/storage/overview', { cache: 'no-store' }, 12000),
     ])
-    if (infoRes.ok) {
-      sysInfo.value = (await infoRes.json()) as SystemInfo
+    if (infoOutcome.status === 'fulfilled' && infoOutcome.value.ok) {
+      sysInfo.value = (await infoOutcome.value.json()) as SystemInfo
       if (!selectedLanNIC.value && sysInfo.value.interfaces.length > 0) {
         selectedLanNIC.value = sysInfo.value.interfaces[0].name
       }
     }
-    if (stRes.ok) {
-      storageOverview.value = (await stRes.json()) as StorageOverview
+    if (stOutcome.status === 'fulfilled' && stOutcome.value.ok) {
+      storageOverview.value = (await stOutcome.value.json()) as StorageOverview
+      storageFetchError.value = false
+      storageConsecutiveErrors = 0
+      lastStorageFetchAt = Date.now()
+    } else {
+      storageConsecutiveErrors += 1
+      if (storageOverview.value !== null && storageConsecutiveErrors < 2) {
+        storageFetchError.value = false
+      } else {
+        storageFetchError.value = true
+      }
     }
   } catch {
-    // Ignore transient failure.
+    storageConsecutiveErrors += 1
+    if (storageOverview.value === null || storageConsecutiveErrors >= 2) {
+      storageFetchError.value = true
+    }
   } finally {
     systemStorageInFlight = false
     storageLoadAttempted.value = true
+  }
+}
+
+async function fetchServicesHealth() {
+  if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  if (servicesInFlight) return
+  servicesInFlight = true
+  try {
+    const res = await fetchWithTimeout('/api/v1/services', { cache: 'no-store' }, 4000)
+    if (!res.ok) {
+      servicesFetchError.value = true
+      return
+    }
+    const body = (await res.json()) as { services?: ServiceHealthItem[] }
+    servicesHealth.value = body.services || []
+    servicesFetchError.value = false
+  } catch {
+    servicesFetchError.value = true
+  } finally {
+    servicesInFlight = false
   }
 }
 
@@ -1139,8 +1339,8 @@ function hideWidgetsPanel() {
   void savePreferences({ show_widgets: false }).catch(() => {})
 }
 
-function toggleWidgetItem(key: WidgetKey) {
-  enabledWidgets.value[key] = !enabledWidgets.value[key]
+function toggleWidgetItem(key: string) {
+  enabledWidgets.value[key] = !isWidgetEnabled(key)
   void savePreferences({ enabled_widgets: { ...enabledWidgets.value } }).catch(() => {})
 }
 
@@ -1150,6 +1350,20 @@ async function fetchThermalSensors() {
     const res = await fetch('/api/v1/system/sensors', { cache: 'no-store' })
     if (res.ok) {
       thermalSensors.value = (await res.json()) as SensorsSnapshot
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function fetchAppWidgets() {
+  if (!canUseWidgets.value) return
+  try {
+    const res = await fetch('/api/v1/apps/widgets', { cache: 'no-store' })
+    if (res.ok) {
+      const data = (await res.json()) as { widgets?: AppWidgetItem[] }
+      appWidgets.value = data.widgets || []
+      syncAppWidgetsIntoOrder(appWidgets.value)
     }
   } catch {
     // Non-fatal.
@@ -1317,6 +1531,7 @@ function teardownDesktopSession() {
   fileTaskStore.stopPolling()
   dockerTaskStore.stopPolling()
   vmTaskStore.stopStream(true)
+  unifiedTaskStore.stopTaskStream()
   closeAllVMWindows()
   closeEventSource()
   clearToasts()
@@ -1415,7 +1630,7 @@ async function executePowerAction() {
       }
       confirmPowerAction.value = null
       activePowerMode.value = 'restarting'
-      rebootCountdown.value = 180
+      rebootCountdown.value = 600
       powerStatusNote.value = 'Waiting for system reboot...'
 
       let sawOffline = false
@@ -1556,9 +1771,11 @@ onMounted(() => {
   fetchTelemetry()
   fetchSystemAndStorage()
   void fetchNotifications()
+  void fetchServicesHealth()
   void fetchOnlineUpdate()
   if (canUseWidgets.value) {
     void fetchThermalSensors()
+    void fetchAppWidgets()
   }
   if (canUseApp('file-manager')) {
     fileTaskStore.startPolling(props.state.username || 'admin')
@@ -1569,21 +1786,50 @@ onMounted(() => {
   if (canUseApp('virtual-machine-manager')) {
     vmTaskStore.startStream()
   }
+  unifiedTaskStore.startTaskStream()
   fastTimer = window.setInterval(() => {
     const storageBusy = Boolean(
       storageOverview.value?.system_sync_job?.busy ||
       storageOverview.value?.pools?.some((p) => Boolean(p.active_job?.busy)),
     )
+    if (
+      !systemStorageInFlight &&
+      (storageFetchError.value ||
+        !storageOverview.value ||
+        Boolean(storageOverview.value?.initializing) ||
+        Date.now() - lastStorageFetchAt >= 15000)
+    ) {
+      void fetchSystemAndStorage()
+    }
     if (storageBusy && Date.now() - lastTelemetryAt < 4000) return
     void fetchTelemetry()
   }, 3000)
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
+  servicesTimer = window.setInterval(() => {
+    void fetchServicesHealth()
+  }, 10000)
   window.setTimeout(() => {
     emit('refresh')
   }, 3000)
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      void fetchTelemetry()
+      void fetchSystemAndStorage()
+      if (canUseWidgets.value) {
+        void fetchThermalSensors()
+        void fetchAppWidgets()
+      }
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  sseUnsubs.push(() => document.removeEventListener('visibilitychange', onVisibilityChange))
   sseUnsubs.push(
+    onServerEvent('network.changed', () => {
+      void fetchSystemAndStorage()
+      void fetchTelemetry()
+    }),
     onServerEvent('storage.changed', () => {
       const now = Date.now()
       if (now - lastJobFetchAt >= 3000) {
@@ -1635,7 +1881,55 @@ onMounted(() => {
     }),
   )
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('message', onAppBridgeMessage)
+  sseUnsubs.push(() => window.removeEventListener('message', onAppBridgeMessage))
 })
+
+const activeStartupBanner = computed<{ active: boolean; kind: 'docker' | 'vm' | 'system'; phase: string }>(() => {
+  const rawPhase = props.state.startup_phase || ''
+  if (props.state.startup_initializing) {
+    const kind = /docker|container/i.test(rawPhase) ? 'docker' : /virtual machine|\bvm\b/i.test(rawPhase) ? 'vm' : 'system'
+    return { active: true, kind, phase: rawPhase || 'Mounting encrypted storage pools and starting Stage 2 services...' }
+  }
+  const startingVM = servicesHealth.value.find(
+    (s) => s.id === 'vm' && ((s.state || '').toLowerCase() === 'starting' || (s.health_detail || '').toLowerCase().startsWith('initializing:')),
+  )
+  if (startingVM) {
+    return { active: true, kind: 'vm', phase: startingVM.health_detail || 'Starting Virtual Machine Manager...' }
+  }
+  const startingApps = servicesHealth.value.find(
+    (s) => s.id === 'apps' && ((s.state || '').toLowerCase() === 'starting' || (s.health_detail || '').toLowerCase().startsWith('initializing:')),
+  )
+  if (startingApps) {
+    return { active: true, kind: 'docker', phase: startingApps.health_detail || 'Starting Docker Engine & applications...' }
+  }
+  return { active: false, kind: 'system', phase: '' }
+})
+
+function onAppBridgeMessage(ev: MessageEvent) {
+  if (ev.origin !== window.location.origin) return
+  const data = ev.data
+  if (!data || typeof data !== 'object') return
+  if (data.type === 'puq:toast' && typeof data.message === 'string') {
+    pushToast({
+      title: typeof data.title === 'string' ? data.title : undefined,
+      message: data.message,
+      kind:
+        data.kind === 'error' || data.kind === 'warning' || data.kind === 'info' || data.kind === 'success'
+          ? data.kind
+          : 'info',
+      durationMs: typeof data.durationMs === 'number' ? data.durationMs : 4500,
+    })
+  } else if (data.type === 'puq:open-window' && typeof data.appId === 'string' && typeof data.path === 'string') {
+    openInstalledAppWindow({
+      appId: data.appId,
+      title: typeof data.title === 'string' ? data.title : data.appId,
+      path: data.path,
+      width: typeof data.width === 'number' ? data.width : undefined,
+      height: typeof data.height === 'number' ? data.height : undefined,
+    })
+  }
+}
 
 onBeforeUnmount(() => {
   teardownDesktopSession()
@@ -1643,6 +1937,10 @@ onBeforeUnmount(() => {
   if (tickTimer !== null) {
     window.clearInterval(tickTimer)
     tickTimer = null
+  }
+  if (servicesTimer !== null) {
+    window.clearInterval(servicesTimer)
+    servicesTimer = null
   }
   while (sseUnsubs.length > 0) {
     sseUnsubs.pop()?.()
@@ -1768,10 +2066,40 @@ onBeforeUnmount(() => {
           <span class="hidden md:inline">Boot USB</span>
         </button>
 
-        <span class="hidden lg:inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-black/25 px-2.5 py-1 text-[11px] font-mono text-slate-200">
-          <ShieldCheck class="h-3.5 w-3.5 text-emerald-400" />
-          {{ state.hostname }} &middot; {{ state.os_version }} ({{ state.running_slot }})
-        </span>
+        <button
+          type="button"
+          :title="`${healthOverallLabel}: ${healthOverallSummary}`"
+          class="hidden lg:inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-mono transition cursor-pointer"
+          :class="
+            healthOverallTone === 'degraded'
+              ? 'border-rose-400/50 bg-rose-500/25 text-rose-100 hover:bg-rose-500/35'
+              : healthOverallTone === 'warn'
+                ? 'border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                : healthOverallTone === 'syncing'
+                  ? 'border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+                  : 'border-white/10 bg-black/25 text-slate-200 hover:bg-black/40'
+          "
+          @click="openApp('control-panel', serviceHealthOverride ? 'services' : 'info')"
+        >
+          <ShieldAlert v-if="healthOverallTone === 'degraded'" class="h-3.5 w-3.5 text-rose-400" />
+          <AlertTriangle v-else-if="healthOverallTone === 'warn'" class="h-3.5 w-3.5 text-amber-300" />
+          <PuqLoader v-else-if="healthOverallTone === 'syncing'" variant="spinner" class="h-3.5 w-3.5 text-sky-300" />
+          <ShieldCheck v-else class="h-3.5 w-3.5 text-emerald-400" />
+          <span>{{ state.hostname }} &middot; {{ state.os_version }} ({{ state.running_slot }})</span>
+          <span
+            v-if="healthOverallTone !== 'healthy'"
+            class="rounded px-1 py-0.2 text-[9px] font-sans font-semibold uppercase"
+            :class="
+              healthOverallTone === 'degraded'
+                ? 'bg-rose-500/40 text-rose-100'
+                : healthOverallTone === 'warn'
+                  ? 'bg-amber-500/35 text-amber-100'
+                  : 'bg-sky-500/35 text-sky-100'
+            "
+          >
+            {{ healthOverallLabel }}
+          </span>
+        </button>
 
         <button
           v-if="canUseApp('file-manager') && (fileTaskStore.hasItems.value || fileTaskStore.monitorOpen.value)"
@@ -1824,6 +2152,24 @@ onBeforeUnmount(() => {
             class="rounded-full bg-indigo-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
           >
             {{ vmTaskStore.activeCount.value }}
+          </span>
+        </button>
+
+        <button
+          v-if="unifiedTaskStore.state.tasks.length > 0 || windows.some((w) => w.appId === 'system-tasks')"
+          type="button"
+          title="Task Monitor (Storage, Apps &amp; System)"
+          class="relative flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition cursor-pointer"
+          :class="windows.some((w) => w.appId === 'system-tasks' && !w.minimized) ? 'bg-[#0077e6] text-white' : 'text-slate-200 hover:bg-white/15'"
+          @click.stop="openApp('system-tasks', 'all')"
+        >
+          <PuqLoader v-if="unifiedTaskStore.activeTasks.value.length > 0" variant="spinner" class="h-4 w-4" />
+          <Activity v-else class="h-4 w-4" />
+          <span
+            v-if="unifiedTaskStore.activeTasks.value.length > 0"
+            class="rounded-full bg-emerald-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+          >
+            {{ unifiedTaskStore.activeTasks.value.length }}
           </span>
         </button>
 
@@ -1942,25 +2288,25 @@ onBeforeUnmount(() => {
 
     <!-- Post-Unlock Stage 2 Initialization Banner -->
     <div
-      v-if="state.startup_initializing"
+      v-if="activeStartupBanner.active"
       class="relative z-[55] shrink-0 flex items-center justify-center gap-2.5 border-b border-sky-400/30 bg-sky-950/90 px-4 py-1.5 text-xs text-sky-100 backdrop-blur-md"
     >
       <PuqLoader variant="wave" class="h-5 w-5" />
       <span class="font-semibold text-white">System startup in progress:</span>
       <span
-        v-if="/docker|container/i.test(state.startup_phase || '')"
+        v-if="activeStartupBanner.kind === 'docker'"
         class="rounded-full bg-sky-500/25 border border-sky-400/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-200 shrink-0"
       >
         Docker Engine
       </span>
       <span
-        v-else-if="/virtual machine|\bvm\b/i.test(state.startup_phase || '')"
+        v-else-if="activeStartupBanner.kind === 'vm'"
         class="rounded-full bg-indigo-500/25 border border-indigo-400/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-indigo-200 shrink-0"
       >
-        Virtual Machines
+        Virtual Machine Manager
       </span>
       <span class="text-sky-200 truncate">
-        {{ state.startup_phase || 'Mounting encrypted storage pools and starting Stage 2 services...' }}
+        {{ activeStartupBanner.phase }}
       </span>
       <span class="hidden md:inline text-[11px] text-sky-300/80">
         &mdash; Please wait a moment while background services finish loading.
@@ -2160,6 +2506,12 @@ onBeforeUnmount(() => {
           v-else-if="w.appId === 'vm-tasks'"
           @close="closeDesktopWindow(w)"
         />
+        <BaseTaskMonitor
+          v-else-if="w.appId === 'system-tasks'"
+          :open="true"
+          :initial-zone="(w.section as any) || 'all'"
+          @close="closeDesktopWindow(w)"
+        />
         <div
           v-else-if="w.appId === 'about'"
           class="flex h-full flex-col justify-between text-xs"
@@ -2323,18 +2675,52 @@ onBeforeUnmount(() => {
                 @change="toggleWidgetItem(key)"
               />
             </label>
+            <template v-if="appWidgets.length > 0">
+              <div class="border-t my-1 pt-1 px-2 text-[10px] font-semibold uppercase tracking-wide" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
+                App Widgets
+              </div>
+              <label
+                v-for="aw in appWidgets"
+                :key="appWidgetKey(aw)"
+                class="flex items-center justify-between rounded px-2 py-1 hover:bg-[#e8f3ff] hover:text-[#0077e6] cursor-pointer"
+              >
+                <span class="truncate">{{ aw.title || aw.app_name }}</span>
+                <input
+                  :checked="isWidgetEnabled(appWidgetKey(aw))"
+                  type="checkbox"
+                  class="accent-[#0077e6]"
+                  @change="toggleWidgetItem(appWidgetKey(aw))"
+                />
+              </label>
+            </template>
           </div>
         </div>
 
-        <div class="flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-3">
+        <div class="flex-1 overflow-y-auto overflow-x-hidden p-3 flex flex-col gap-3" @dragleave.self="widgetDropTarget = null">
           <!-- 1. Connected Users Widget -->
           <div
+            v-if="enabledWidgets.users && widgetDropTarget?.key === 'users' && widgetDropTarget.position === 'before'"
+            :style="{ order: getWidgetOrder('users') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('users')"
+          >
+            Drop widget here
+          </div>
+          <div
             v-if="enabledWidgets.users"
-            class="rounded-xl border p-3 text-xs space-y-2.5 min-w-0 shadow-sm"
-            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            draggable="true"
+            :style="{ order: getWidgetOrder('users'), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
+            class="rounded-xl border p-3 text-xs space-y-2.5 min-w-0 shadow-sm cursor-grab active:cursor-grabbing transition"
+            :class="draggingWidget === 'users' ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+            @dragstart="onWidgetDragStart('users')"
+            @dragover.prevent="onWidgetDragOver($event, 'users')"
+            @dragend="clearWidgetDragState"
+            @drop="onWidgetDrop('users')"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
                 <Users class="h-4 w-4 text-[#0077e6] shrink-0" />
                 <span class="font-semibold truncate">Connected Users</span>
               </div>
@@ -2373,13 +2759,38 @@ onBeforeUnmount(() => {
 
           <!-- 2. Storage Widget -->
           <div
+            v-if="enabledWidgets.users && widgetDropTarget?.key === 'users' && widgetDropTarget.position === 'after'"
+            :style="{ order: getWidgetOrder('users') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('users')"
+          >
+            Drop widget here
+          </div>
+          <div
+            v-if="enabledWidgets.storage && widgetDropTarget?.key === 'storage' && widgetDropTarget.position === 'before'"
+            :style="{ order: getWidgetOrder('storage') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('storage')"
+          >
+            Drop widget here
+          </div>
+          <div
             v-if="enabledWidgets.storage"
+            draggable="true"
+            :style="{ order: getWidgetOrder('storage'), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
             class="rounded-xl border p-3 text-xs space-y-3 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
-            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            :class="draggingWidget === 'storage' ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+            @dragstart="onWidgetDragStart('storage')"
+            @dragover.prevent="onWidgetDragOver($event, 'storage')"
+            @dragend="clearWidgetDragState"
+            @drop="onWidgetDrop('storage')"
             @click="openApp('storage-manager', 'overview')"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
                 <HardDrive class="h-4 w-4 text-amber-500 shrink-0" />
                 <span class="font-semibold truncate">Storage</span>
               </div>
@@ -2438,12 +2849,37 @@ onBeforeUnmount(() => {
 
           <!-- 3. System Health Widget -->
           <div
+            v-if="enabledWidgets.storage && widgetDropTarget?.key === 'storage' && widgetDropTarget.position === 'after'"
+            :style="{ order: getWidgetOrder('storage') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('storage')"
+          >
+            Drop widget here
+          </div>
+          <div
+            v-if="enabledWidgets.health && widgetDropTarget?.key === 'health' && widgetDropTarget.position === 'before'"
+            :style="{ order: getWidgetOrder('health') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('health')"
+          >
+            Drop widget here
+          </div>
+          <div
             v-if="enabledWidgets.health"
-            class="rounded-xl border p-3 text-xs space-y-3 min-w-0 shadow-sm"
-            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            draggable="true"
+            :style="{ order: getWidgetOrder('health'), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
+            class="rounded-xl border p-3 text-xs space-y-3 min-w-0 shadow-sm cursor-grab active:cursor-grabbing transition"
+            :class="draggingWidget === 'health' ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+            @dragstart="onWidgetDragStart('health')"
+            @dragover.prevent="onWidgetDragOver($event, 'health')"
+            @dragend="clearWidgetDragState"
+            @drop="onWidgetDrop('health')"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
                 <ShieldCheck class="h-4 w-4 text-[#0077e6] shrink-0" />
                 <span class="font-semibold truncate">System Health</span>
               </div>
@@ -2519,13 +2955,38 @@ onBeforeUnmount(() => {
 
           <!-- 4. Resource Monitor Widget -->
           <div
+            v-if="enabledWidgets.health && widgetDropTarget?.key === 'health' && widgetDropTarget.position === 'after'"
+            :style="{ order: getWidgetOrder('health') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('health')"
+          >
+            Drop widget here
+          </div>
+          <div
+            v-if="enabledWidgets.resources && widgetDropTarget?.key === 'resources' && widgetDropTarget.position === 'before'"
+            :style="{ order: getWidgetOrder('resources') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('resources')"
+          >
+            Drop widget here
+          </div>
+          <div
             v-if="enabledWidgets.resources"
+            draggable="true"
+            :style="{ order: getWidgetOrder('resources'), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
             class="rounded-xl border p-3 text-xs space-y-2.5 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
-            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            :class="draggingWidget === 'resources' ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+            @dragstart="onWidgetDragStart('resources')"
+            @dragover.prevent="onWidgetDragOver($event, 'resources')"
+            @dragend="clearWidgetDragState"
+            @drop="onWidgetDrop('resources')"
             @click="openApp('resource-monitor')"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
                 <Activity class="h-4 w-4 text-[#0077e6] shrink-0" />
                 <span class="font-semibold truncate">Resource Monitor</span>
               </div>
@@ -2597,13 +3058,38 @@ onBeforeUnmount(() => {
 
           <!-- 5. Thermal & Sensors Widget -->
           <div
+            v-if="enabledWidgets.resources && widgetDropTarget?.key === 'resources' && widgetDropTarget.position === 'after'"
+            :style="{ order: getWidgetOrder('resources') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('resources')"
+          >
+            Drop widget here
+          </div>
+          <div
+            v-if="enabledWidgets.thermal && widgetDropTarget?.key === 'thermal' && widgetDropTarget.position === 'before'"
+            :style="{ order: getWidgetOrder('thermal') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('thermal')"
+          >
+            Drop widget here
+          </div>
+          <div
             v-if="enabledWidgets.thermal"
+            draggable="true"
+            :style="{ order: getWidgetOrder('thermal'), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
             class="rounded-xl border p-3 text-xs space-y-2.5 cursor-pointer shadow-sm hover:border-[#0077e6]/50 transition min-w-0"
-            style="background-color: var(--puq-bg-window); border-color: var(--puq-border);"
+            :class="draggingWidget === 'thermal' ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+            @dragstart="onWidgetDragStart('thermal')"
+            @dragover.prevent="onWidgetDragOver($event, 'thermal')"
+            @dragend="clearWidgetDragState"
+            @drop="onWidgetDrop('thermal')"
             @click="openApp('resource-monitor', 'sensors')"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
                 <Thermometer class="h-4 w-4 text-amber-500 shrink-0" />
                 <span class="font-semibold truncate">Thermal &amp; Sensors</span>
               </div>
@@ -2674,6 +3160,80 @@ onBeforeUnmount(() => {
               </span>
             </div>
           </div>
+
+          <!-- 6. App Widgets (TASK-084) -->
+          <div
+            v-if="enabledWidgets.thermal && widgetDropTarget?.key === 'thermal' && widgetDropTarget.position === 'after'"
+            :style="{ order: getWidgetOrder('thermal') }"
+            class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+            @dragover.prevent
+            @drop="onWidgetDrop('thermal')"
+          >
+            Drop widget here
+          </div>
+          <template v-for="aw in appWidgets" :key="aw.app_id">
+            <div
+              v-if="isWidgetEnabled(appWidgetKey(aw)) && widgetDropTarget?.key === appWidgetKey(aw) && widgetDropTarget.position === 'before'"
+              :style="{ order: getWidgetOrder(appWidgetKey(aw)) }"
+              class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+              @dragover.prevent
+              @drop="onWidgetDrop(appWidgetKey(aw))"
+            >
+              Drop widget here
+            </div>
+            <div
+              v-show="isWidgetEnabled(appWidgetKey(aw))"
+              draggable="true"
+              :style="{ order: getWidgetOrder(appWidgetKey(aw)), backgroundColor: 'var(--puq-bg-window)', borderColor: 'var(--puq-border)' }"
+              class="rounded-xl border p-3 text-xs space-y-2.5 min-w-0 shadow-sm cursor-grab active:cursor-grabbing transition"
+              :class="draggingWidget === appWidgetKey(aw) ? 'opacity-45 scale-[0.98] border-dashed ring-2 ring-[#0077e6]/40' : ''"
+              @dragstart="onWidgetDragStart(appWidgetKey(aw))"
+              @dragover.prevent="onWidgetDragOver($event, appWidgetKey(aw))"
+              @dragend="clearWidgetDragState"
+              @drop="onWidgetDrop(appWidgetKey(aw))"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-[10px] opacity-40 select-none" title="Drag to reorder">&#8942;&#8942;</span>
+                  <span class="font-semibold truncate">{{ aw.title || aw.app_name }}</span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span
+                    class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    :class="aw.status === 'running' || aw.status === 'ok' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-amber-500/15 text-amber-500'"
+                  >
+                    {{ aw.status }}
+                  </span>
+                  <button
+                    type="button"
+                    title="Hide widget"
+                    class="rounded p-0.5 opacity-60 hover:opacity-100 hover:bg-black/5 cursor-pointer"
+                    @click.stop="toggleWidgetItem(appWidgetKey(aw))"
+                  >
+                    <X class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <div v-if="aw.data && Object.keys(aw.data).length > 0" class="space-y-1.5 text-[11px] rounded-lg border p-2" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border); color: var(--puq-text-muted);">
+                <div v-for="(val, key) in aw.data" :key="String(key)" class="flex items-center justify-between gap-2">
+                  <span class="truncate capitalize">{{ String(key).replace(/_/g, ' ') }}</span>
+                  <span class="font-mono tabular-nums truncate" style="color: var(--puq-text);">{{ val }}</span>
+                </div>
+              </div>
+              <div v-else class="text-[11px]" style="color: var(--puq-text-muted);">
+                {{ aw.app_name }} widget active
+              </div>
+            </div>
+            <div
+              v-if="isWidgetEnabled(appWidgetKey(aw)) && widgetDropTarget?.key === appWidgetKey(aw) && widgetDropTarget.position === 'after'"
+              :style="{ order: getWidgetOrder(appWidgetKey(aw)) }"
+              class="h-12 rounded-xl border-2 border-dashed border-[#0077e6] bg-[#0077e6]/15 flex items-center justify-center text-[11px] font-semibold text-[#0077e6] shadow-inner transition-all"
+              @dragover.prevent
+              @drop="onWidgetDrop(appWidgetKey(aw))"
+            >
+              Drop widget here
+            </div>
+          </template>
         </div>
       </aside>
     </div>

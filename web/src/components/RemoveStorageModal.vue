@@ -22,6 +22,7 @@ export interface BlockingSystemRole {
 const props = defineProps<{
   target: RemoveStorageTarget | null
   blockingRoles?: BlockingSystemRole[]
+  isCrashed?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -31,6 +32,7 @@ const emit = defineEmits<{
 }>()
 
 const hasBlockingRoles = computed(() => (props.blockingRoles?.length ?? 0) > 0)
+const canForceRemoveCrashed = computed(() => Boolean(props.isCrashed))
 
 const step = ref<1 | 2 | 3>(1)
 const password = ref('')
@@ -86,14 +88,17 @@ async function submitPasswordAndRemove() {
   try {
     const url =
       props.target.kind === 'volume'
-        ? `/api/v1/storage/volumes/${encodeURIComponent(props.target.id)}`
-        : `/api/v1/storage/pools/${encodeURIComponent(props.target.id)}`
+        ? `/api/v1/storage/volumes/${encodeURIComponent(props.target.id)}?async=1`
+        : `/api/v1/storage/pools/${encodeURIComponent(props.target.id)}?async=1`
 
     const body: Record<string, unknown> = {
       confirm_password: password.value,
     }
     if (props.target.kind === 'pool') {
       body.cascade_volumes = true
+    }
+    if (canForceRemoveCrashed.value) {
+      body.force = true
     }
 
     const res = await fetch(url, {
@@ -109,7 +114,10 @@ async function submitPasswordAndRemove() {
       throw new Error(payload.error || `Failed to remove ${props.target.kind} (HTTP ${res.status})`)
     }
 
-    const label = `${props.target.kind === 'volume' ? 'Volume' : 'Storage Pool'} "${props.target.name}" removed cleanly.`
+    const label =
+      res.status === 202
+        ? `${props.target.kind === 'volume' ? 'Volume' : 'Storage Pool'} "${props.target.name}" removal queued in background.`
+        : `${props.target.kind === 'volume' ? 'Volume' : 'Storage Pool'} "${props.target.name}" removed cleanly.`
     emit('removed', label)
   } catch (err) {
     errMsg.value = err instanceof Error ? err.message : 'Removal failed'
@@ -153,16 +161,33 @@ async function submitPasswordAndRemove() {
         >
           <div class="flex items-start gap-2 font-semibold text-rose-400">
             <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
-            <span>Removal blocked: active system folders assigned</span>
+            <span>{{ canForceRemoveCrashed ? 'Crashed storage: dependent services will be detached' : 'Removal blocked: active system folders assigned' }}</span>
           </div>
           <p class="leading-relaxed" style="color: var(--puq-text-muted);">
-            This {{ target.kind === 'volume' ? 'volume' : 'storage pool' }} hosts critical system storage locations. Migrate them to another healthy volume or explicitly disable &amp; detach them in <strong>Control Panel &rarr; Storage Locations</strong> before removing:
+            <template v-if="canForceRemoveCrashed">
+              This {{ target.kind === 'volume' ? 'volume' : 'storage pool' }} is crashed or read-only. Force removal will detach these system storage locations, stop dependent workloads, and clean up metadata:
+            </template>
+            <template v-else>
+              This {{ target.kind === 'volume' ? 'volume' : 'storage pool' }} hosts critical system storage locations. Migrate them to another healthy volume or explicitly disable &amp; detach them in <strong>Control Panel &rarr; Storage Locations</strong> before removing:
+            </template>
           </p>
           <ul class="space-y-1 font-mono text-[11px] pl-1">
             <li v-for="r in blockingRoles" :key="r.role">
               &bull; {{ r.label }} ({{ r.subvolume }})<span v-if="r.volume_name"> — {{ r.volume_name }}</span>
             </li>
           </ul>
+        </div>
+        <div
+          v-else-if="canForceRemoveCrashed"
+          class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-1"
+        >
+          <div class="flex items-start gap-2 font-semibold text-amber-400">
+            <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" />
+            <span>Force Removal Mode</span>
+          </div>
+          <p class="leading-relaxed" style="color: var(--puq-text-muted);">
+            This {{ target.kind === 'volume' ? 'volume' : 'storage pool' }} is crashed or unrecoverable. Force removal will clean up broken mounts, LVM/MD metadata, and orphaned references.
+          </p>
         </div>
         <div class="flex flex-wrap justify-end gap-2.5 pt-2">
           <button
@@ -184,11 +209,11 @@ async function submitPasswordAndRemove() {
           </button>
           <button
             type="button"
-            :disabled="hasBlockingRoles"
+            :disabled="hasBlockingRoles && !canForceRemoveCrashed"
             class="rounded-full bg-[#cc2929] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#b52222] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             @click="advanceFromStep1"
           >
-            Remove
+            {{ canForceRemoveCrashed ? 'Force Remove' : 'Remove' }}
           </button>
         </div>
       </div>

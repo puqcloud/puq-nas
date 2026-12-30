@@ -508,17 +508,21 @@ async function confirmDeleteFolder() {
   modal.deleting = true
   modalErr.value = null
   try {
-    const res = await fetch(`/api/v1/storage/shared-folders/${encodeURIComponent(modal.folder.id)}`, {
+    const res = await fetch(`/api/v1/storage/shared-folders/${encodeURIComponent(modal.folder.id)}?async=1`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirm: true }),
     })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    folders.value = folders.value.filter((f) => f.id !== modal.folder.id)
-    if (selectedId.value === modal.folder.id) selectedId.value = null
-    if (expandedId.value === modal.folder.id) expandedId.value = null
-    notice.value = `Deleted shared folder "${modal.folder.name}".`
+    if (res.status !== 202) {
+      folders.value = folders.value.filter((f) => f.id !== modal.folder.id)
+      if (selectedId.value === modal.folder.id) selectedId.value = null
+      if (expandedId.value === modal.folder.id) expandedId.value = null
+    }
+    notice.value = res.status === 202
+      ? `Deleting shared folder "${modal.folder.name}" in Task Queue.`
+      : `Deleted shared folder "${modal.folder.name}".`
     deleteModal.value = null
     void loadAll()
   } catch (e) {
@@ -534,12 +538,14 @@ async function emptyRecycle(folder?: SharedFolderView | null) {
   err.value = null
   try {
     const url = folder
-      ? `/api/v1/storage/shared-folders/${encodeURIComponent(folder.id)}/empty-recycle`
-      : '/api/v1/storage/shared-folders/empty-all-recycle'
+      ? `/api/v1/storage/shared-folders/${encodeURIComponent(folder.id)}/empty-recycle?async=1`
+      : '/api/v1/storage/shared-folders/empty-all-recycle?async=1'
     const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    notice.value = folder ? `Emptied Recycle Bin for "${folder.name}".` : 'Emptied all shared folder Recycle Bins.'
+    notice.value = res.status === 202
+      ? 'Recycle Bin cleanup queued in Task Queue.'
+      : folder ? `Emptied Recycle Bin for "${folder.name}".` : 'Emptied all shared folder Recycle Bins.'
     await loadAll()
   } catch (e) {
     err.value = e instanceof Error ? e.message : 'Failed to empty Recycle Bin'

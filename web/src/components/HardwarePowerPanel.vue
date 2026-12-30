@@ -37,7 +37,7 @@ import type {
   ZoneRuntimeStatus,
 } from '../desktop/types'
 
-const activeTab = ref<'cooling' | 'general' | 'ipmi'>('cooling')
+const activeTab = ref<'cooling' | 'general' | 'schedule' | 'ups' | 'ipmi'>('cooling')
 const loading = ref(true)
 const err = ref<string | null>(null)
 
@@ -144,7 +144,12 @@ async function loadAll() {
     if (hwRes.ok) {
       const hws = (await hwRes.json()) as HardwarePowerStatus
       hwStatus.value = hws
-      hwDraft.value = cloneCfg(hws.config)
+      const d = cloneCfg(hws.config)
+      d.power_recovery_mode = d.power_recovery_mode || 'last_state'
+      d.beep = d.beep || { muted: false, system_boot: false, storage_degraded: true, thermal_critical: true, ups_on_battery: true }
+      d.power_schedule = d.power_schedule || []
+      d.ups = d.ups || { enabled: false, mode: 'disabled', ups_name: 'ups', safe_mode_policy: 'low_battery', safe_mode_wait_sec: 300, shutdown_ups_on_safe_mode: false, network_server_enabled: false }
+      hwDraft.value = d
     }
   } catch (e) {
     err.value = e instanceof Error ? e.message : 'Failed to load Hardware & Power settings'
@@ -499,7 +504,47 @@ function removeCurvePoint(r: ZoneHeatRule, idx: number) {
   void runSimulation()
 }
 
-// --- General (WoL, HDD Hibernation, LEDs) handlers ---
+// --- General (WoL, HDD Hibernation, LEDs, Power Recovery, Beep, Schedule, UPS) handlers ---
+const testingBeep = ref(false)
+const newSchedAction = ref<'startup' | 'shutdown' | 'reboot'>('startup')
+const newSchedTime = ref('08:00')
+const newSchedCheckTasks = ref(true)
+
+async function triggerTestBeep() {
+  testingBeep.value = true
+  try {
+    const res = await fetch('/api/v1/system/hardware-power/test-beep', { method: 'POST' })
+    const data = (await res.json()) as { supported?: boolean; triggered?: boolean; detail?: string }
+    pushSuccess(data.triggered ? 'Test beep triggered.' : `Beep test: ${data.detail || 'not supported on this host'}`, 'Beep Control')
+  } catch {
+    // ignore
+  } finally {
+    testingBeep.value = false
+  }
+}
+
+function addPowerScheduleRule() {
+  if (!hwDraft.value) return
+  const [hh, mm] = newSchedTime.value.split(':').map((n) => Number(n) || 0)
+  hwDraft.value.power_schedule = [
+    ...(hwDraft.value.power_schedule || []),
+    {
+      id: `ps-${Date.now()}`,
+      enabled: true,
+      action: newSchedAction.value,
+      days: [],
+      hour: Math.max(0, Math.min(23, hh)),
+      minute: Math.max(0, Math.min(59, mm)),
+      check_critical_tasks: newSchedCheckTasks.value,
+    },
+  ]
+}
+
+function removePowerScheduleRule(id: string) {
+  if (!hwDraft.value) return
+  hwDraft.value.power_schedule = (hwDraft.value.power_schedule || []).filter((r) => r.id !== id)
+}
+
 function toggleWoLIface(iface: string) {
   if (!hwDraft.value) return
   const list = hwDraft.value.wol_enabled_interfaces || []
@@ -595,6 +640,8 @@ onBeforeUnmount(() => {
           v-for="tab in [
             { id: 'cooling', label: 'Cooling & Fan Control', icon: Fan },
             { id: 'general', label: 'General', icon: SlidersHorizontal },
+            { id: 'schedule', label: 'Power Schedule', icon: Activity },
+            { id: 'ups', label: 'UPS (NUT)', icon: ShieldAlert },
             { id: 'ipmi', label: 'IPMI / BMC', icon: Cpu },
           ] as const"
           :key="tab.id"
@@ -1016,6 +1063,40 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- Power Recovery & Beep Control -->
+      <div class="grid gap-4 lg:grid-cols-2">
+        <div class="puq-card p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Power Recovery (AC Loss)</span>
+            <span class="puq-badge" style="background-color: var(--puq-bg-muted);">
+              {{ hwStatus?.power_recovery_supported ? hwStatus.power_recovery_backend : 'OS / BIOS' }}
+            </span>
+          </div>
+          <p class="text-[11px]" style="color: var(--puq-text-muted);">
+            Configure automatic power-on behavior after an unexpected AC power failure (applied via BMC/IPMI chassis policy when available).
+          </p>
+          <select v-model="hwDraft.power_recovery_mode" class="puq-select w-full px-2.5 py-1.5">
+            <option value="last_state">Restore previous power state (Last State)</option>
+            <option value="always_on">Always power on automatically</option>
+            <option value="always_off">Stay powered off</option>
+          </select>
+        </div>
+
+        <div v-if="hwDraft.beep" class="puq-card p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Beep Control (System Speaker)</span>
+            <ActionButton size="xs" :loading="testingBeep" @click="triggerTestBeep">Test Beep</ActionButton>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-[11px]">
+            <label class="flex items-center gap-2"><input v-model="hwDraft.beep.muted" type="checkbox" /><span>Mute all beeps</span></label>
+            <label class="flex items-center gap-2"><input v-model="hwDraft.beep.system_boot" type="checkbox" :disabled="hwDraft.beep.muted" /><span>System boot ready</span></label>
+            <label class="flex items-center gap-2"><input v-model="hwDraft.beep.storage_degraded" type="checkbox" :disabled="hwDraft.beep.muted" /><span>RAID / Storage degraded</span></label>
+            <label class="flex items-center gap-2"><input v-model="hwDraft.beep.thermal_critical" type="checkbox" :disabled="hwDraft.beep.muted" /><span>Thermal critical</span></label>
+            <label class="flex items-center gap-2"><input v-model="hwDraft.beep.ups_on_battery" type="checkbox" :disabled="hwDraft.beep.muted" /><span>UPS on battery</span></label>
+          </div>
+        </div>
+      </div>
+
       <!-- Chassis LEDs -->
       <div class="puq-card p-4 space-y-3">
         <div class="font-semibold">Chassis &amp; Status LED Brightness</div>
@@ -1046,7 +1127,119 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- TAB 3: IPMI / BMC -->
+    <!-- TAB 3: POWER SCHEDULE -->
+    <template v-else-if="activeTab === 'schedule' && hwDraft">
+      <div class="puq-card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="font-semibold">Power Schedule (RTC Wake &amp; Safe Shutdown)</div>
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">
+              RTC Wake Alarm: {{ hwStatus?.rtc_wake_supported ? 'Supported' : 'Not detected' }}
+              <span v-if="hwStatus?.next_scheduled_wake"> · Next Wake: <span class="font-mono">{{ hwStatus.next_scheduled_wake }}</span></span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <select v-model="newSchedAction" class="puq-select px-2 py-1">
+              <option value="startup">Startup (RTC Wake)</option>
+              <option value="shutdown">Safe Shutdown</option>
+              <option value="reboot">Reboot</option>
+            </select>
+            <input v-model="newSchedTime" type="time" class="puq-input px-2 py-1" />
+            <ActionButton size="xs" @click="addPowerScheduleRule">Add Rule</ActionButton>
+          </div>
+        </div>
+        <table class="w-full text-left">
+          <thead class="puq-table-head text-[10px]">
+            <tr>
+              <th class="px-2.5 py-1.5">Enabled</th>
+              <th class="px-2.5 py-1.5">Action</th>
+              <th class="px-2.5 py-1.5">Time</th>
+              <th class="px-2.5 py-1.5">Preflight Guard</th>
+              <th class="px-2.5 py-1.5 text-right">Remove</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="rule in hwDraft.power_schedule || []" :key="rule.id" class="puq-table-row">
+              <td class="px-2.5 py-2"><input v-model="rule.enabled" type="checkbox" /></td>
+              <td class="px-2.5 py-2 uppercase font-semibold">{{ rule.action }}</td>
+              <td class="px-2.5 py-2 font-mono">{{ String(rule.hour).padStart(2, '0') }}:{{ String(rule.minute).padStart(2, '0') }}</td>
+              <td class="px-2.5 py-2"><label class="flex items-center gap-1.5"><input v-model="rule.check_critical_tasks" type="checkbox" /><span>Defer if scrub/backup active</span></label></td>
+              <td class="px-2.5 py-2 text-right"><button type="button" class="text-rose-400 hover:underline cursor-pointer" @click="removePowerScheduleRule(rule.id)">Delete</button></td>
+            </tr>
+            <tr v-if="(hwDraft.power_schedule || []).length === 0">
+              <td colspan="5" class="px-2.5 py-4 text-center" style="color: var(--puq-text-muted);">No power schedule rules configured.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="flex justify-end gap-2">
+          <ActionButton size="xs" variant="primary" :loading="savingHW" @click="saveHardwarePower">Save &amp; Apply</ActionButton>
+        </div>
+      </div>
+    </template>
+
+    <!-- TAB 4: UPS (NUT) -->
+    <template v-else-if="activeTab === 'ups' && hwDraft && hwDraft.ups">
+      <div class="grid gap-4 lg:grid-cols-2">
+        <div class="puq-card p-4 space-y-3">
+          <div class="font-semibold">Network UPS Tools (NUT) Configuration</div>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="space-y-1">
+              <span class="block" style="color: var(--puq-text-muted);">UPS Mode</span>
+              <select v-model="hwDraft.ups.mode" class="puq-select w-full px-2.5 py-1.5" @change="hwDraft.ups.enabled = hwDraft.ups.mode !== 'disabled'">
+                <option value="disabled">Disabled</option>
+                <option value="usb_local">Local USB UPS (usbhid-ups)</option>
+                <option value="net_client">Remote NUT Client (upsmon)</option>
+                <option value="snmp">SNMP UPS (snmp-ups)</option>
+              </select>
+            </label>
+            <label class="space-y-1">
+              <span class="block" style="color: var(--puq-text-muted);">UPS Identifier</span>
+              <input v-model="hwDraft.ups.ups_name" type="text" class="puq-input w-full px-2.5 py-1.5 font-mono" />
+            </label>
+            <label v-if="hwDraft.ups.mode === 'net_client' || hwDraft.ups.mode === 'snmp'" class="space-y-1">
+              <span class="block" style="color: var(--puq-text-muted);">Remote Host / IP</span>
+              <input v-model="hwDraft.ups.remote_host" type="text" placeholder="192.168.131.10" class="puq-input w-full px-2.5 py-1.5 font-mono" />
+            </label>
+            <label class="space-y-1">
+              <span class="block" style="color: var(--puq-text-muted);">Safe Mode Policy</span>
+              <select v-model="hwDraft.ups.safe_mode_policy" class="puq-select w-full px-2.5 py-1.5">
+                <option value="low_battery">When UPS reports Low Battery (LB)</option>
+                <option value="time">After Wait Timer on Battery</option>
+              </select>
+            </label>
+            <label v-if="hwDraft.ups.safe_mode_policy === 'time'" class="space-y-1">
+              <span class="block" style="color: var(--puq-text-muted);">Wait Seconds</span>
+              <input v-model.number="hwDraft.ups.safe_mode_wait_sec" type="number" min="30" class="puq-input w-full px-2.5 py-1.5" />
+            </label>
+          </div>
+          <div class="flex flex-wrap gap-4 text-[11px]">
+            <label class="flex items-center gap-2"><input v-model="hwDraft.ups.shutdown_ups_on_safe_mode" type="checkbox" /><span>Shut down UPS when NAS enters Safe Mode</span></label>
+            <label class="flex items-center gap-2"><input v-model="hwDraft.ups.network_server_enabled" type="checkbox" /><span>Enable Network NUT Server (port 3493)</span></label>
+          </div>
+          <div class="flex justify-end gap-2">
+            <ActionButton size="xs" variant="primary" :loading="savingHW" @click="saveHardwarePower">Save &amp; Apply</ActionButton>
+          </div>
+        </div>
+
+        <div class="puq-card p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Live UPS Telemetry</span>
+            <span class="puq-badge" :class="hwStatus?.ups_status?.connected ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-500/20 text-slate-400'">
+              {{ hwStatus?.ups_status?.connected ? hwStatus.ups_status.status || 'OL' : 'OFFLINE' }}
+            </span>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-[11px]">
+            <div><span style="color: var(--puq-text-muted);">Model:</span> <span class="font-medium">{{ hwStatus?.ups_status?.model || '—' }}</span></div>
+            <div><span style="color: var(--puq-text-muted);">Battery:</span> <span class="font-mono">{{ hwStatus?.ups_status?.battery_charge_pct ?? '—' }}%</span></div>
+            <div><span style="color: var(--puq-text-muted);">Runtime:</span> <span class="font-mono">{{ hwStatus?.ups_status?.runtime_sec ?? '—' }}s</span></div>
+            <div><span style="color: var(--puq-text-muted);">Load:</span> <span class="font-mono">{{ hwStatus?.ups_status?.load_pct ?? '—' }}%</span></div>
+          </div>
+          <div v-if="hwStatus?.ups_status?.error" class="text-[11px] text-amber-400">{{ hwStatus.ups_status.error }}</div>
+        </div>
+      </div>
+    </template>
+
+    <!-- TAB 5: IPMI / BMC -->
     <template v-else-if="activeTab === 'ipmi'">
       <div v-if="!sensorsSnap?.ipmi_available" class="puq-card p-6 text-center space-y-1.5">
         <div class="font-semibold">No IPMI / BMC Controller Detected</div>

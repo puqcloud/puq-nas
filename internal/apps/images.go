@@ -79,12 +79,17 @@ func (m *Manager) ListAppImages(ctx context.Context) (AppImagesOverview, error) 
 	}
 	m.mu.RUnlock()
 
-	views := classifyAppImages(imgs, ctrs, installedCopy, knownSet)
+	allViews := classifyAppImages(imgs, ctrs, installedCopy, knownSet)
+	views := make([]AppImageView, 0, len(allViews))
 	var totalBytes, reclaimBytes int64
 	reclaimCount := 0
-	for _, v := range views {
+	for _, v := range allViews {
+		if v.Scope != "app" {
+			continue
+		}
+		views = append(views, v)
 		totalBytes += v.SizeBytes
-		if v.Deletable && v.Scope == "app" {
+		if v.Deletable {
 			reclaimCount++
 			reclaimBytes += v.SizeBytes
 		}
@@ -180,10 +185,10 @@ func classifyAppImages(imgs []docker.ImageSummary, ctrs []docker.ContainerSummar
 			}
 		}
 
-		isAppScoped := img.Labels["puqnas.scope"] == "app" || img.Labels["io.puqnas.app.id"] != "" || len(usedApps) > 0 || dangling
+		isAppScoped := img.Labels["puqnas.scope"] == "app" || img.Labels["io.puqnas.app.id"] != "" || len(usedApps) > 0
 		if !isAppScoped {
 			for _, tag := range tags {
-				if knownAppImages[tag] {
+				if knownAppImages[tag] || strings.HasPrefix(tag, "puqcloud/puq-nas-app-") {
 					isAppScoped = true
 					break
 				}

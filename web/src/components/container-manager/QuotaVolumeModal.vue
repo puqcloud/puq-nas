@@ -3,7 +3,6 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { HardDrive, X, AlertTriangle, FolderOpen, FileSearch, CheckCircle2 } from 'lucide-vue-next'
 import PuqLoader from '../PuqLoader.vue'
-import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import VolumePickerModal from './VolumePickerModal.vue'
 import InlineErrorAlert from '../InlineErrorAlert.vue'
 import { useDockerTaskStore } from '../../desktop/useDockerTaskStore'
@@ -54,6 +53,10 @@ const emit = defineEmits<{
 const dockerTaskStore = useDockerTaskStore()
 
 const volumes = ref<StorageVolume[]>([])
+const storagePools = ref<Array<{ id: string; name: string; type: string; path?: string; enabled: boolean; content_types?: string[] }>>([])
+const locationMode = ref<'pool' | 'custom'>('pool')
+const selectedStorageId = ref('')
+const autoStopContainers = ref(true)
 const volumesLoading = ref(false)
 const fetchedProjects = ref<Array<{ id?: string; name: string }>>([])
 const selectedVolumeId = ref('')
@@ -207,7 +210,25 @@ onMounted(async () => {
     if (!props.projects?.length) {
       reqs.push(apiJson<{ projects?: Array<{ id: string; name: string }> }>('/api/v1/docker/projects').catch(() => ({ projects: [] })))
     }
-    const [engData, projData] = await Promise.all(reqs)
+    const [engData, projData, stData] = await Promise.all([
+      ...reqs,
+      apiJson<{ storages?: any[] }>('/api/v1/docker/storages').catch(() => ({ storages: [] })),
+    ])
+    const pools = (stData?.storages || []).filter((s: any) => s.enabled && s.type !== 'pbs' && s.content_types?.includes('volumes'))
+    storagePools.value = pools
+    if (props.mode === 'move' && props.existing) {
+      const curPath = props.existing.image_path || ''
+      const matchedCur = pools.find((p: any) => p.path && curPath.startsWith(p.path.replace(/\/+$/, '') + '/'))
+      if (customDirOverridden.value) {
+        locationMode.value = 'custom'
+      } else {
+        locationMode.value = 'pool'
+        const alt = pools.find((p: any) => !matchedCur || p.id !== matchedCur.id)
+        selectedStorageId.value = (alt || pools[0])?.id || ''
+      }
+    } else if (pools.length > 0 && !selectedStorageId.value) {
+      selectedStorageId.value = pools[0].id
+    }
     const list = (engData?.volumes || []).filter((v: StorageVolume) => v.mounted)
     volumes.value = list
     if (props.mode === 'move' && props.existing?.volume_id && list.some((v: StorageVolume) => v.volume_id === props.existing?.volume_id)) {
@@ -234,11 +255,13 @@ async function submit() {
   try {
     if (props.mode === 'create') {
       const bytes = Math.max(256 * 1024 * 1024, Math.round(sizeGiB.value * 1024 * 1024 * 1024))
+      const useCustom = locationMode.value === 'custom' && Boolean(customDir.value.trim())
       await dockerTaskStore.enqueueAsyncPost('/api/v1/docker/volumes/quota', {
         name: name.value.trim(),
         project_name: projName.value.trim() || 'shared',
-        volume_id: selectedVolumeId.value,
-        custom_dir: effectiveSaveDir.value || '',
+        storage_id: useCustom ? '' : (selectedStorageId.value || ''),
+        volume_id: useCustom ? '' : (selectedStorageId.value ? '' : selectedVolumeId.value),
+        custom_dir: useCustom ? customDir.value.trim() : '',
         size_bytes: bytes,
         fs_type: fsType.value,
         provisioning: provisioning.value,
@@ -247,10 +270,13 @@ async function submit() {
       const projSlug = sanitizeDiskSlug(projName.value) || 'shared'
       emit('done', diskSlug ? { mount_point: `/mnt/puq-docker-vdisks/${projSlug}/${diskSlug}`, name: diskSlug } : undefined)
     } else if (props.mode === 'move' && props.existing) {
+      const useCustom = locationMode.value === 'custom' && Boolean(customDir.value.trim())
       await dockerTaskStore.enqueueAsyncPost(`/api/v1/docker/volumes/quota/${encodeURIComponent(props.existing.id)}/move`, {
         project_name: projName.value.trim() || 'shared',
-        volume_id: selectedVolumeId.value,
-        custom_dir: effectiveSaveDir.value || '',
+        storage_id: useCustom ? '' : (selectedStorageId.value || ''),
+        volume_id: useCustom ? '' : (selectedStorageId.value ? '' : selectedVolumeId.value),
+        custom_dir: useCustom ? customDir.value.trim() : '',
+        auto_stop_containers: autoStopContainers.value,
       })
       emit('done')
     } else if (props.mode === 'resize' && props.existing) {
@@ -271,10 +297,8 @@ async function submit() {
       const projSlug = sanitizeDiskSlug(projName.value) || 'shared'
       emit('done', diskSlug ? { mount_point: `/mnt/puq-docker-vdisks/${projSlug}/${diskSlug}`, name: diskSlug } : undefined)
     } else if (props.mode === 'relink' && props.existing) {
-      await apiJson(`/api/v1/docker/volumes/quota/${encodeURIComponent(props.existing.id)}/relink`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image_path: importImagePath.value.trim() }),
+      await dockerTaskStore.enqueueAsyncPost(`/api/v1/docker/volumes/quota/${encodeURIComponent(props.existing.id)}/relink`, {
+        image_path: importImagePath.value.trim(),
       })
       emit('done')
     }
@@ -292,8 +316,7 @@ async function submit() {
       class="relative w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden"
       style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
     >
-      <WindowLoaderOverlay :loading="busy" label="Applying quota volume..." />
-      <div :inert="busy">
+      <div>
       <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
         <div class="flex items-center gap-2 font-semibold text-sm">
           <HardDrive class="w-4 h-4 text-emerald-500" />
@@ -320,10 +343,45 @@ async function submit() {
         </template>
 
         <template v-if="mode === 'create' || mode === 'move'">
+          <div class="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              :disabled="busy"
+              class="rounded-lg border px-3 py-1.5 font-medium cursor-pointer transition"
+              :class="locationMode === 'pool' ? 'bg-[#0077e6] text-white border-[#0077e6]' : ''"
+              :style="locationMode !== 'pool' ? 'border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);' : undefined"
+              @click="locationMode = 'pool'"
+            >
+              Managed Storage Pool
+            </button>
+            <button
+              type="button"
+              :disabled="busy"
+              class="rounded-lg border px-3 py-1.5 font-medium cursor-pointer transition"
+              :class="locationMode === 'custom' ? 'bg-[#0077e6] text-white border-[#0077e6]' : ''"
+              :style="locationMode !== 'custom' ? 'border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted);' : undefined"
+              @click="locationMode = 'custom'; customDirOverridden = true"
+            >
+              Custom NAS Folder
+            </button>
+          </div>
+
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Storage Volume</label>
+            <div v-if="locationMode === 'pool'">
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Storage Pool</label>
               <select
+                v-if="storagePools.length > 0"
+                v-model="selectedStorageId"
+                :disabled="busy"
+                class="w-full rounded-lg border px-2.5 py-1.5 focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 disabled:opacity-60"
+                style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);"
+              >
+                <option v-for="sp in storagePools" :key="sp.id" :value="sp.id">
+                  {{ sp.name }} ({{ sp.type.toUpperCase() }})
+                </option>
+              </select>
+              <select
+                v-else
                 v-model="selectedVolumeId"
                 :disabled="busy || volumesLoading"
                 class="w-full rounded-lg border px-2.5 py-1.5 focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 disabled:opacity-60"
@@ -334,6 +392,30 @@ async function submit() {
                   {{ v.name }} ({{ v.pool_name }})
                 </option>
               </select>
+            </div>
+            <div v-else>
+              <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Save Folder (Directory on NAS)</label>
+              <div class="flex items-center gap-2">
+                <input
+                  v-model="customDir"
+                  type="text"
+                  :disabled="busy"
+                  placeholder="/mnt/volumes/.../@shares/docker"
+                  class="flex-1 rounded-lg border px-2.5 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20"
+                  style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);"
+                  @input="customDirOverridden = true"
+                />
+                <button
+                  type="button"
+                  :disabled="busy"
+                  class="px-2.5 py-1.5 rounded-lg border hover:border-sky-500 cursor-pointer flex items-center gap-1 shrink-0"
+                  style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
+                  @click="showDirPicker = true"
+                >
+                  <FolderOpen class="w-3.5 h-3.5 text-amber-500" />
+                  <span>Browse...</span>
+                </button>
+              </div>
             </div>
             <div>
               <label class="block mb-1 font-medium" style="color: var(--puq-text-muted);">Project Assignment</label>
@@ -350,43 +432,10 @@ async function submit() {
             </div>
           </div>
 
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label class="font-medium" style="color: var(--puq-text-muted);">Save Folder (Directory on NAS)</label>
-              <button
-                v-if="customDirOverridden"
-                type="button"
-                class="text-[11px] text-sky-500 hover:underline cursor-pointer"
-                @click="customDirOverridden = false; customDir = defaultDirForSelection"
-              >
-                Use Default Folder
-              </button>
-            </div>
-            <div class="flex items-center gap-2">
-              <input
-                v-model="customDir"
-                type="text"
-                :disabled="busy"
-                placeholder="/mnt/volumes/.../@puq-docker-user/shared/.vdisks"
-                class="flex-1 rounded-lg border px-3 py-1.5 font-mono focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20"
-                style="background-color: var(--puq-bg-input); border-color: var(--puq-border-strong); color: var(--puq-text);"
-                @input="customDirOverridden = true"
-              />
-              <button
-                type="button"
-                :disabled="busy"
-                class="px-2.5 py-1.5 rounded-lg border hover:border-sky-500 cursor-pointer flex items-center gap-1 shrink-0"
-                style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-muted); color: var(--puq-text);"
-                @click="showDirPicker = true"
-              >
-                <FolderOpen class="w-3.5 h-3.5 text-amber-500" />
-                <span>Browse...</span>
-              </button>
-            </div>
-            <div v-if="targetImagePreview" class="mt-1 font-mono text-[10px] truncate" style="color: var(--puq-text-muted);">
-              Target image: {{ targetImagePreview }}
-            </div>
-          </div>
+          <label v-if="mode === 'move'" class="flex items-center gap-2 cursor-pointer">
+            <input v-model="autoStopContainers" type="checkbox" :disabled="busy" />
+            <span>Automatically stop &amp; restart attached containers during move</span>
+          </label>
         </template>
 
         <template v-if="mode === 'create'">
@@ -549,7 +598,7 @@ async function submit() {
         <button
           type="button"
           :disabled="busy || (mode === 'import' && Boolean(inspectResult?.already_registered))"
-          class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+          class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
           @click="submit"
         >
           <PuqLoader variant="spinner" v-if="busy" class="w-3.5 h-3.5" />

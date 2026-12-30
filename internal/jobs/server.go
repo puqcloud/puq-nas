@@ -50,9 +50,12 @@ func NewServerWithScheduler(queue *Queue, scheduler *Scheduler, systemSock strin
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /api/v1/jobs", s.handleList)
 	mux.HandleFunc("POST /api/v1/jobs", s.handlePublicEnqueue)
+	mux.HandleFunc("POST /api/v1/jobs/clear", s.handleClearFinished)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGet)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancel)
 	mux.HandleFunc("POST /internal/v1/jobs/enqueue", s.handleInternalEnqueue)
+	mux.HandleFunc("POST /internal/v1/jobs/mirror", s.handleInternalMirror)
+	mux.HandleFunc("DELETE /internal/v1/jobs/mirror/{id}", s.handleInternalMirrorDelete)
 	mux.HandleFunc("GET /internal/v1/jobs/active", s.handleInternalActive)
 
 	// Task Scheduler routes (proxied via /api/v1/jobs/ in gateway)
@@ -172,18 +175,66 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	if !s.requireStorageOrControlAuth(w, r, false) {
+	vs, ok := s.requireSessionInfo(w, r, false)
+	if !ok {
+		return
+	}
+	if !vs.IsAdmin && !vs.HasAnyApp(
+		runtime.AppStorageManager,
+		runtime.AppControlPanel,
+		runtime.AppFileManager,
+		runtime.AppContainerManager,
+		runtime.AppVirtualMachineManager,
+		runtime.AppAppCenter,
+	) {
+		writeErr(w, http.StatusForbidden, "insufficient application permissions")
 		return
 	}
 	statusFilter := r.URL.Query().Get("status")
-	items := s.queue.List(statusFilter)
+	zoneFilter := r.URL.Query().Get("zone")
+	items := s.queue.ListByZone(statusFilter, zoneFilter, vs.Username, vs.IsAdmin)
 	svc.WriteJSON(w, http.StatusOK, map[string]any{
 		"jobs": items,
 	})
 }
 
+func (s *Server) handleInternalMirror(w http.ResponseWriter, r *http.Request) {
+	var job Job
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&job); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(job.ID) == "" {
+		writeErr(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	svc.WriteJSON(w, http.StatusOK, map[string]any{"job": s.queue.UpsertMirroredJob(job)})
+}
+
+func (s *Server) handleInternalMirrorDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	removed := s.queue.RemoveMirroredJob(id)
+	svc.WriteJSON(w, http.StatusOK, map[string]any{"deleted": removed})
+}
+
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
-	if !s.requireStorageOrControlAuth(w, r, false) {
+	vs, ok := s.requireSessionInfo(w, r, false)
+	if !ok {
+		return
+	}
+	if !vs.IsAdmin && !vs.HasAnyApp(
+		runtime.AppStorageManager,
+		runtime.AppControlPanel,
+		runtime.AppFileManager,
+		runtime.AppContainerManager,
+		runtime.AppVirtualMachineManager,
+		runtime.AppAppCenter,
+	) {
+		writeErr(w, http.StatusForbidden, "insufficient application permissions")
 		return
 	}
 	id := r.PathValue("id")
@@ -192,7 +243,40 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("job %q not found", id))
 		return
 	}
+	if !vs.IsAdmin && job.Owner != "" && !strings.EqualFold(job.Owner, vs.Username) {
+		writeErr(w, http.StatusForbidden, "insufficient permissions for job")
+		return
+	}
 	svc.WriteJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleClearFinished(w http.ResponseWriter, r *http.Request) {
+	vs, ok := s.requireSessionInfo(w, r, true)
+	if !ok {
+		return
+	}
+	if !vs.IsAdmin && !vs.HasAnyApp(
+		runtime.AppStorageManager,
+		runtime.AppControlPanel,
+		runtime.AppFileManager,
+		runtime.AppContainerManager,
+		runtime.AppVirtualMachineManager,
+		runtime.AppAppCenter,
+	) {
+		writeErr(w, http.StatusForbidden, "insufficient application permissions")
+		return
+	}
+	var req struct {
+		Zone string `json:"zone"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+	}
+	if req.Zone == "" {
+		req.Zone = r.URL.Query().Get("zone")
+	}
+	cleared := s.queue.ClearFinished(req.Zone, vs.Username, vs.IsAdmin)
+	svc.WriteJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 func (s *Server) requireScheduler(w http.ResponseWriter) bool {
@@ -418,7 +502,7 @@ func (s *Server) handleInternalEnqueue(w http.ResponseWriter, r *http.Request) {
 func IsSupportedJobType(t string) bool {
 	switch strings.TrimSpace(t) {
 	case "noop", "auto_replace", "pool_scrub", "volume_scrub", "volume_defrag", "pool_repair", "cache_repair",
-		"recycle_bin_cleanup", "file_service_control", "log_rotation", "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim":
+		"recycle_bin_cleanup", "file_service_control", "log_rotation", "data_scrubbing", "volume_defrag_all", "btrfs_balance", "ssd_trim", "system_gc":
 		return true
 	default:
 		return false
@@ -457,12 +541,57 @@ func (s *Server) handleInternalActive(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
-	if !s.requireStorageOrControlAuth(w, r, true) {
+	vs, ok := s.requireSessionInfo(w, r, true)
+	if !ok {
+		return
+	}
+	if !vs.IsAdmin && !vs.HasAnyApp(
+		runtime.AppStorageManager,
+		runtime.AppControlPanel,
+		runtime.AppFileManager,
+		runtime.AppContainerManager,
+		runtime.AppVirtualMachineManager,
+		runtime.AppAppCenter,
+	) {
+		writeErr(w, http.StatusForbidden, "insufficient application permissions")
 		return
 	}
 	id := r.PathValue("id")
 	job, err := s.queue.Cancel(id)
 	if err != nil {
+		if errors.Is(err, ErrJobNotFound) {
+			if mj, exists := s.queue.Get(id); exists {
+				if !vs.IsAdmin && mj.Owner != "" && !strings.EqualFold(mj.Owner, vs.Username) {
+					writeErr(w, http.StatusForbidden, "insufficient permissions for job")
+					return
+				}
+				sock := ""
+				cancelPath := ""
+				if mj.Zone == ZoneVMM || mj.Service == "vm" {
+					sock = "/run/puqnas/sockets/vm.sock"
+					cancelPath = "http://unix/api/v1/vms/operations/" + id + "/cancel"
+				} else if mj.Zone == ZoneContainers || mj.Service == "apps" {
+					sock = "/run/puqnas/sockets/apps.sock"
+					cancelPath = "http://unix/api/v1/docker/operations/" + id + "/cancel"
+				}
+				if sock != "" && cancelPath != "" {
+					req, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, cancelPath, nil)
+					if rerr == nil {
+						req.Header.Set("X-Puq-Auth-User", vs.Username)
+						req.Header.Set("X-Puq-Auth-Role", vs.Role)
+						if res, derr := svc.SharedUnixHTTPClient(sock, 5*time.Second).Do(req); derr == nil && res != nil {
+							_ = res.Body.Close()
+						}
+					}
+				}
+				mj.Status = StatusCancelled
+				mj.Phase = "Cancelled"
+				mj.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+				mj.UpdatedAt = mj.FinishedAt
+				svc.WriteJSON(w, http.StatusOK, s.queue.UpsertMirroredJob(mj))
+				return
+			}
+		}
 		switch {
 		case errors.Is(err, ErrJobNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())

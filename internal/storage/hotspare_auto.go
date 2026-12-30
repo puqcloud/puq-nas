@@ -274,10 +274,10 @@ func (m *Manager) tryAutoReplaceOneCache(cache SSDCacheStatus, hs HotSpareRecord
 	if lvmErr != nil {
 		return false
 	}
-	defer releaseLVM()
 
 	freshCfg, err := m.loadConfig()
 	if err != nil {
+		releaseLVM()
 		return false
 	}
 	var liveRec *SSDCacheRecord
@@ -289,12 +289,15 @@ func (m *Manager) tryAutoReplaceOneCache(cache SSDCacheStatus, hs HotSpareRecord
 		}
 	}
 	if liveRec == nil {
+		releaseLVM()
 		return false
 	}
 	if cur := m.cacheJob(cache.ID); cur != nil && cur.Busy {
+		releaseLVM()
 		return false
 	}
 	if !isOriginLVCached(liveRec.OriginLV) || !cacheVolExistsInVG(liveRec.VGName, liveRec.CacheVolName) {
+		releaseLVM()
 		return false
 	}
 
@@ -313,6 +316,7 @@ func (m *Manager) tryAutoReplaceOneCache(cache SSDCacheStatus, hs HotSpareRecord
 	repErr := m.replaceCacheWithSpare(cache, hs.DiskDev)
 	close(stop)
 	if repErr != nil {
+		releaseLVM()
 		m.setCacheJob(cache.ID, nil)
 		m.emitJobProgress(cache.PoolID)
 		m.emitAutoReplaceFailure("cache:"+cache.ID, "SSD cache Auto Replacement failed",
@@ -377,6 +381,7 @@ func (m *Manager) tryAutoReplaceOneCache(cache SSDCacheStatus, hs HotSpareRecord
 			}
 		}
 	}
+	releaseLVM()
 	waitCacheSyncComplete(*liveRec, 25*time.Minute, func(pct float64) {
 		m.updateCacheJobPercent(cache.ID, pct)
 		m.emitJobProgress(cache.PoolID)

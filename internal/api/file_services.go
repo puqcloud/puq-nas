@@ -41,6 +41,17 @@ func (s *Server) handleFileServicesUpdate(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("system", "file-services", "File Services", "file_services_update", "Apply File Services Configuration", "Reconfiguring SMB, NFS, FTP & SFTP services...", func() error {
+			if _, err := s.storage.UpdateFileServicesConfig(req); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "file_services_updated"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	status, err := s.storage.UpdateFileServicesConfig(req)
 	if err != nil {
 		code := http.StatusBadRequest

@@ -155,17 +155,24 @@ func (m *Manager) applyLiveHardwareDiff(ctx context.Context, rs *vmRuntimeState,
 		}
 		devID := "drive-" + nc.Slot
 		if nc.ISOPath == "" {
-			_, _ = rs.QMP.Execute(ctx, "eject", map[string]any{"device": devID, "force": true})
+			if _, err := rs.QMP.Execute(ctx, "eject", map[string]any{"device": devID, "force": true}); err != nil {
+				return fmt.Errorf("eject CD-ROM %s: %w", nc.Slot, err)
+			}
 			continue
 		}
 		m.mu.RLock()
-		isoPath, _ := m.resolveCDROMHostPathLocked(nc)
+		isoPath, isoErr := m.resolveCDROMHostPathLocked(nc)
 		m.mu.RUnlock()
-		_, _ = rs.QMP.Execute(ctx, "change", map[string]any{
+		if isoErr != nil {
+			return fmt.Errorf("resolve CD-ROM %s ISO: %w", nc.Slot, isoErr)
+		}
+		if _, err := rs.QMP.Execute(ctx, "change", map[string]any{
 			"device": devID,
 			"target": isoPath,
 			"arg":    "raw",
-		})
+		}); err != nil {
+			return fmt.Errorf("change CD-ROM %s media: %w", nc.Slot, err)
+		}
 	}
 
 	// 2. Live Disks (hot-add, hot-unplug, resize, throttle)
@@ -1096,6 +1103,98 @@ func (m *Manager) AttachUnusedDisk(ctx context.Context, vmUUID, unusedID string,
 	})
 }
 
+// StartDeleteUnusedDiskOperation enqueues an asynchronous deletion task for an unused VM disk.
+func (m *Manager) StartDeleteUnusedDiskOperation(_ context.Context, vmUUID, unusedID, actor string) (*VMOperation, error) {
+	if err := m.checkVMEditAllowed(vmUUID); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	cur, ok := m.vms[vmUUID]
+	if !ok || cur == nil {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("VM %s not found", vmUUID)
+	}
+	vmName := cur.Name
+	storageID := ""
+	found := false
+	for _, u := range cur.Hardware.UnusedDisks {
+		if u.ID == unusedID {
+			found = true
+			storageID = u.StorageID
+			if storageID == "" {
+				storageID = cur.StorageID
+			}
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if !found {
+		return nil, fmt.Errorf("unused disk %s not found on VM %q", unusedID, vmName)
+	}
+
+	return m.enqueueTrackedOperation("disk_delete", fmt.Sprintf("Delete unused disk %s (%s)", unusedID, vmName), "delete", storageID, "disk", unusedID, "", vmUUID, vmName, actor, false, false, func(opID string, _ context.Context) (string, error) {
+		m.mu.Lock()
+		cur, ok := m.vms[vmUUID]
+		if !ok || cur == nil {
+			m.mu.Unlock()
+			return "", fmt.Errorf("VM %s not found", vmUUID)
+		}
+		var target *VMUnusedDisk
+		kept := make([]VMUnusedDisk, 0, len(cur.Hardware.UnusedDisks))
+		for _, u := range cur.Hardware.UnusedDisks {
+			if u.ID == unusedID {
+				cp := u
+				target = &cp
+				continue
+			}
+			kept = append(kept, u)
+		}
+		if target == nil {
+			m.mu.Unlock()
+			return "", fmt.Errorf("unused disk %s not found on VM %q", unusedID, cur.Name)
+		}
+		hostPath, _ := m.resolveDiskHostPathLocked(cur, VMDisk{
+			ID:         target.ID,
+			StorageID:  target.StorageID,
+			VolumeRef:  target.VolumeRef,
+			CustomPath: target.CustomPath,
+		})
+		m.mu.Unlock()
+
+		m.updateOperation(opID, "Deleting disk image file", 35, -1, -1, -1, -1, hostPath)
+		if hostPath != "" {
+			if err := os.Remove(hostPath); err != nil && !os.IsNotExist(err) {
+				return "", err
+			}
+		}
+
+		m.mu.Lock()
+		if cur2, ok2 := m.vms[vmUUID]; ok2 && cur2 != nil {
+			kept2 := make([]VMUnusedDisk, 0, len(cur2.Hardware.UnusedDisks))
+			for _, u := range cur2.Hardware.UnusedDisks {
+				if u.ID != unusedID {
+					kept2 = append(kept2, u)
+				}
+			}
+			cur2.Hardware.UnusedDisks = kept2
+			cur2.Generation++
+			cur2.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			vmDir, _ := m.resolveVMDirLocked(cur2)
+			vmsCopy := cloneVMsMap(m.vms)
+			cfgCopy := cloneVMConfig(cur2)
+			m.mu.Unlock()
+			_ = m.store.SaveVMs(vmsCopy)
+			if vmDir != "" {
+				_ = m.store.WriteFolderVMConfig(vmDir, cfgCopy)
+			}
+		} else {
+			m.mu.Unlock()
+		}
+		m.appendLog("Warning", actor, vmUUID, fmt.Sprintf("Permanently deleted unused disk %s (%s) from %q.", unusedID, filepath.Base(hostPath), vmName))
+		return fmt.Sprintf("Deleted %s", unusedID), nil
+	})
+}
+
 // DeleteUnusedDisk permanently deletes an unused disk's backing file from storage.
 func (m *Manager) DeleteUnusedDisk(_ context.Context, vmUUID, unusedID, actor string) (*VMOperation, error) {
 	if err := m.checkVMEditAllowed(vmUUID); err != nil {
@@ -1186,12 +1285,16 @@ func (m *Manager) reconcileUnusedDisksLocked(cfg *VMConfig) bool {
 		if ent.IsDir() {
 			continue
 		}
+		lowName := strings.ToLower(ent.Name())
+		if strings.HasPrefix(ent.Name(), ".") || strings.HasSuffix(lowName, ".part") || strings.HasSuffix(lowName, ".tmp") {
+			continue
+		}
 		ext := strings.ToLower(filepath.Ext(ent.Name()))
 		if ext != ".qcow2" && ext != ".raw" && ext != ".img" {
 			continue
 		}
 		full := filepath.Clean(filepath.Join(disksDir, ent.Name()))
-		if known[full] {
+		if known[full] || m.isInFlightPath(full) {
 			continue
 		}
 		fmtStr := strings.TrimPrefix(ext, ".")

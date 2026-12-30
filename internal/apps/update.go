@@ -100,6 +100,7 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 		return PublicAppView{}, err
 	}
 
+	m.CreatePreUpdateSnapshot(ctx, appID)
 	m.updateOpProgress(appID, "storage_slots", "Updating storage slots, icons, and network ports...", 4, 6, 75, "", 0, 0, true)
 
 	icons := make(map[string]AppIconAsset)
@@ -233,6 +234,11 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		m.failOpProgress(appID, err)
+		return PublicAppView{}, err
+	}
+
 	wasRunning := existing.Status == "running"
 	m.updateOpProgress(appID, "starting_containers", "Applying update and restarting containers...", 5, 6, 86, "", 0, 0, true)
 
@@ -275,10 +281,16 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 
 	if wasRunning {
 		if err := m.deployAndStartApp(ctx, updated); err != nil {
-			updated.Status = "error"
-			updated.LastError = err.Error()
-			m.updateStoredApp(updated)
-			m.appendAppLog(appID, "ERROR", "Update start failed for %s v%s: %v", appID, mf.Version, err)
+			m.appendAppLog(appID, "ERROR", "Update start failed for %s v%s: %v; rolling back to v%s", appID, mf.Version, err, existing.Version)
+			prevCopy := *existing
+			if rbErr := m.deployAndStartApp(context.Background(), &prevCopy); rbErr == nil {
+				prevCopy.LastError = fmt.Sprintf("Update to v%s failed (%v); rolled back to v%s", mf.Version, err, existing.Version)
+				m.updateStoredApp(&prevCopy)
+			} else {
+				updated.Status = "error"
+				updated.LastError = err.Error()
+				m.updateStoredApp(updated)
+			}
 			m.failOpProgress(appID, err)
 			return m.toPublicView(ctx, updated), err
 		}

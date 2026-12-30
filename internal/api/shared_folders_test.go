@@ -80,6 +80,7 @@ func TestSharedFoldersHTTPFlow(t *testing.T) {
 		}
 		req := httptest.NewRequest(method, path, &buf)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://"+req.Host)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: adminTok})
 		rr := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rr, req)

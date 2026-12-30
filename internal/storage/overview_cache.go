@@ -569,12 +569,19 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 			m.lvmCacheMu.Unlock()
 			if ok && cachedEntry.status.Status != "" && cachedEntry.status.Status != "Busy" {
 				cp := cachedEntry.status
-				ov.SSDCaches[i] = *m.finalizeCacheStatus(&cp)
+				var jobCopy *PoolJobStatus
+				if j := m.jobs["cache:"+ov.SSDCaches[i].ID]; j != nil && j.Busy {
+					jc := *j
+					jobCopy = &jc
+				}
+				ov.SSDCaches[i] = *m.finalizeCacheStatusWithJob(&cp, jobCopy)
 			} else {
 				needCacheRefresh = true
 			}
 		}
-		if job := m.jobs["cache:"+ov.SSDCaches[i].ID]; job != nil && job.Busy {
+		if job := activeTaskJobForTarget("cache", ov.SSDCaches[i].ID); job != nil {
+			ov.SSDCaches[i].ActiveJob = job
+		} else if job := m.jobs["cache:"+ov.SSDCaches[i].ID]; job != nil && job.Busy {
 			cp := *job
 			ov.SSDCaches[i].ActiveJob = &cp
 			ov.SSDCaches[i].State = jobDisplayState(&cp)
@@ -586,7 +593,9 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 
 	for i := range ov.Pools {
 		p := &ov.Pools[i]
-		if job := m.poolLiveJobLocked(p.PoolRecord, mdProg); job != nil {
+		if job := activeTaskJobForTarget("pool", p.ID); job != nil {
+			p.ActiveJob = job
+		} else if job := m.poolLiveJobLocked(p.PoolRecord, mdProg); job != nil {
 			p.ActiveJob = job
 		} else {
 			p.ActiveJob = nil
@@ -679,9 +688,13 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		if len(mountsData) > 0 && v.MountPath != "" {
 			v.Mounted = mountedPaths[filepath.Clean(v.MountPath)]
 		}
+		v.ReadOnly = v.Mounted && IsMountReadOnly(v.MountPath)
 		if pv, ok := poolByID[v.PoolID]; ok {
 			v.PoolHealthStatus = pv.HealthStatus
 			v.ActiveJob = pv.ActiveJob
+		}
+		if vjob := activeTaskJobForTarget("volume", v.ID); vjob != nil {
+			v.ActiveJob = vjob
 		}
 		if st, ok := m.scrubs[v.ID]; ok && st != nil {
 			v.ScrubState = st.State
@@ -698,6 +711,22 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 		v.Expanding = m.expandingVols[v.ID]
 		v.State = volumeDisplayState(*v)
 	}
+	for i := range ov.Disks {
+		d := &ov.Disks[i]
+		if djob := activeTaskJobForTarget("disk", d.Name); djob != nil {
+			d.ActiveJob = djob
+		} else if djob := activeTaskJobForTarget("disk", d.DevPath); djob != nil {
+			d.ActiveJob = djob
+		} else if d.DiskUUID != "" {
+			if djob := activeTaskJobForTarget("disk", d.DiskUUID); djob != nil {
+				d.ActiveJob = djob
+			} else {
+				d.ActiveJob = nil
+			}
+		} else {
+			d.ActiveJob = nil
+		}
+	}
 	m.mu.Unlock()
 	if needCacheRefresh {
 		m.InvalidateSSDCacheTelemetry()
@@ -707,6 +736,9 @@ func (m *Manager) overlayAlwaysFreshState(ov *StorageOverview) {
 	sysSyncBusy := sysSyncJob != nil && sysSyncJob.Busy
 	ov.HealthStatus, ov.HealthSummary = evaluateStorageHealth(ov.Arrays, ov.Pools, ov.Volumes, ov.UnsyncedSystemDisks, sysSyncBusy)
 	ov.State = overviewDisplayState(ov.HealthStatus, ov.Pools, ov.Volumes, sysSyncBusy)
+	if m.corePeerSock == "" {
+		m.mirrorLiveMDSyncJobs(ov)
+	}
 }
 
 func (m *Manager) scheduleReconcileSave() {
@@ -733,7 +765,6 @@ func (m *Manager) scheduleReconcileSave() {
 			}
 			changed = resolveHotSpareRecords(latest, sysInfo.Disks) || changed
 			changed = reconcileHotSpares(latest, sysInfo.Disks) || changed
-			changed = pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, sysInfo.Arrays) || changed
 
 			byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
 			for _, d := range sysInfo.Disks {
@@ -750,6 +781,8 @@ func (m *Manager) scheduleReconcileSave() {
 					changed = true
 				}
 			}
+
+			changed = pruneResolvedDeactivatedDisks(latest, sysInfo.Disks, sysInfo.Arrays) || changed
 
 			md0Members := extractMDMemberDisks(sysInfo.Arrays, "md0")
 			md1Members := extractMDMemberDisks(sysInfo.Arrays, "md1")

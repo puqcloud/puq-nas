@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
 
@@ -321,6 +322,19 @@ func (m *Manager) StartSoftwareWipe(name, method string, verify bool) (*WipeJob,
 
 	m.setActiveErase(disk.DevPath, true)
 	m.emitChange("wipe_started", "info", "Disk wipe started on "+disk.Name, fmt.Sprintf("Method: %s (verify=%v) on %s.", job.Method, doVerify, disk.DevPath))
+	jobs.MirrorJob(jobs.Job{
+		ID:        jobID,
+		Zone:      jobs.ZoneStorage,
+		Title:     fmt.Sprintf("Software Wipe %s (%s)", disk.Name, job.Method),
+		Phase:     job.PassLabel,
+		Type:      "storage_wipe",
+		Service:   "storage",
+		Target:    disk.DevPath,
+		Status:    jobs.StatusRunning,
+		Progress:  0,
+		CreatedAt: job.StartedAt,
+		StartedAt: job.StartedAt,
+	})
 
 	go func(d system.DiskInfo, jID, mtd string, ver bool, wCtx context.Context) {
 		defer m.setActiveErase(d.DevPath, false)
@@ -355,6 +369,19 @@ func (m *Manager) StartSoftwareWipe(name, method string, verify bool) (*WipeJob,
 			}
 			m.wipeMu.Unlock()
 			m.emitChange("job.progress", "", "", "")
+			jobs.MirrorJob(jobs.Job{
+				ID:       jID,
+				Zone:     jobs.ZoneStorage,
+				Title:    fmt.Sprintf("Software Wipe %s (%s)", d.Name, mtd),
+				Phase:    label,
+				Type:     "storage_wipe",
+				Service:  "storage",
+				Target:   d.DevPath,
+				Status:   jobs.StatusRunning,
+				Progress: overallPct,
+				SpeedBps: int64(speedMBps * 1024 * 1024),
+				EtaSec:   etaSec,
+			})
 		})
 
 		if wipeErr == nil {
@@ -385,14 +412,46 @@ func (m *Manager) StartSoftwareWipe(name, method string, verify bool) (*WipeJob,
 
 		switch {
 		case errors.Is(wipeErr, context.Canceled):
+			jobs.MirrorJob(jobs.Job{
+				ID:      jID,
+				Zone:    jobs.ZoneStorage,
+				Title:   fmt.Sprintf("Software Wipe %s (%s)", d.Name, mtd),
+				Phase:   "Cancelled",
+				Type:    "storage_wipe",
+				Service: "storage",
+				Target:  d.DevPath,
+				Status:  jobs.StatusCancelled,
+			})
 			m.emitChange("wipe_cancelled", "warning", "Disk wipe cancelled on "+d.Name, fmt.Sprintf("Software wipe (%s) was cancelled on %s.", mtd, d.DevPath))
 		case wipeErr != nil:
+			jobs.MirrorJob(jobs.Job{
+				ID:      jID,
+				Zone:    jobs.ZoneStorage,
+				Title:   fmt.Sprintf("Software Wipe %s (%s)", d.Name, mtd),
+				Phase:   "Failed",
+				Type:    "storage_wipe",
+				Service: "storage",
+				Target:  d.DevPath,
+				Status:  jobs.StatusFailed,
+				Error:   wipeErr.Error(),
+			})
 			m.emitChange("wipe_failed", "error", "Disk wipe failed on "+d.Name, wipeErr.Error())
 		default:
 			vStr := ""
 			if verified {
 				vStr = " with verification"
 			}
+			jobs.MirrorJob(jobs.Job{
+				ID:       jID,
+				Zone:     jobs.ZoneStorage,
+				Title:    fmt.Sprintf("Software Wipe %s (%s)", d.Name, mtd),
+				Phase:    "Completed",
+				Type:     "storage_wipe",
+				Service:  "storage",
+				Target:   d.DevPath,
+				Status:   jobs.StatusCompleted,
+				Progress: 100,
+			})
 			m.emitChange("wipe_completed", "info", "Disk wipe completed on "+d.Name, fmt.Sprintf("Software wipe (%s%s) finished cleanly on %s.", mtd, vStr, d.DevPath))
 		}
 	}(*disk, jobID, job.Method, doVerify, ctx)

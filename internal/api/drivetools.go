@@ -157,6 +157,21 @@ func (s *Server) handleStorageDriveSecureErase(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusAccepted, job)
 		return
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "secure_erase", fmt.Sprintf("Hardware Secure Erase %s", name), "Running ATA/NVMe hardware secure erase...", func() error {
+			if err := s.storage.SecureEraseDrive(name); err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "drive-secure-erase", "info", "Drive securely erased",
+					fmt.Sprintf("Secure erase completed on %s.", name), "", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "drive_erased"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Minute))
 	if err := s.storage.SecureEraseDrive(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

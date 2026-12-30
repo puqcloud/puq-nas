@@ -43,6 +43,7 @@ type Manager struct {
 	jobMu        sync.RWMutex
 	opMu         sync.RWMutex
 	schedMu      sync.Mutex
+	logMu        sync.Mutex
 	metricsMu    sync.Mutex
 	metrics      map[string]*vmMetricsTracker
 	systemSock   string
@@ -69,16 +70,60 @@ type Manager struct {
 	jobs           map[string]*VMJob
 	operations     map[string]*VMOperation
 	opCancels      map[string]context.CancelFunc
+	opSeq          atomic.Uint64
+	maxMigLimit    atomic.Int32
+	maxBkpLimit    atomic.Int32
+	slotCond       *sync.Cond
 	vmQueues       map[string]chan func()
 	backupJobs     map[string]*VMBackupScheduleJob
+	pools          map[string]*VMPool
+	snippets       map[string]*VMCloudInitSnippet
 	hostCPUCores   int
 	hostCPUModel   string
 	hostCPUPercent float64
-	autostartActive atomic.Bool
-	autostartPhase  string
-	autostartMu     sync.RWMutex
-	qemuVerOnce     sync.Once
-	qemuVer         string
+	autostartActive      atomic.Bool
+	autostartPhase       string
+	autostartMu          sync.RWMutex
+	bootstrapActive      atomic.Bool
+	bootstrapStartedNano atomic.Int64
+	bootstrapPhase       atomic.Value
+	qemuVerOnce          sync.Once
+	qemuVer              string
+	locCacheMu           sync.Mutex
+	locCacheAt           time.Time
+	locCacheVal          any
+	statfsCacheMu        sync.Mutex
+	statfsCache          map[string]cachedStatfs
+	pbsAutoInstallActive atomic.Bool
+	inFlightPaths        sync.Map
+}
+
+func (m *Manager) markInFlightPath(p string) {
+	if clean := filepath.Clean(strings.TrimSpace(p)); clean != "" && clean != "." {
+		m.inFlightPaths.Store(clean, struct{}{})
+	}
+}
+
+func (m *Manager) unmarkInFlightPath(p string) {
+	if clean := filepath.Clean(strings.TrimSpace(p)); clean != "" && clean != "." {
+		m.inFlightPaths.Delete(clean)
+	}
+}
+
+func (m *Manager) isInFlightPath(p string) bool {
+	if clean := filepath.Clean(strings.TrimSpace(p)); clean != "" && clean != "." {
+		_, ok := m.inFlightPaths.Load(clean)
+		return ok
+	}
+	return false
+}
+
+type cachedStatfs struct {
+	at         time.Time
+	total      uint64
+	used       uint64
+	free       uint64
+	refreshing bool
 }
 
 // NewManager constructs a new KVM VM Manager instance.
@@ -358,14 +403,54 @@ func (m *Manager) callerCanAccessVM(r *http.Request, vmUUID string) bool {
 	m.mu.RLock()
 	cfg := m.vms[vmUUID]
 	m.mu.RUnlock()
-	return cfg != nil && userHasVMAccess(cfg, user, groups)
+	if cfg == nil {
+		return false
+	}
+	if userHasVMAccess(cfg, user, groups) {
+		return true
+	}
+	return m.callerPoolRole(r, vmUUID) != ""
 }
 
 // Handler returns the HTTP/WebSocket handler serving all VMM endpoints over UDS.
 func (m *Manager) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "vm"})
+		if m.bootstrapActive.Load() {
+			started := m.bootstrapStartedNano.Load()
+			if started > 0 && time.Since(time.Unix(0, started)) > 90*time.Second {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"status":  "degraded",
+					"service": "vm",
+					"detail":  "vm bootstrap stalled",
+				})
+				return
+			}
+		}
+		deadline := time.Now().Add(2500 * time.Millisecond)
+		locked := m.mu.TryRLock()
+		for !locked && time.Now().Before(deadline) {
+			time.Sleep(25 * time.Millisecond)
+			locked = m.mu.TryRLock()
+		}
+		if !locked {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":  "degraded",
+				"service": "vm",
+				"detail":  "vm manager lock unresponsive",
+			})
+			return
+		}
+		m.mu.RUnlock()
+		detail := "vm ready"
+		if m.bootstrapActive.Load() {
+			if p, ok := m.bootstrapPhase.Load().(string); ok && p != "" {
+				detail = "initializing: " + p
+			} else {
+				detail = "initializing"
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "vm", "detail": detail})
 	})
 	mux.HandleFunc("GET /internal/v1/power/preflight", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, m.PowerPreflight())
@@ -375,14 +460,238 @@ func (m *Manager) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 	mux.HandleFunc("GET /internal/v1/vms/startup-status", func(w http.ResponseWriter, _ *http.Request) {
+		if m.bootstrapActive.Load() {
+			phaseMsg := "Starting Virtual Machine Manager..."
+			if p, ok := m.bootstrapPhase.Load().(string); ok {
+				switch p {
+				case "loading_vault":
+					phaseMsg = "Starting Virtual Machine Manager (loading configuration)..."
+				case "mounting_datastores":
+					phaseMsg = "Starting Virtual Machine Manager (mounting VM storage pools)..."
+				case "scanning_datastores":
+					phaseMsg = "Starting Virtual Machine Manager (discovering virtual machines)..."
+				case "reconciling_processes":
+					phaseMsg = "Starting Virtual Machine Manager (reconciling live hypervisor state)..."
+				case "autostart":
+					if aActive, aPhase := m.AutostartStartupStatus(); aActive && aPhase != "" {
+						phaseMsg = aPhase
+					} else {
+						phaseMsg = "Starting Virtual Machine Manager (autostarting VMs)..."
+					}
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"initializing": true, "phase": phaseMsg})
+			return
+		}
 		active, phase := m.AutostartStartupStatus()
 		writeJSON(w, http.StatusOK, map[string]any{"initializing": active, "phase": phase})
 	})
 	mux.HandleFunc("POST /internal/v1/vms/quiesce", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
-	mux.HandleFunc("GET /internal/v1/vms/backup-inventory", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"vms": m.ListVMs("system", true, nil), "backups": m.ListVMBackups("")})
+	mux.HandleFunc("POST /internal/v1/vms/quiesce-volume", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			VolumeID string `json:"volume_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		killed := m.QuiesceVolume(req.VolumeID)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "stopped_vms": killed})
+	})
+	mux.HandleFunc("GET /internal/v1/vms/backup-inventory", func(w http.ResponseWriter, r *http.Request) {
+		includeBackups := r.URL.Query().Get("include_backups") != "0"
+		backups := []VMBackupRecord{}
+		if includeBackups {
+			backups = m.ListVMBackups("")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vms":        m.ListVMs("system", true, nil),
+			"backups":    backups,
+			"datastores": m.ListDatastoresInventorySnapshot(),
+			"pools":      m.ListPools(),
+		})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/restore-stream/begin", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMRestoreBeginRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		res, err := m.BeginExternalRestore(r.Context(), req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /internal/v1/vms/restore-stream/progress", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMRestoreProgressRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		m.UpdateExternalRestore(req)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/restore-stream/finish", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMRestoreFinishRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		if err := m.FinishExternalRestore(r.Context(), req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/backup-stream/begin", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMBackupBeginRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		res, err := m.BeginExternalBackup(r.Context(), req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /internal/v1/vms/backup-stream/progress", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMBackupProgressRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		m.UpdateExternalBackup(req)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/backup-stream/finish", func(w http.ResponseWriter, r *http.Request) {
+		var req ExternalVMBackupFinishRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		m.FinishExternalBackup(req)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/datastores/sync", func(w http.ResponseWriter, r *http.Request) {
+		var req AddDatastoreRequest
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		ds, err := m.UpsertDatastoreFromRemote(r.Context(), req)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ds)
+	})
+	mux.HandleFunc("DELETE /internal/v1/vms/datastores/sync/{id}", func(w http.ResponseWriter, r *http.Request) {
+		keepMounted := r.URL.Query().Get("keep_mounted") == "1"
+		if err := m.RemoveDatastoreFromRemote(r.PathValue("id"), keepMounted); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	})
+	mux.HandleFunc("GET /internal/v1/vms/gc/scan", func(w http.ResponseWriter, r *http.Request) {
+		minAge := 0
+		if raw := r.URL.Query().Get("min_age_minutes"); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+				minAge = v
+			}
+		}
+		rep := m.PreviewStorageCleanup()
+		m.opMu.RLock()
+		hasActiveOp := false
+		for _, op := range m.operations {
+			if op != nil && (op.Status == "running" || op.Status == "queued") {
+				hasActiveOp = true
+				break
+			}
+		}
+		m.opMu.RUnlock()
+		now := time.Now().UTC()
+		cutoff := now.Add(-time.Duration(minAge) * time.Minute)
+		type vmGCItem struct {
+			ID               string `json:"id"`
+			Path             string `json:"path"`
+			Subsystem        string `json:"subsystem"`
+			Reason           string `json:"reason"`
+			SizeBytes        uint64 `json:"size_bytes"`
+			ModifiedAt       string `json:"modified_at,omitempty"`
+			AgeSeconds       int64  `json:"age_seconds"`
+			LockedByActiveOp bool   `json:"locked_by_active_op"`
+		}
+		items := make([]vmGCItem, 0, len(rep.Orphans))
+		for _, o := range rep.Orphans {
+			info, err := os.Stat(o.Path)
+			modAt := ""
+			ageSec := int64(0)
+			if err == nil {
+				if minAge > 0 && info.ModTime().After(cutoff) {
+					continue
+				}
+				modAt = info.ModTime().UTC().Format(time.RFC3339)
+				ageSec = int64(now.Sub(info.ModTime()).Seconds())
+			}
+			items = append(items, vmGCItem{
+				ID:               filepath.Base(o.Path),
+				Path:             o.Path,
+				Subsystem:        "vmm",
+				Reason:           "VM backup/ISO temporary artifact",
+				SizeBytes:        o.SizeBytes,
+				ModifiedAt:       modAt,
+				AgeSeconds:       ageSec,
+				LockedByActiveOp: hasActiveOp,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+	mux.HandleFunc("POST /internal/v1/vms/gc/clean", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req)
+		m.opMu.RLock()
+		for _, op := range m.operations {
+			if op != nil && (op.Status == "running" || op.Status == "queued") {
+				m.opMu.RUnlock()
+				writeError(w, http.StatusConflict, "VM operation is active")
+				return
+			}
+		}
+		m.opMu.RUnlock()
+		rep := m.PreviewStorageCleanup()
+		allowed := make(map[string]uint64, len(rep.Orphans))
+		for _, o := range rep.Orphans {
+			allowed[filepath.Clean(o.Path)] = o.SizeBytes
+		}
+		targets := req.Paths
+		if len(targets) == 0 {
+			for p := range allowed {
+				targets = append(targets, p)
+			}
+		}
+		removed := 0
+		var freed uint64
+		for _, p := range targets {
+			clean := filepath.Clean(strings.TrimSpace(p))
+			sz, ok := allowed[clean]
+			if !ok {
+				continue
+			}
+			if os.RemoveAll(clean) == nil {
+				removed++
+				freed += sz
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"removed_count": removed, "freed_bytes": freed})
 	})
 
 	// Overview & Settings & Logs
@@ -392,7 +701,9 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusForbidden, "administrator access required")
 			return
 		}
-		writeJSON(w, http.StatusOK, m.Overview(r.Context()))
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		writeJSON(w, http.StatusOK, m.Overview(ctx))
 	})
 	mux.HandleFunc("GET /api/v1/vms/settings", func(w http.ResponseWriter, _ *http.Request) {
 		m.mu.RLock()
@@ -401,6 +712,8 @@ func (m *Manager) Handler() http.Handler {
 		enabled := st.EffectiveStatsEnabled()
 		st.StatsEnabled = &enabled
 		st.StatsRetentionDays = st.EffectiveStatsRetentionDays()
+		st.MaxConcurrentMigrations = st.EffectiveMaxConcurrentMigrations()
+		st.MaxConcurrentBackups = st.EffectiveMaxConcurrentBackups()
 		writeJSON(w, http.StatusOK, st)
 	})
 	mux.HandleFunc("PUT /api/v1/vms/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -441,24 +754,32 @@ func (m *Manager) Handler() http.Handler {
 		} else if req.StatsRetentionDays > 365 {
 			req.StatsRetentionDays = 365
 		}
+		req.MaxConcurrentMigrations = req.EffectiveMaxConcurrentMigrations()
+		req.MaxConcurrentBackups = req.EffectiveMaxConcurrentBackups()
 		m.mu.Lock()
 		if req.NextVMID < 100 {
 			req.NextVMID = m.settings.NextVMID
 		}
 		m.settings = req
+		m.maxMigLimit.Store(int32(req.EffectiveMaxConcurrentMigrations()))
+		m.maxBkpLimit.Store(int32(req.EffectiveMaxConcurrentBackups()))
 		m.mu.Unlock()
 		_ = m.store.SaveSettings(req)
+		m.notifySlotCond()
 		writeJSON(w, http.StatusOK, req)
 	})
 	mux.HandleFunc("GET /api/v1/vms/logs", func(w http.ResponseWriter, r *http.Request) {
 		user, isAdmin, groups := callerIdentity(r)
-		m.mu.RLock()
+		m.logMu.Lock()
+		logsSnap := append([]VMLogEntry(nil), m.logs...)
+		m.logMu.Unlock()
 		var out []VMLogEntry
 		if isAdmin {
-			out = append([]VMLogEntry(nil), m.logs...)
+			out = logsSnap
 		} else {
 			out = make([]VMLogEntry, 0)
-			for _, entry := range m.logs {
+			m.mu.RLock()
+			for _, entry := range logsSnap {
 				if entry.VMUUID != "" {
 					if cfg := m.vms[entry.VMUUID]; cfg != nil && userHasVMAccess(cfg, user, groups) {
 						out = append(out, entry)
@@ -467,8 +788,8 @@ func (m *Manager) Handler() http.Handler {
 					out = append(out, entry)
 				}
 			}
+			m.mu.RUnlock()
 		}
-		m.mu.RUnlock()
 		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 			out[i], out[j] = out[j], out[i]
 		}
@@ -480,9 +801,9 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusForbidden, "administrator access required")
 			return
 		}
-		m.mu.Lock()
+		m.logMu.Lock()
 		m.logs = []VMLogEntry{}
-		m.mu.Unlock()
+		m.logMu.Unlock()
 		_ = m.store.SaveLogs([]VMLogEntry{})
 		writeJSON(w, http.StatusOK, map[string]any{"status": "cleared"})
 	})
@@ -502,7 +823,9 @@ func (m *Manager) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"volumes": vols})
 	})
 	mux.HandleFunc("GET /api/v1/vms/datastores", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"datastores": m.ListDatastores(r.Context())})
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		writeJSON(w, http.StatusOK, map[string]any{"datastores": m.ListDatastores(ctx)})
 	})
 	mux.HandleFunc("POST /api/v1/vms/datastores", func(w http.ResponseWriter, r *http.Request) {
 		_, isAdmin, _ := callerIdentity(r)
@@ -541,7 +864,8 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusForbidden, "administrator access required")
 			return
 		}
-		if err := m.RemoveDatastore(r.PathValue("id")); err != nil {
+		force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+		if err := m.RemoveDatastoreWithOptions(r.PathValue("id"), force); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -628,6 +952,32 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 		op, err := m.StartImportNASISOOperation(req.SourcePath, req.TargetStorageID, req.DeleteSource, user)
+		if err != nil {
+			if errors.Is(err, ErrOperationConflict) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+	})
+	mux.HandleFunc("POST /api/v1/vms/isos/download-url", func(w http.ResponseWriter, r *http.Request) {
+		user, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req struct {
+			DatastoreID string `json:"datastore_id"`
+			URL         string `json:"url"`
+			Filename    string `json:"filename"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		op, err := m.StartISODownloadFromURL(req.DatastoreID, req.URL, req.Filename, user)
 		if err != nil {
 			if errors.Is(err, ErrOperationConflict) {
 				writeError(w, http.StatusConflict, err.Error())
@@ -810,6 +1160,10 @@ func (m *Manager) Handler() http.Handler {
 				}
 			}
 		}
+		if err := validateVMConfigBasics(&req.Config); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		var created *VMConfig
 		_, err := m.runTrackedSync("vm_create", fmt.Sprintf("Create VM %q", req.Config.Name), "create", req.Config.StorageID, "vm", req.Config.Name, "", "", req.Config.Name, user, func(opID string) (string, error) {
 			c, cerr := m.CreateVM(r.Context(), req.Config, user)
@@ -923,8 +1277,22 @@ func (m *Manager) Handler() http.Handler {
 		m.mu.RUnlock()
 		purge := r.URL.Query().Get("purge") != "false"
 		purgeBackups := r.URL.Query().Get("purge_backups") == "true"
+		force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+		if r.URL.Query().Get("async") == "1" {
+			op, derr := m.StartDeleteVMOperation(vmUUID, purge, purgeBackups, force, user)
+			if derr != nil {
+				writeError(w, http.StatusConflict, derr.Error())
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"async":     true,
+				"operation": op,
+				"status":    "deleting",
+			})
+			return
+		}
 		_, err = m.runTrackedSync("vm_delete", fmt.Sprintf("Delete VM %q", vmName), "delete", storageID, "vm", vmUUID, "", vmUUID, vmName, user, func(opID string) (string, error) {
-			if derr := m.deleteVMWithProgress(opID, vmUUID, purge, purgeBackups, user); derr != nil {
+			if derr := m.deleteVMWithProgress(opID, vmUUID, purge, purgeBackups, force, user); derr != nil {
 				return "", derr
 			}
 			return fmt.Sprintf("Deleted VM %q", vmName), nil
@@ -1123,7 +1491,20 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusNotFound, "VM not found")
 			return
 		}
-		op, err := m.DeleteUnusedDisk(r.Context(), vmUUID, r.PathValue("unusedId"), user)
+		if r.URL.Query().Get("sync") == "1" {
+			op, err := m.DeleteUnusedDisk(r.Context(), vmUUID, r.PathValue("unusedId"), user)
+			if err != nil {
+				if errors.Is(err, ErrVMLocked) || errors.Is(err, ErrOperationConflict) {
+					writeError(w, http.StatusConflict, err.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "operation": op})
+			return
+		}
+		op, err := m.StartDeleteUnusedDiskOperation(r.Context(), vmUUID, r.PathValue("unusedId"), user)
 		if err != nil {
 			if errors.Is(err, ErrVMLocked) || errors.Is(err, ErrOperationConflict) {
 				writeError(w, http.StatusConflict, err.Error())
@@ -1132,7 +1513,7 @@ func (m *Manager) Handler() http.Handler {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "operation": op})
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "deleting", "async": true, "operation": op})
 	})
 	mux.HandleFunc("POST /api/v1/vms/{id}/disks/move", func(w http.ResponseWriter, r *http.Request) {
 		user, isAdmin, _ := callerIdentity(r)
@@ -1495,15 +1876,49 @@ func (m *Manager) Handler() http.Handler {
 			_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
 			filePath = req.FilePath
 		}
-		if err := m.DeleteVMBackup(filePath, user); err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "protected") {
+		if r.URL.Query().Get("sync") == "1" {
+			if err := m.DeleteVMBackup(filePath, user); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "protected") {
+					writeError(w, http.StatusConflict, err.Error())
+					return
+				}
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+			return
+		}
+		op, err := m.StartDeleteVMBackupOperation(filePath, user)
+		if err != nil {
+			if errors.Is(err, ErrOperationConflict) || strings.Contains(strings.ToLower(err.Error()), "protected") {
 				writeError(w, http.StatusConflict, err.Error())
 				return
 			}
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "deleting", "async": true, "operation": op})
+	})
+	mux.HandleFunc("GET /api/v1/vms/backups/inspect", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		filePath := strings.TrimSpace(r.URL.Query().Get("file_path"))
+		if filePath == "" {
+			filePath = strings.TrimSpace(r.URL.Query().Get("archive"))
+		}
+		if filePath == "" {
+			writeError(w, http.StatusBadRequest, "file_path is required")
+			return
+		}
+		res, err := m.InspectBackupArchive(filePath)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /api/v1/vms/backups/restore", func(w http.ResponseWriter, r *http.Request) {
 		user, isAdmin, _ := callerIdentity(r)
@@ -1516,6 +1931,7 @@ func (m *Manager) Handler() http.Handler {
 			TargetVMUUID string `json:"target_vm_uuid"`
 			TargetVMID   int    `json:"target_vmid"`
 			StorageID    string `json:"storage_id"`
+			Name         string `json:"name"`
 			StartAfter   bool   `json:"start_after"`
 			Async        bool   `json:"async"`
 		}
@@ -1530,7 +1946,7 @@ func (m *Manager) Handler() http.Handler {
 			}
 		}
 		if req.Async {
-			op, err := m.StartVMRestoreOperation(req.FilePath, targetUUID, req.StorageID, req.StartAfter, user)
+			op, err := m.StartVMRestoreOperationWithName(req.FilePath, targetUUID, req.StorageID, req.Name, req.StartAfter, user)
 			if err != nil {
 				if errors.Is(err, ErrVMLocked) || errors.Is(err, ErrOperationConflict) {
 					writeError(w, http.StatusConflict, err.Error())
@@ -1542,7 +1958,7 @@ func (m *Manager) Handler() http.Handler {
 			writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 			return
 		}
-		cfg, err := m.RestoreVMBackup(r.Context(), req.FilePath, targetUUID, req.StorageID, req.StartAfter, user)
+		cfg, err := m.RestoreVMBackupWithName(r.Context(), req.FilePath, targetUUID, req.StorageID, req.Name, req.StartAfter, user)
 		if err != nil {
 			if errors.Is(err, ErrVMLocked) || errors.Is(err, ErrOperationConflict) {
 				writeError(w, http.StatusConflict, err.Error())
@@ -1552,6 +1968,53 @@ func (m *Manager) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"vm": cfg})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/reset-lock", func(w http.ResponseWriter, r *http.Request) {
+		user, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		id, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		cfg, err := m.ResetVMLock(id, user)
+		if err != nil {
+			if errors.Is(err, ErrOperationConflict) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"vm": cfg})
+	})
+	mux.HandleFunc("GET /api/v1/vms/storage-cleanup/preview", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		writeJSON(w, http.StatusOK, m.PreviewStorageCleanup())
+	})
+	mux.HandleFunc("POST /api/v1/vms/storage-cleanup", func(w http.ResponseWriter, r *http.Request) {
+		user, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		rep, err := m.RunStorageCleanup(user)
+		if err != nil {
+			if errors.Is(err, ErrOperationConflict) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
 	})
 	mux.HandleFunc("POST /api/v1/vms/{id}/backups", func(w http.ResponseWriter, r *http.Request) {
 		user, isAdmin, _ := callerIdentity(r)
@@ -1960,8 +2423,410 @@ func (m *Manager) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 	})
+	mux.HandleFunc("GET /api/v1/vms/{id}/qga/info", func(w http.ResponseWriter, r *http.Request) {
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		if !m.callerCanAccessVM(r, vmUUID) {
+			writeError(w, http.StatusForbidden, "access denied")
+			return
+		}
+		m.mu.RLock()
+		cfg := m.vms[vmUUID]
+		configured := cfg != nil && cfg.Options.GuestAgent.Enabled
+		m.mu.RUnlock()
+		m.runMu.RLock()
+		rs := m.running[vmUUID]
+		m.runMu.RUnlock()
+		if rs == nil {
+			writeJSON(w, http.StatusOK, QGAAgentSummary{Configured: configured, VMRunning: false, Connected: false})
+			return
+		}
+		if !configured {
+			writeJSON(w, http.StatusOK, QGAAgentSummary{Configured: false, VMRunning: true, Connected: false})
+			return
+		}
+		sum, err := QGAGetFullSummary(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"))
+		if err != nil {
+			writeJSON(w, http.StatusOK, QGAAgentSummary{Configured: true, VMRunning: true, Connected: false})
+			return
+		}
+		writeJSON(w, http.StatusOK, sum)
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/fstrim", func(w http.ResponseWriter, r *http.Request) {
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		if !m.callerCanAccessVM(r, vmUUID) {
+			writeError(w, http.StatusForbidden, "access denied")
+			return
+		}
+		actor, _, _ := callerIdentity(r)
+		if err := QGAFSTrim(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock")); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, "Executed QGA fstrim on guest filesystems.")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/sync-time", func(w http.ResponseWriter, r *http.Request) {
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		if !m.callerCanAccessVM(r, vmUUID) {
+			writeError(w, http.StatusForbidden, "access denied")
+			return
+		}
+		actor, _, _ := callerIdentity(r)
+		if err := QGASetTime(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock")); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, "Synchronized guest clock via QGA.")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/set-password", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Crypted  bool   `json:"crypted"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		if err := QGASetUserPassword(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"), req.Username, req.Password, req.Crypted); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Updated guest password for user %q via QGA.", req.Username))
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/exec", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		var req struct {
+			Path       string   `json:"path"`
+			Args       []string `json:"args"`
+			TimeoutSec int      `json:"timeout_sec"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		timeout := time.Duration(req.TimeoutSec) * time.Second
+		res, err := QGAExec(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"), req.Path, req.Args, timeout)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Executed QGA command %q (exit=%d).", req.Path, res.ExitCode))
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/file-read", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		var req struct {
+			Path     string `json:"path"`
+			MaxBytes int    `json:"max_bytes"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		data, truncated, err := QGAReadFile(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"), req.Path, req.MaxBytes)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Read guest file %q (%d bytes) via QGA.", req.Path, len(data)))
+		writeJSON(w, http.StatusOK, map[string]any{"content": string(data), "bytes": len(data), "truncated": truncated})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/qga/file-write", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		var req struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		written, err := QGAWriteFile(r.Context(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"), req.Path, []byte(req.Content))
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Wrote guest file %q (%d bytes) via QGA.", req.Path, written))
+		writeJSON(w, http.StatusOK, map[string]any{"bytes": written})
+	})
 	mux.HandleFunc("GET /api/v1/vms/{id}/console/ws", m.handleVNCWebSocket)
 	mux.HandleFunc("GET /api/v1/vms/{id}/serial/ws", m.handleSerialWebSocket)
+
+	// TASK-090: Resource Pools, Templates/Linked Clones, Maintenance GC, Backup Verify, Cloud-Init Snippets & Log Bundles
+	mux.HandleFunc("GET /api/v1/vmm/pools", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"pools": m.ListPools()})
+	})
+	mux.HandleFunc("POST /api/v1/vmm/pools", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req VMPool
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		pool, err := m.CreatePool(req, actor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, pool)
+	})
+	mux.HandleFunc("PUT /api/v1/vmm/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req VMPool
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		pool, err := m.UpdatePool(r.PathValue("id"), req, actor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, pool)
+	})
+	mux.HandleFunc("DELETE /api/v1/vmm/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		force := strings.EqualFold(r.URL.Query().Get("force_detach_resources"), "true")
+		if err := m.DeletePool(r.PathValue("id"), force, actor); err != nil {
+			if errors.Is(err, ErrPoolNotEmpty) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	})
+	mux.HandleFunc("POST /api/v1/vmm/pools/{id}/members", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req struct {
+			VMUUID string `json:"vm_uuid"`
+			Detach bool   `json:"detach"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		targetPool := r.PathValue("id")
+		if req.Detach {
+			targetPool = ""
+		}
+		if err := m.AssignVMToPool(req.VMUUID, targetPool, actor); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrPoolQuotaExceeded) {
+				status = http.StatusConflict
+			}
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/v1/vmm/pools/{id}/action", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req struct {
+			Action          string `json:"action"`
+			TargetStorageID string `json:"target_storage_id"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		op, err := m.ExecutePoolAction(r.Context(), r.PathValue("id"), req.Action, req.TargetStorageID, actor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/template", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		cfg, err := m.ConvertToTemplate(r.Context(), vmUUID, actor)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	})
+	mux.HandleFunc("POST /api/v1/vms/{id}/flatten", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		vmUUID, err := m.ResolveVMUUID(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM not found")
+			return
+		}
+		op, err := m.FlattenVM(vmUUID, actor)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+	})
+	mux.HandleFunc("POST /api/v1/vms/maintenance/gc", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req struct {
+			MinAgeHours int  `json:"min_age_hours"`
+			DryRun      bool `json:"dry_run"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		age := time.Duration(req.MinAgeHours) * time.Hour
+		rep := m.RunMaintenanceGC(r.Context(), age, req.DryRun, actor)
+		writeJSON(w, http.StatusOK, rep)
+	})
+	mux.HandleFunc("POST /api/v1/vms/backups/verify", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req struct {
+			FilePath string `json:"file_path"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req) != nil || strings.TrimSpace(req.FilePath) == "" {
+			writeError(w, http.StatusBadRequest, "file_path is required")
+			return
+		}
+		rep := m.VerifyBackupArchive(r.Context(), req.FilePath)
+		writeJSON(w, http.StatusOK, rep)
+	})
+	mux.HandleFunc("GET /api/v1/vms/cloudinit/snippets", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"snippets": m.ListCloudInitSnippets()})
+	})
+	mux.HandleFunc("POST /api/v1/vms/cloudinit/snippets", func(w http.ResponseWriter, r *http.Request) {
+		actor, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		var req VMCloudInitSnippet
+		if json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req) != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		sn, err := m.SaveCloudInitSnippet(req, actor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, sn)
+	})
+	mux.HandleFunc("DELETE /api/v1/vms/cloudinit/snippets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, _ := callerIdentity(r)
+		if !isAdmin {
+			writeError(w, http.StatusForbidden, "administrator access required")
+			return
+		}
+		if err := m.DeleteCloudInitSnippet(r.PathValue("id")); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	})
+	mux.HandleFunc("GET /api/v1/vms/operations/{id}/bundle", func(w http.ResponseWriter, r *http.Request) {
+		opID := r.PathValue("id")
+		bundle, err := m.BuildOperationDiagnosticBundle(opID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", opID+"-diagnostic-bundle.tar.gz"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bundle)
+	})
 
 	// Intercept /api/v1/vms/jobs/, /api/v1/vms/operations*, and /api/v1/vms/backup-jobs*
 	// before ServeMux to avoid Go 1.22+ wildcard ambiguity with /api/v1/vms/{id}/...
@@ -2183,6 +3048,19 @@ func (m *Manager) handleOperationsRoute(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rest := strings.TrimPrefix(p, "/api/v1/vms/operations/")
+	if strings.HasSuffix(rest, "/bundle") && r.Method == http.MethodGet {
+		opID := strings.TrimSuffix(rest, "/bundle")
+		bundle, err := m.BuildOperationDiagnosticBundle(opID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", opID+"-diagnostic-bundle.tar.gz"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bundle)
+		return
+	}
 	if strings.HasSuffix(rest, "/cancel") && r.Method == http.MethodPost {
 		_, isAdmin, _ := callerIdentity(r)
 		if !isAdmin {

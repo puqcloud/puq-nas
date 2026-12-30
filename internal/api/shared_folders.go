@@ -4,6 +4,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -59,6 +60,19 @@ func (s *Server) handleSharedFoldersCreate(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", req.Name, req.Name, "shared_folder_create", fmt.Sprintf("Create Shared Folder %s", req.Name), "Creating Btrfs subvolume & applying permissions...", func() error {
+			sf, err := s.storage.CreateSharedFolder(req)
+			if err != nil {
+				return err
+			}
+			s.triggerFileServicesReconcile()
+			s.events.Publish("storage.changed", map[string]string{"reason": "shared_folder_created", "id": sf.ID})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	sf, err := s.storage.CreateSharedFolder(req)
 	if err != nil {
 		code := http.StatusBadRequest
@@ -112,6 +126,18 @@ func (s *Server) handleSharedFolderDelete(w http.ResponseWriter, r *http.Request
 	if !req.Confirm && strings.EqualFold(r.URL.Query().Get("confirm"), "true") {
 		req.Confirm = true
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", id, id, "shared_folder_delete", fmt.Sprintf("Delete Shared Folder %s", id), "Removing shared folder & subvolume...", func() error {
+			if err := s.storage.DeleteSharedFolder(id, req.Confirm); err != nil {
+				return err
+			}
+			s.triggerFileServicesReconcile()
+			s.events.Publish("storage.changed", map[string]string{"reason": "shared_folder_deleted", "id": id})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	if err := s.storage.DeleteSharedFolder(id, req.Confirm); err != nil {
 		code := http.StatusBadRequest
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {
@@ -130,6 +156,17 @@ func (s *Server) handleSharedFolderEmptyRecycle(w http.ResponseWriter, r *http.R
 		return
 	}
 	id := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", id, id, "empty_recycle_bin", fmt.Sprintf("Empty Recycle Bin (%s)", id), "Purging #recycle items...", func() error {
+			if err := s.storage.EmptyRecycleBin(id); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "recycle_emptied", "id": id})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	if err := s.storage.EmptyRecycleBin(id); err != nil {
 		code := http.StatusBadRequest
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {
@@ -144,6 +181,17 @@ func (s *Server) handleSharedFolderEmptyRecycle(w http.ResponseWriter, r *http.R
 
 func (s *Server) handleSharedFoldersEmptyAllRecycle(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdminSession(w, r); !ok {
+		return
+	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", "all", "All Shared Folders", "empty_all_recycle_bins", "Empty All Recycle Bins", "Purging #recycle across all shared folders...", func() error {
+			if _, err := s.storage.EmptyAllRecycleBins(); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "all_recycle_emptied"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
 		return
 	}
 	cleared, err := s.storage.EmptyAllRecycleBins()

@@ -5,10 +5,13 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/storage"
 )
@@ -83,8 +86,19 @@ func (s *Server) handleLogsRotate(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdminSession(w, r); !ok {
 		return
 	}
+	jobID := fmt.Sprintf("logs-rotate-%d", time.Now().UTC().UnixNano())
+	jobs.MirrorJob(jobs.Job{
+		ID: jobID, Zone: jobs.ZoneSystem, Title: "Log Sync & Rotation",
+		Phase: "Syncing & rotating logs...", Type: "log_rotation", Service: "logs", Target: "all",
+		Status: jobs.StatusRunning, Progress: 25,
+	})
 	res, err := s.storage.RunLogSyncAndRotate()
 	if err != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID: jobID, Zone: jobs.ZoneSystem, Title: "Log Sync & Rotation",
+			Phase: "Failed", Type: "log_rotation", Service: "logs", Target: "all",
+			Status: jobs.StatusFailed, Error: err.Error(),
+		})
 		code := http.StatusInternalServerError
 		if errors.Is(err, storage.ErrLogStorageUnavailable) {
 			code = http.StatusConflict
@@ -92,6 +106,11 @@ func (s *Server) handleLogsRotate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, err.Error())
 		return
 	}
+	jobs.MirrorJob(jobs.Job{
+		ID: jobID, Zone: jobs.ZoneSystem, Title: "Log Sync & Rotation",
+		Phase: "Completed", Type: "log_rotation", Service: "logs", Target: "all",
+		Status: jobs.StatusCompleted, Progress: 100,
+	})
 	writeJSON(w, http.StatusOK, res)
 }
 

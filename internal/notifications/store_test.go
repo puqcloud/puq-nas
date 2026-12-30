@@ -12,7 +12,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type memVault struct {
@@ -303,5 +305,57 @@ func TestNotificationSettingsValidationHardening(t *testing.T) {
 	}
 	if reloaded.GetSettings().Email.SMTPPort != 587 {
 		t.Fatalf("expected migrated smtp_port 587, got %d", reloaded.GetSettings().Email.SMTPPort)
+	}
+}
+
+type slowBurstVault struct {
+	memVault
+	writes atomic.Int32
+	delay  time.Duration
+}
+
+func (v *slowBurstVault) WriteVaultFile(relPath string, data []byte) error {
+	v.writes.Add(1)
+	time.Sleep(v.delay)
+	return v.memVault.WriteVaultFile(relPath, data)
+}
+
+func TestNotificationStoreCoalescesSlowVaultBursts(t *testing.T) {
+	vault := &slowBurstVault{
+		memVault: memVault{files: make(map[string][]byte)},
+		delay:    35 * time.Millisecond,
+	}
+	store := NewStore(vault, nil)
+	store.coalesceDelay = 40 * time.Millisecond
+
+	for i := 0; i < 12; i++ {
+		store.Add("System", "sensor_temp_warning", "warning", fmt.Sprintf("Alert %d", i), "Hot", "Detail", "resource-monitor", "sensors")
+	}
+
+	// Wait for coalescer goroutine to finish flushing.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		store.persistMu.Lock()
+		busy := store.flushRunning || store.hasPending
+		store.persistMu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	writes := vault.writes.Load()
+	if writes > 3 {
+		t.Fatalf("expected burst of 12 slow writes to coalesce into <= 3 vault writes, got %d", writes)
+	}
+	reloaded := NewStore(vault, nil)
+	if err := reloaded.LoadFromVault(); err != nil {
+		t.Fatalf("LoadFromVault failed: %v", err)
+	}
+	if len(reloaded.List()) != 12 {
+		t.Fatalf("expected all 12 notifications persisted after coalescing, got %d", len(reloaded.List()))
 	}
 }

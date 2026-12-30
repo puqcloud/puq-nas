@@ -58,6 +58,7 @@ func TestServicesEndpointsStandaloneAndSupervised(t *testing.T) {
 		} else {
 			r = httptest.NewRequest(method, target, nil)
 		}
+		r.Header.Set("Origin", "http://"+r.Host)
 		r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "valid-admin-token"})
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, r)

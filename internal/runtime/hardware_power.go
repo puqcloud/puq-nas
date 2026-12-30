@@ -23,11 +23,15 @@ const hardwarePowerVaultFile = "hardware-power.json"
 
 // HardwarePowerConfig persists scoped Control Panel -> Hardware & Power settings in vault.luks.
 type HardwarePowerConfig struct {
-	WoLEnabledInterfaces   []string       `json:"wol_enabled_interfaces"`
-	InternalHDDSpindownMin int            `json:"internal_hdd_spindown_min"`
-	ExternalHDDSpindownMin int            `json:"external_hdd_spindown_min"`
-	LEDBrightness          map[string]int `json:"led_brightness"`
-	UpdatedAt              string         `json:"updated_at,omitempty"`
+	WoLEnabledInterfaces   []string            `json:"wol_enabled_interfaces"`
+	InternalHDDSpindownMin int                 `json:"internal_hdd_spindown_min"`
+	ExternalHDDSpindownMin int                 `json:"external_hdd_spindown_min"`
+	LEDBrightness          map[string]int      `json:"led_brightness"`
+	PowerRecoveryMode      string              `json:"power_recovery_mode,omitempty"`
+	Beep                   BeepConfig          `json:"beep"`
+	PowerSchedule          []PowerScheduleRule `json:"power_schedule,omitempty"`
+	UPS                    UPSConfig           `json:"ups"`
+	UpdatedAt              string              `json:"updated_at,omitempty"`
 }
 
 // NICWoLStatus describes Wake-on-LAN capability and live state for one physical NIC.
@@ -62,10 +66,15 @@ type HibernationStatus struct {
 
 // HardwarePowerStatus is returned by GET/PUT /api/v1/system/hardware-power.
 type HardwarePowerStatus struct {
-	Config      HardwarePowerConfig `json:"config"`
-	NICs        []NICWoLStatus      `json:"nics"`
-	LEDs        []ChassisLEDStatus  `json:"leds"`
-	Hibernation HibernationStatus   `json:"hibernation"`
+	Config                 HardwarePowerConfig `json:"config"`
+	NICs                   []NICWoLStatus      `json:"nics"`
+	LEDs                   []ChassisLEDStatus  `json:"leds"`
+	Hibernation            HibernationStatus   `json:"hibernation"`
+	PowerRecoverySupported bool                `json:"power_recovery_supported"`
+	PowerRecoveryBackend   string              `json:"power_recovery_backend,omitempty"`
+	RTCWakeSupported       bool                `json:"rtc_wake_supported"`
+	NextScheduledWake      string              `json:"next_scheduled_wake,omitempty"`
+	UPSStatus              UPSLiveStatus       `json:"ups_status"`
 }
 
 // HardwarePowerProbeOptions allows overriding sysfs/procfs and CLI tools in tests.
@@ -115,6 +124,10 @@ func DefaultHardwarePowerConfig() HardwarePowerConfig {
 		InternalHDDSpindownMin: 0,
 		ExternalHDDSpindownMin: 0,
 		LEDBrightness:          map[string]int{},
+		PowerRecoveryMode:      "last_state",
+		Beep:                   BeepConfig{SystemBoot: false, StorageDegraded: true, ThermalCritical: true, UPSOnBattery: true},
+		PowerSchedule:          []PowerScheduleRule{},
+		UPS:                    UPSConfig{Mode: "disabled", UPSName: "ups", SafeModePolicy: "low_battery", SafeModeWaitSec: 300},
 	}
 }
 
@@ -153,6 +166,10 @@ func normalizeHardwarePowerConfigWithSysRoot(in HardwarePowerConfig, sysRoot str
 		InternalHDDSpindownMin: in.InternalHDDSpindownMin,
 		ExternalHDDSpindownMin: in.ExternalHDDSpindownMin,
 		LEDBrightness:          map[string]int{},
+		PowerRecoveryMode:      in.PowerRecoveryMode,
+		Beep:                   in.Beep,
+		PowerSchedule:          append([]PowerScheduleRule(nil), in.PowerSchedule...),
+		UPS:                    in.UPS,
 		UpdatedAt:              in.UpdatedAt,
 	}
 	if !isAllowedSpindownMinutes(out.InternalHDDSpindownMin) {
@@ -196,6 +213,9 @@ func normalizeHardwarePowerConfigWithSysRoot(in HardwarePowerConfig, sysRoot str
 			return out, fmt.Errorf("LED %q brightness %d out of range (0..255)", id, v)
 		}
 		out.LEDBrightness[id] = v
+	}
+	if err := normalizeExtendedHardwarePower(&out); err != nil {
+		return out, err
 	}
 	return out, nil
 }
@@ -300,12 +320,28 @@ func InspectHardwarePowerStatus(ctx context.Context, cfg HardwarePowerConfig, op
 	nics := inspectPhysicalNICWoL(ctx, opts, enabledWoL)
 	leds := inspectChassisLEDs(opts.SysRoot)
 	hib := inspectHibernationStatus(opts, norm)
+	_, ipmiErr := os.Stat("/dev/ipmi0")
+	_, rtcErr := os.Stat(filepath.Join(opts.SysRoot, "class", "rtc", "rtc0", "wakealarm"))
+	nextWake, hasWake := ComputeNextStartupWake(norm.PowerSchedule, time.Now())
+	nextWakeStr := ""
+	if hasWake {
+		nextWakeStr = nextWake.Format(time.RFC3339)
+	}
+	prBackend := "unavailable"
+	if ipmiErr == nil {
+		prBackend = "ipmi"
+	}
 
 	return HardwarePowerStatus{
-		Config:      norm,
-		NICs:        nics,
-		LEDs:        leds,
-		Hibernation: hib,
+		Config:                 norm,
+		NICs:                   nics,
+		LEDs:                   leds,
+		Hibernation:            hib,
+		PowerRecoverySupported: ipmiErr == nil,
+		PowerRecoveryBackend:   prBackend,
+		RTCWakeSupported:       rtcErr == nil,
+		NextScheduledWake:      nextWakeStr,
+		UPSStatus:              InspectUPSStatus(ctx, norm.UPS),
 	}
 }
 
@@ -382,11 +418,30 @@ func ApplyHardwarePowerConfig(ctx context.Context, cfg HardwarePowerConfig, opts
 	}
 	hib.LastAppliedAt = time.Now().UTC().Format(time.RFC3339)
 
+	// 4. Power Recovery, RTC Wake Alarm, and NUT UPS configuration.
+	prSupported, prBackend := ApplyPowerRecoveryPolicy(ctx, norm.PowerRecoveryMode)
+	nextWake, hasWake := ComputeNextStartupWake(norm.PowerSchedule, time.Now())
+	wakePath := filepath.Join(opts.SysRoot, "class", "rtc", "rtc0", "wakealarm")
+	_, rtcErr := os.Stat(wakePath)
+	nextWakeStr := ""
+	if hasWake {
+		nextWakeStr = nextWake.Format(time.RFC3339)
+		_ = ProgramRTCWakeAlarm(nextWake, wakePath)
+	} else if rtcErr == nil {
+		_ = ProgramRTCWakeAlarm(time.Time{}, wakePath)
+	}
+	_ = RenderNUTConfigs(norm.UPS, "")
+
 	return HardwarePowerStatus{
-		Config:      norm,
-		NICs:        nics,
-		LEDs:        leds,
-		Hibernation: hib,
+		Config:                 norm,
+		NICs:                   nics,
+		LEDs:                   leds,
+		Hibernation:            hib,
+		PowerRecoverySupported: prSupported,
+		PowerRecoveryBackend:   prBackend,
+		RTCWakeSupported:       rtcErr == nil,
+		NextScheduledWake:      nextWakeStr,
+		UPSStatus:              InspectUPSStatus(ctx, norm.UPS),
 	}
 }
 

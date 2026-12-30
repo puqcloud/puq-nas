@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/storage"
 	"github.com/puqcloud/puq-nas/internal/system"
 	"github.com/puqcloud/puq-nas/internal/update"
@@ -74,6 +75,35 @@ func (s *Server) setBootUSBProgress(p BootUSBFlashProgress) {
 	s.bootUSBMu.Unlock()
 	if s.events != nil {
 		s.events.Publish("system.boot_usb_progress", p)
+	}
+	st := jobs.StatusRunning
+	switch p.Stage {
+	case "completed":
+		st = jobs.StatusCompleted
+	case "failed":
+		st = jobs.StatusFailed
+	case "cancelled":
+		st = jobs.StatusCancelled
+	}
+	if p.Active || p.Stage == "completed" || p.Stage == "failed" || p.Stage == "cancelled" {
+		target := p.Device
+		if target == "" {
+			target = p.Filename
+		}
+		jobs.MirrorJob(jobs.Job{
+			ID:       "system-boot-usb-flash",
+			Zone:     jobs.ZoneSystem,
+			Title:    "Boot USB Update",
+			Phase:    p.StageLabel,
+			Type:     "boot_usb_flash",
+			Service:  "update",
+			Target:   target,
+			Status:   st,
+			Progress: p.Percent,
+			SpeedBps: p.SpeedBps,
+			EtaSec:   p.ETASec,
+			Error:    p.Error,
+		})
 	}
 }
 
@@ -148,6 +178,39 @@ func (s *Server) initOnlineUpdater() {
 		},
 		OnEventFn: func(payload any) {
 			s.events.Publish("system.update", payload)
+			if st, ok := payload.(update.Status); ok && st.Download != nil {
+				dl := st.Download
+				jStatus := jobs.StatusRunning
+				switch dl.State {
+				case "completed":
+					jStatus = jobs.StatusCompleted
+				case "failed":
+					jStatus = jobs.StatusFailed
+				case "cancelled":
+					jStatus = jobs.StatusCancelled
+				}
+				if dl.State != "" && dl.State != "idle" {
+					title := "Online OS Update"
+					if dl.Operation == "boot_usb" || dl.Operation == "combined_boot_usb" {
+						title = "Online Boot USB Update"
+					}
+					jobs.MirrorJob(jobs.Job{
+						ID:          "system-online-update-" + dl.Operation,
+						Zone:        jobs.ZoneSystem,
+						Title:       title,
+						Phase:       dl.State,
+						Type:        "online_update_" + dl.Operation,
+						Service:     "update",
+						Target:      dl.Filename,
+						Status:      jStatus,
+						Progress:    dl.Percent,
+						SpeedBps:    dl.SpeedBps,
+						EtaSec:      dl.ETASec,
+						Cancellable: dl.State == "downloading",
+						Error:       dl.Error,
+					})
+				}
+			}
 		},
 	})
 }

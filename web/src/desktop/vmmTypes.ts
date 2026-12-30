@@ -168,7 +168,10 @@ export interface VMConfig {
   uuid: string
   name: string
   description?: string
+  tags?: string[]
   template?: boolean
+  template_parent_uuid?: string
+  pool_id?: string
   lock?: string
   path_mode: 'datastore' | 'share' | 'custom' | string
   storage_id: string
@@ -216,8 +219,10 @@ export interface VMConfig {
   options: {
     autostart: 'no' | 'yes' | 'last_state' | string
     start_order?: number
+    shutdown_order?: number
     startup_delay_sec?: number
     shutdown_timeout_sec?: number
+    ignore_missing_media?: boolean
     os_type: 'linux' | 'win11' | 'win10' | 'other' | string
     boot_order?: { device: string; enabled: boolean }[]
     tablet_pointer: boolean
@@ -256,7 +261,7 @@ export interface VMStatusView {
   config: VMConfig
   node_id?: string
   node_name?: string
-  status: 'stopped' | 'starting' | 'running' | 'shutting_down' | 'paused' | 'suspended' | 'backing_up' | 'restoring' | 'cloning' | string
+  status: 'stopped' | 'starting' | 'running' | 'shutting_down' | 'paused' | 'suspended' | 'backing_up' | 'restoring' | 'cloning' | 'migrating' | 'deleting' | string
   power_state?: 'stopped' | 'starting' | 'running' | 'shutting_down' | 'paused' | 'suspended' | string
   active_lock?: string
   pid?: number
@@ -275,6 +280,9 @@ export interface VMStatusView {
   nic_stats?: Record<string, { id: string; tap_name: string; connected: boolean; rx_bytes_sec: number; tx_bytes_sec: number }>
   uptime_sec?: number
   last_error?: string
+  storage_broken?: boolean
+  storage_read_only?: boolean
+  storage_error?: string
 }
 
 export interface VMBackupRetention {
@@ -314,6 +322,8 @@ export interface VMDatastore {
   retention?: VMBackupRetention
   status: string
   mounted: boolean
+  read_only?: boolean
+  status_reason?: string
   total_bytes: number
   used_bytes: number
   free_bytes: number
@@ -367,6 +377,8 @@ export interface VMSettings {
   mem_alert_percent?: number
   stats_enabled?: boolean
   stats_retention_days?: number
+  max_concurrent_migrations?: number
+  max_concurrent_backups?: number
   next_vmid: number
 }
 
@@ -439,6 +451,7 @@ export interface VMOperation {
   target_storage_id?: string
   action: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string
+  queue_position?: number
   phase?: string
   percent: number
   bytes_done?: number
@@ -613,4 +626,41 @@ export function formatStorageName(
   if (!trimmed) return fallback
   const found = datastores.find((d) => d.id === trimmed)
   return found?.name || trimmed
+}
+
+export interface VMPoolQuotas {
+  max_vms?: number
+  max_vcpu?: number
+  max_ram_mb?: number
+  max_storage_gb?: number
+}
+
+export interface VMPoolRBACBinding {
+  principal: string
+  is_group?: boolean
+  role: 'viewer' | 'operator' | 'admin' | string
+}
+
+export interface VMPool {
+  id: string
+  name: string
+  comment?: string
+  color?: string
+  vm_uuids?: string[]
+  storage_ids?: string[]
+  quotas: VMPoolQuotas
+  backup_policy_id?: string
+  rbac_bindings?: VMPoolRBACBinding[]
+  created_at?: string
+  updated_at?: string
+}
+
+export interface VMCloudInitSnippet {
+  id: string
+  name: string
+  kind: 'user-data' | 'network-config' | 'meta-data' | string
+  description?: string
+  content: string
+  built_in?: boolean
+  updated_at?: string
 }

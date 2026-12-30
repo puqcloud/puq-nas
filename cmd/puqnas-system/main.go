@@ -58,6 +58,7 @@ func main() {
 	gatewaySock := flag.String("gateway-sock", "/run/puqnas/sockets/gateway.sock", "Gateway Unix socket path for SSE event forwarding")
 	storageSock := flag.String("storage-sock", "/run/puqnas/sockets/storage.sock", "Storage Unix socket path for power preflight")
 	vmSock := flag.String("vm-sock", "/run/puqnas/sockets/vm.sock", "Virtual Machine service Unix socket path for power preflight")
+	appsSock := flag.String("apps-sock", "/run/puqnas/sockets/apps.sock", "Apps / Container Manager service Unix socket path for Remote Storage sync")
 	coreSock := flag.String("core-sock", "", "Deprecated alias for -storage-sock")
 	powerExec := flag.String("power-exec", "", "Execute clean host shutdown/reboot (reboot | poweroff) and exit")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
@@ -93,6 +94,12 @@ func main() {
 	if *gatewaySock != "" {
 		srv.SetEventForwarder(*gatewaySock)
 	}
+	if *vmSock != "" {
+		srv.SetVMSocket(*vmSock)
+	}
+	if *appsSock != "" {
+		srv.SetAppsSocket(*appsSock)
+	}
 	resolvedStorageSock := *storageSock
 	if *coreSock != "" {
 		resolvedStorageSock = *coreSock
@@ -101,6 +108,10 @@ func main() {
 		storageClient := svc.NewUnixHTTPClient(resolvedStorageSock, 3*time.Second)
 		startupStorageClient := svc.NewUnixHTTPClient(resolvedStorageSock, 1200*time.Millisecond)
 		startupAppsClient := svc.NewUnixHTTPClient("/run/puqnas/sockets/apps.sock", 1200*time.Millisecond)
+		var startupVMClient *http.Client
+		if *vmSock != "" {
+			startupVMClient = svc.NewUnixHTTPClient(*vmSock, 1200*time.Millisecond)
+		}
 		rt.SetStartupStatusProbe(func() (bool, string) {
 			probeOne := func(client *http.Client, sockPath, endpoint, startingMsg string) (bool, string) {
 				if _, err := os.Stat(sockPath); err != nil {
@@ -127,29 +138,44 @@ func main() {
 				}
 				return st.Initializing, st.Phase
 			}
-			if active, phase := probeOne(startupStorageClient, resolvedStorageSock, "http://unix/internal/v1/storage/startup-status", "Starting storage service..."); active {
+			checkSupervisorStarting := func(serviceID string) bool {
+				if *supervisorSock == "" {
+					return false
+				}
+				lCtx, lCancel := context.WithTimeout(context.Background(), time.Second)
+				svcs, serr := supervisor.NewClient(*supervisorSock).ListServices(lCtx)
+				lCancel()
+				if serr != nil {
+					return false
+				}
+				for _, svcItem := range svcs {
+					if svcItem.ID == serviceID && svcItem.Enabled && (svcItem.State == supervisor.StateStarting || svcItem.State == supervisor.StateStopped || svcItem.State == supervisor.StateRunning) {
+						return true
+					}
+				}
+				return false
+			}
+			if _, err := os.Stat(resolvedStorageSock); err != nil {
+				if checkSupervisorStarting("storage") {
+					return true, "Starting storage service & scanning disks..."
+				}
+			} else if active, phase := probeOne(startupStorageClient, resolvedStorageSock, "http://unix/internal/v1/storage/startup-status", "Starting storage service..."); active {
 				return true, phase
 			}
 			const appsSockPath = "/run/puqnas/sockets/apps.sock"
 			if _, err := os.Stat(appsSockPath); err != nil {
-				if *supervisorSock != "" {
-					lCtx, lCancel := context.WithTimeout(context.Background(), time.Second)
-					svcs, serr := supervisor.NewClient(*supervisorSock).ListServices(lCtx)
-					lCancel()
-					if serr == nil {
-						for _, svcItem := range svcs {
-							if svcItem.ID == "apps" && svcItem.Enabled && (svcItem.State == supervisor.StateStarting || svcItem.State == supervisor.StateStopped) {
-								return true, "Starting Docker Engine & applications..."
-							}
-						}
-					}
+				if checkSupervisorStarting("apps") {
+					return true, "Starting Docker Engine & applications..."
 				}
 			} else if active, phase := probeOne(startupAppsClient, appsSockPath, "http://unix/internal/v1/engine/startup-status", "Starting Docker Engine & applications..."); active {
 				return true, phase
 			}
-			if *vmSock != "" {
-				startupVMClient := svc.NewUnixHTTPClient(*vmSock, 1200*time.Millisecond)
-				if active, phase := probeOne(startupVMClient, *vmSock, "http://unix/internal/v1/vms/startup-status", "Starting Virtual Machine Manager..."); active {
+			if *vmSock != "" && startupVMClient != nil {
+				if _, err := os.Stat(*vmSock); err != nil {
+					if checkSupervisorStarting("vm") {
+						return true, "Starting Virtual Machine Manager..."
+					}
+				} else if active, phase := probeOne(startupVMClient, *vmSock, "http://unix/internal/v1/vms/startup-status", "Starting Virtual Machine Manager..."); active {
 					return true, phase
 				}
 			}

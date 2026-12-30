@@ -1,10 +1,11 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
 import { AlertTriangle, Trash2, X } from 'lucide-vue-next'
 import PuqLoader from './PuqLoader.vue'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     open: boolean
     title: string
@@ -14,6 +15,7 @@ withDefaults(
     variant?: 'danger' | 'warning' | 'primary'
     loading?: boolean
     disabled?: boolean
+    defaultCancel?: boolean
   }>(),
   {
     confirmLabel: 'Confirm',
@@ -21,6 +23,18 @@ withDefaults(
     variant: 'danger',
     loading: false,
     disabled: false,
+    defaultCancel: false,
+  },
+)
+
+const cancelBtnRef = ref<HTMLButtonElement | null>(null)
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen && props.defaultCancel) {
+      void nextTick(() => cancelBtnRef.value?.focus())
+    }
   },
 )
 
@@ -63,6 +77,7 @@ const emit = defineEmits<{
           </div>
         </div>
         <button
+          ref="cancelBtnRef"
           type="button"
           :disabled="loading"
           class="rounded p-1 hover:opacity-80 disabled:opacity-40 cursor-pointer"
@@ -76,6 +91,7 @@ const emit = defineEmits<{
 
       <div class="flex justify-end gap-2 border-t pt-3" style="border-color: var(--puq-border);">
         <button
+          ref="cancelBtnRef"
           type="button"
           :disabled="loading"
           class="rounded-lg border px-3.5 py-1.5 font-medium transition hover:opacity-85 disabled:opacity-40 cursor-pointer"

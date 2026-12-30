@@ -65,7 +65,31 @@ func (m *Manager) datastoreDiscoveryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = m.ScanAndImportDatastoreVMs(ctx, "SYSTEM")
+			m.mu.RLock()
+			var unmountedNFS []*VMDatastore
+			for _, ds := range m.datastores {
+				if ds != nil && ds.Enabled && ds.Type == "nfs" && ds.Path != "" && !isMountPoint(ds.Path) {
+					cp := *ds
+					unmountedNFS = append(unmountedNFS, &cp)
+				}
+			}
+			m.mu.RUnlock()
+
+			mountedAny := false
+			for _, ds := range unmountedNFS {
+				mCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err := mountNFSDatastore(mCtx, ds)
+				cancel()
+				if err == nil {
+					_ = ensureDatastoreLayout(ds.Path, false)
+					m.appendLog("Information", "SYSTEM", "", fmt.Sprintf("Mounted NFS datastore %s (%s:%s).", ds.Name, ds.NFSServer, ds.NFSExport))
+					mountedAny = true
+				}
+			}
+			imported, _ := m.ScanAndImportDatastoreVMs(ctx, "SYSTEM")
+			if mountedAny || len(imported) > 0 {
+				go m.publishTaskEvent("vms.changed", map[string]any{"reason": "discovery", "imported": len(imported)})
+			}
 		}
 	}
 }
@@ -509,6 +533,9 @@ func (m *Manager) StartMoveVMStorageOperation(vmUUID, targetStorageID string, mo
 	if cfg == nil {
 		return nil, fmt.Errorf("VM %s not found", vmUUID)
 	}
+	if cfg.Options.Protection {
+		return nil, fmt.Errorf("virtual machine %q has Protection enabled; disable Protection before relocating storage", cfg.Name)
+	}
 	if err := m.checkVMEditAllowed(vmUUID); err != nil {
 		return nil, err
 	}
@@ -526,10 +553,12 @@ func (m *Manager) StartMoveVMStorageOperation(vmUUID, targetStorageID string, mo
 	}
 
 	title := fmt.Sprintf("Move VM %q Config -> %s", cfg.Name, targetDS.Name)
+	action := "move_storage_config"
 	if moveDisks {
 		title = fmt.Sprintf("Move VM %q & Disks -> %s", cfg.Name, targetDS.Name)
+		action = "move_storage_all"
 	}
-	return m.enqueueTrackedOperation("vm_move_storage", title, "move_storage", cfg.StorageID, "vm", vmUUID, targetStorageID, vmUUID, cfg.Name, actor, true, true, func(opID string, opCtx context.Context) (string, error) {
+	return m.enqueueTrackedOperation("vm_move_storage", title, action, cfg.StorageID, "vm", vmUUID, targetStorageID, vmUUID, cfg.Name, actor, true, true, func(opID string, opCtx context.Context) (string, error) {
 		m.flushVMMetrics(vmUUID)
 		m.syncRuntimeFirmwareState(vmUUID)
 
@@ -609,12 +638,16 @@ func (m *Manager) StartMoveVMStorageOperation(vmUUID, targetStorageID string, mo
 
 		if oldVMDir != "" && filepath.Clean(oldVMDir) != filepath.Clean(newVMDir) {
 			if st, serr := os.Stat(filepath.Join(oldVMDir, "efivars.fd")); serr == nil && !st.IsDir() {
-				_ = copyFileRegular(filepath.Join(oldVMDir, "efivars.fd"), filepath.Join(newVMDir, "efivars.fd"))
+				if cerr := copyFileRegular(filepath.Join(oldVMDir, "efivars.fd"), filepath.Join(newVMDir, "efivars.fd")); cerr != nil {
+					return "", fmt.Errorf("copy efivars.fd to %s: %w", newVMDir, cerr)
+				}
 			}
 			for _, sub := range []string{"tpm", "snapshots", "stats"} {
 				srcSub := filepath.Join(oldVMDir, sub)
 				if st, serr := os.Stat(srcSub); serr == nil && st.IsDir() {
-					_ = copyDirectoryContents(opCtx, srcSub, filepath.Join(newVMDir, sub))
+					if cerr := copyDirectoryContents(opCtx, srcSub, filepath.Join(newVMDir, sub)); cerr != nil {
+						return "", fmt.Errorf("copy %s to %s: %w", sub, newVMDir, cerr)
+					}
 				}
 			}
 		}

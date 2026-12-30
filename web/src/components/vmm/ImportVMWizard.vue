@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { X, FolderOpen } from 'lucide-vue-next'
 import PuqLoader from '../PuqLoader.vue'
 import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import { deduplicateVMName, type VMBridge, type VMDatastore } from '../../desktop/vmmTypes'
+import { validateVMName } from '../../utils/vmName'
 import NasFilePickerModal from './NasFilePickerModal.vue'
 
 const props = defineProps<{
@@ -24,6 +25,7 @@ const step = ref(1)
 const method = ref<'vma' | 'ova' | 'disk' | 'folder'>('vma')
 const filePath = ref('')
 const vmName = ref('')
+const importNameError = computed(() => (vmName.value.trim() ? validateVMName(vmName.value) : null))
 const targetStorageID = ref(props.datastores[0]?.id || 'ds-default')
 const targetBridge = ref(props.bridges[0]?.name || '')
 const diskFormat = ref<'qcow2' | 'raw'>('qcow2')
@@ -109,19 +111,40 @@ async function startImport() {
   }
 }
 
+let activePollTimer: number | null = null
+
+function clearPollTimer() {
+  if (activePollTimer !== null) {
+    window.clearInterval(activePollTimer)
+    activePollTimer = null
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) {
+      clearPollTimer()
+    }
+  },
+)
+
+onBeforeUnmount(clearPollTimer)
+
 async function pollJob(id: string) {
-  const timer = window.setInterval(async () => {
+  clearPollTimer()
+  activePollTimer = window.setInterval(async () => {
     try {
       const res = await fetch(`/api/v1/vms/jobs/${id}`, { cache: 'no-store' })
       if (!res.ok) return
       const job = await res.json()
       jobStatus.value = job
       if (job.status === 'completed') {
-        window.clearInterval(timer)
+        clearPollTimer()
         busy.value = false
         emit('imported')
       } else if (job.status === 'failed') {
-        window.clearInterval(timer)
+        clearPollTimer()
         busy.value = false
         errMsg.value = job.error || 'Import failed.'
       }
@@ -195,7 +218,10 @@ async function pollJob(id: string) {
         <template v-if="step === 3">
           <div class="grid grid-cols-[140px_1fr] items-center gap-2.5">
             <label class="font-medium">VM Name:</label>
-            <input v-model="vmName" type="text" class="rounded border border-[var(--puq-border)] px-2.5 py-1.5" />
+            <div class="space-y-1">
+              <input v-model="vmName" type="text" class="w-full rounded border border-[var(--puq-border)] px-2.5 py-1.5" />
+              <div v-if="importNameError" class="text-[10px] text-rose-400">{{ importNameError }}</div>
+            </div>
 
             <label class="font-medium">Target Datastore:</label>
             <select v-model="targetStorageID" class="rounded border border-[var(--puq-border)] px-2 py-1.5">
@@ -231,7 +257,7 @@ async function pollJob(id: string) {
           <PuqLoader v-if="busy" variant="spinner" size="xs" />
           <span>{{ busy ? 'Inspecting...' : 'Next' }}</span>
         </button>
-        <button v-else type="button" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" :disabled="busy" @click="startImport">
+        <button v-else type="button" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" :disabled="busy || Boolean(importNameError)" @click="startImport">
           <PuqLoader v-if="busy" variant="spinner" size="xs" />
           <span>{{ busy ? 'Importing...' : 'Restore / Import' }}</span>
         </button>

@@ -4,6 +4,7 @@ package apps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,14 +17,22 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 )
 
+const cmOperationsVaultFile = "cm-operations.json"
+
+// ErrCMConflict indicates a concurrent conflicting operation on the same Container Manager resource.
+var ErrCMConflict = errors.New("operation conflict")
+
 type cmOperationState struct {
-	mu         sync.Mutex
-	op         CMOperation
-	layerOrder []string
-	layersByID map[string]CMLayerProgress
-	cancel     context.CancelFunc
+	mu               sync.Mutex
+	op               CMOperation
+	layerOrder       []string
+	layersByID       map[string]CMLayerProgress
+	cancel           context.CancelFunc
+	onChange         func(snap CMOperation, terminal bool)
+	lastMirroredNano int64
 }
 
 var (
@@ -150,7 +159,6 @@ func (st *cmOperationState) recordLine(raw string) {
 		return
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if layer, ok := parseComposeLayerLine(clean); ok {
 		if _, exists := st.layersByID[layer.ID]; !exists {
 			st.layerOrder = append(st.layerOrder, layer.ID)
@@ -169,6 +177,21 @@ func (st *cmOperationState) recordLine(raw string) {
 			st.op.Percent = float64(sum) / float64(len(st.layerOrder))
 			st.op.Phase = fmt.Sprintf("Processing image layers (%d/%d)...", doneCnt, len(st.layerOrder))
 		}
+		cb := st.onChange
+		var snap CMOperation
+		shouldEmit := false
+		if cb != nil {
+			now := time.Now().UnixNano()
+			if now-st.lastMirroredNano >= 350_000_000 {
+				st.lastMirroredNano = now
+				snap = st.op
+				shouldEmit = true
+			}
+		}
+		st.mu.Unlock()
+		if shouldEmit && cb != nil {
+			cb(snap, false)
+		}
 		return
 	}
 	st.op.Lines = append(st.op.Lines, clean)
@@ -180,11 +203,25 @@ func (st *cmOperationState) recordLine(raw string) {
 	} else {
 		st.op.Phase = clean
 	}
+	cb := st.onChange
+	var snap CMOperation
+	shouldEmit := false
+	if cb != nil {
+		now := time.Now().UnixNano()
+		if now-st.lastMirroredNano >= 350_000_000 {
+			st.lastMirroredNano = now
+			snap = st.op
+			shouldEmit = true
+		}
+	}
+	st.mu.Unlock()
+	if shouldEmit && cb != nil {
+		cb(snap, false)
+	}
 }
 
 func (st *cmOperationState) setProgress(phase string, pct float64, done, total, speedBps, etaSec int64) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if phase != "" {
 		st.op.Phase = phase
 	}
@@ -206,20 +243,43 @@ func (st *cmOperationState) setProgress(phase string, pct float64, done, total, 
 	if etaSec >= 0 {
 		st.op.ETASeconds = etaSec
 	}
+	cb := st.onChange
+	var snap CMOperation
+	shouldEmit := false
+	if cb != nil {
+		now := time.Now().UnixNano()
+		if now-st.lastMirroredNano >= 350_000_000 {
+			st.lastMirroredNano = now
+			snap = st.op
+			shouldEmit = true
+		}
+	}
+	st.mu.Unlock()
+	if shouldEmit && cb != nil {
+		cb(snap, false)
+	}
 }
 
 func (st *cmOperationState) markRunning(phase string) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.op.Status = "running"
 	if phase != "" {
 		st.op.Phase = phase
+	}
+	cb := st.onChange
+	var snap CMOperation
+	if cb != nil {
+		st.lastMirroredNano = time.Now().UnixNano()
+		snap = st.op
+	}
+	st.mu.Unlock()
+	if cb != nil {
+		cb(snap, false)
 	}
 }
 
 func (st *cmOperationState) finish(status, errMsg, summary string) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.op.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	st.op.Status = status
 	st.op.Error = errMsg
@@ -237,6 +297,16 @@ func (st *cmOperationState) finish(status, errMsg, summary string) {
 		st.op.Phase = "Cancelled"
 	} else if status == "failed" {
 		st.op.Phase = "Failed"
+	}
+	cb := st.onChange
+	var snap CMOperation
+	if cb != nil {
+		st.lastMirroredNano = time.Now().UnixNano()
+		snap = st.op
+	}
+	st.mu.Unlock()
+	if cb != nil {
+		cb(snap, true)
 	}
 }
 
@@ -256,6 +326,341 @@ func (st *cmOperationState) snapshot() CMOperation {
 	return out
 }
 
+func (m *Manager) saveCMOpsToVault() {
+	if m.systemClient == nil {
+		return
+	}
+	ops := m.ListCMOperations()
+	if len(ops) > 100 {
+		ops = ops[:100]
+	}
+	if raw, err := json.MarshalIndent(ops, "", "  "); err == nil {
+		_ = m.systemClient.WriteVaultFile(cmOperationsVaultFile, append(raw, '\n'))
+	}
+}
+
+func lockKeysOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(a))
+	for _, k := range a {
+		if k != "" {
+			set[k] = struct{}{}
+		}
+	}
+	for _, k := range b {
+		if _, ok := set[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) ensureCMSlotCondLocked() *sync.Cond {
+	if m.cmSlotCond == nil {
+		m.cmSlotCond = sync.NewCond(&m.cmOpsMu)
+	}
+	return m.cmSlotCond
+}
+
+func (m *Manager) notifyCMSlotCond() {
+	m.cmOpsMu.Lock()
+	m.ensureCMSlotCondLocked().Broadcast()
+	m.cmOpsMu.Unlock()
+}
+
+func cmOperationSlotKind(kind string) string {
+	switch kind {
+	case "project_relocate", "vdisk_move", "backup_move":
+		return "migration"
+	case "project_backup", "project_restore", "backup_job":
+		return "backup"
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) maxConcurrentForCMSlot(slotKind string) int {
+	m.cmMu.RLock()
+	st := m.cmSettings
+	m.cmMu.RUnlock()
+	switch slotKind {
+	case "migration":
+		return normalizeCMConcurrency(st.MaxConcurrentMigrations)
+	case "backup":
+		return normalizeCMConcurrency(st.MaxConcurrentBackups)
+	default:
+		return 16
+	}
+}
+
+func (m *Manager) activeRunningForCMSlotLocked(slotKind, excludeOpID string) int {
+	if slotKind == "" {
+		return 0
+	}
+	count := 0
+	for _, st := range m.cmOps {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		id := st.op.ID
+		status := st.op.Status
+		kind := st.op.Kind
+		st.mu.Unlock()
+		if id == excludeOpID || status != "running" {
+			continue
+		}
+		if cmOperationSlotKind(kind) == slotKind {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) canStartCMSlotLocked(slotKind, opID string, mySeq uint64, limit int) bool {
+	running := m.activeRunningForCMSlotLocked(slotKind, opID)
+	if running >= limit {
+		return false
+	}
+	ahead := 0
+	for _, st := range m.cmOps {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		id := st.op.ID
+		status := st.op.Status
+		kind := st.op.Kind
+		seq := st.op.QueueSeq
+		st.mu.Unlock()
+		if id == opID || status != "queued" || cmOperationSlotKind(kind) != slotKind {
+			continue
+		}
+		if seq < mySeq {
+			ahead++
+		}
+	}
+	return running+ahead < limit
+}
+
+func (m *Manager) recomputeCMQueuePositionsLocked() {
+	type qItem struct {
+		st  *cmOperationState
+		seq uint64
+		ts  string
+		id  string
+	}
+	var queued []qItem
+	for _, st := range m.cmOps {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		if st.op.Status == "queued" {
+			queued = append(queued, qItem{st: st, seq: st.op.QueueSeq, ts: st.op.StartedAt, id: st.op.ID})
+		} else {
+			st.op.QueuePosition = 0
+		}
+		st.mu.Unlock()
+	}
+	sort.Slice(queued, func(i, j int) bool {
+		if queued[i].seq != queued[j].seq {
+			return queued[i].seq < queued[j].seq
+		}
+		if queued[i].ts != queued[j].ts {
+			return queued[i].ts < queued[j].ts
+		}
+		return queued[i].id < queued[j].id
+	})
+	for idx, item := range queued {
+		item.st.mu.Lock()
+		item.st.op.QueuePosition = idx + 1
+		item.st.mu.Unlock()
+	}
+}
+
+func (m *Manager) ensureCMSems() {
+	m.cmMu.Lock()
+	if m.cmDiskSem == nil {
+		m.cmDiskSem = make(chan struct{}, 2)
+	}
+	if m.cmCtlSem == nil {
+		m.cmCtlSem = make(chan struct{}, 4)
+	}
+	m.cmMu.Unlock()
+}
+
+func (m *Manager) reserveOrEnqueueCMOperation(op CMOperation, cancel context.CancelFunc, dedupExact bool) (*cmOperationState, bool, error) {
+	m.ensureCMSems()
+	if op.ID == "" {
+		op.ID = randomCMID("op")
+	}
+	if op.Status == "" {
+		op.Status = "queued"
+	}
+	if op.Phase == "" && op.Status == "queued" {
+		op.Phase = "Queued — waiting for worker slot..."
+	}
+	if op.StartedAt == "" {
+		op.StartedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if op.Layers == nil {
+		op.Layers = []CMLayerProgress{}
+	}
+	if op.Lines == nil {
+		op.Lines = []string{}
+	}
+
+	m.cmOpsMu.Lock()
+	if m.cmOps == nil {
+		m.cmOps = make(map[string]*cmOperationState)
+	}
+	for _, existing := range m.cmOps {
+		snap := existing.snapshot()
+		if snap.Status != "running" && snap.Status != "queued" {
+			continue
+		}
+		if dedupExact && snap.Kind == op.Kind && snap.Action == op.Action && snap.Target == op.Target {
+			m.cmOpsMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return existing, true, nil
+		}
+		if lockKeysOverlap(snap.LockKeys, op.LockKeys) {
+			m.cmOpsMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return nil, false, fmt.Errorf("%w: %s is already %s on this resource", ErrCMConflict, snap.Title, snap.Status)
+		}
+	}
+	m.pruneFinishedCMOpsLocked()
+	op.QueueSeq = m.cmQueueSeq.Add(1)
+	if cmOperationSlotKind(op.Kind) != "" && op.Status != "queued" {
+		op.Status = "queued"
+	}
+	st := &cmOperationState{
+		op:         op,
+		layersByID: make(map[string]CMLayerProgress),
+		cancel:     cancel,
+		onChange: func(snap CMOperation, terminal bool) {
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": snap.ID, "status": snap.Status})
+			m.mirrorCMOpToJobs(snap)
+			if terminal {
+				go m.saveCMOpsToVault()
+			}
+		},
+	}
+	m.cmOps[op.ID] = st
+	m.recomputeCMQueuePositionsLocked()
+	m.cmOpsMu.Unlock()
+
+	snap := st.snapshot()
+	m.PublishEvent("docker.tasks", map[string]string{"op_id": op.ID, "status": op.Status})
+	m.mirrorCMOpToJobs(snap)
+	go m.saveCMOpsToVault()
+	return st, false, nil
+}
+
+func (m *Manager) runWithCMWorker(ctx context.Context, st *cmOperationState, heavyDisk bool, runningPhase string, fn func() (string, error)) {
+	m.ensureCMSems()
+	initSnap := st.snapshot()
+	slotKind := cmOperationSlotKind(initSnap.Kind)
+	if slotKind != "" {
+		doneCh := make(chan struct{})
+		defer close(doneCh)
+		go func() {
+			select {
+			case <-ctx.Done():
+				m.notifyCMSlotCond()
+			case <-doneCh:
+			}
+		}()
+
+		m.cmOpsMu.Lock()
+		cond := m.ensureCMSlotCondLocked()
+		for ctx.Err() == nil && !m.canStartCMSlotLocked(slotKind, initSnap.ID, initSnap.QueueSeq, m.maxConcurrentForCMSlot(slotKind)) {
+			cond.Wait()
+		}
+		if ctx.Err() != nil {
+			m.cmOpsMu.Unlock()
+			st.finish("cancelled", "operation cancelled while queued", "")
+			m.cmOpsMu.Lock()
+			m.recomputeCMQueuePositionsLocked()
+			cond.Broadcast()
+			m.cmOpsMu.Unlock()
+			fin := st.snapshot()
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": fin.ID, "status": fin.Status})
+			m.mirrorCMOpToJobs(fin)
+			go m.saveCMOpsToVault()
+			return
+		}
+		st.mu.Lock()
+		st.op.Status = "running"
+		st.op.QueuePosition = 0
+		if runningPhase != "" {
+			st.op.Phase = runningPhase
+		}
+		st.mu.Unlock()
+		m.recomputeCMQueuePositionsLocked()
+		m.cmOpsMu.Unlock()
+		m.PublishEvent("docker.tasks", map[string]string{"op_id": initSnap.ID, "status": "running"})
+		m.mirrorCMOpToJobs(st.snapshot())
+		defer func() {
+			m.cmOpsMu.Lock()
+			m.recomputeCMQueuePositionsLocked()
+			m.ensureCMSlotCondLocked().Broadcast()
+			m.cmOpsMu.Unlock()
+		}()
+	} else {
+		sem := m.cmCtlSem
+		if heavyDisk {
+			sem = m.cmDiskSem
+		}
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			st.finish("cancelled", "operation cancelled while queued", "")
+			fin := st.snapshot()
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": fin.ID, "status": fin.Status})
+			m.mirrorCMOpToJobs(fin)
+			go m.saveCMOpsToVault()
+			return
+		}
+
+		if ctx.Err() != nil {
+			st.finish("cancelled", "operation cancelled by user", "")
+			fin := st.snapshot()
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": fin.ID, "status": fin.Status})
+			m.mirrorCMOpToJobs(fin)
+			go m.saveCMOpsToVault()
+			return
+		}
+
+		st.markRunning(runningPhase)
+		m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "running"})
+		m.mirrorCMOpToJobs(st.snapshot())
+	}
+
+	summary, err := fn()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		st.finish("cancelled", "operation cancelled by user", summary)
+	} else if err != nil {
+		st.finish("failed", sanitizeCMErrorSummary(err), summary)
+	} else {
+		st.finish("completed", "", summary)
+	}
+	fin := st.snapshot()
+	m.PublishEvent("docker.tasks", map[string]string{"op_id": fin.ID, "status": fin.Status})
+	m.mirrorCMOpToJobs(fin)
+	go m.saveCMOpsToVault()
+}
+
 func (m *Manager) registerCMOperation(op CMOperation, cancel context.CancelFunc) *cmOperationState {
 	if op.ID == "" {
 		op.ID = randomCMID("op")
@@ -270,6 +675,13 @@ func (m *Manager) registerCMOperation(op CMOperation, cancel context.CancelFunc)
 		op:         op,
 		layersByID: make(map[string]CMLayerProgress),
 		cancel:     cancel,
+		onChange: func(snap CMOperation, terminal bool) {
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": snap.ID, "status": snap.Status})
+			m.mirrorCMOpToJobs(snap)
+			if terminal {
+				go m.saveCMOpsToVault()
+			}
+		},
 	}
 
 	m.cmOpsMu.Lock()
@@ -281,7 +693,571 @@ func (m *Manager) registerCMOperation(op CMOperation, cancel context.CancelFunc)
 	m.cmOpsMu.Unlock()
 
 	m.PublishEvent("docker.tasks", map[string]string{"op_id": op.ID, "status": op.Status})
+	m.mirrorCMOpToJobs(st.snapshot())
+	go m.saveCMOpsToVault()
 	return st
+}
+
+func (m *Manager) mirrorCMOpToJobs(op CMOperation) {
+	zone := jobs.ZoneContainers
+	if op.Kind == "project_backup" || op.Kind == "project_restore" {
+		zone = jobs.ZoneBackup
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:          op.ID,
+		Zone:        zone,
+		Title:       op.Title,
+		Phase:       op.Phase,
+		Owner:       op.Actor,
+		Type:        op.Kind,
+		Service:     "apps",
+		Target:      op.Target,
+		Status:      op.Status,
+		Progress:    int(op.Percent),
+		SpeedBps:    op.SpeedBytesSec,
+		EtaSec:      op.ETASeconds,
+		Cancellable: op.CanCancel,
+		Logs:        op.Lines,
+		Error:       op.Error,
+		CreatedAt:   op.StartedAt,
+		StartedAt:   op.StartedAt,
+		FinishedAt:  op.FinishedAt,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+// StartDeleteProjectOperation deletes a Compose project asynchronously in the Container Manager task queue.
+func (m *Manager) StartDeleteProjectOperation(id string, deleteFiles bool, deleteVDiskIDs []string, removeImages bool, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	p, ok := m.cmProjects[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	proj := *p
+	m.cmMu.RUnlock()
+
+	lockKeys := []string{"project:" + proj.ID}
+	for _, vid := range deleteVDiskIDs {
+		if v := strings.TrimSpace(vid); v != "" {
+			lockKeys = append(lockKeys, "vdisk:"+v)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "project_delete",
+		Title:       fmt.Sprintf("Delete Project: %s", proj.Name),
+		Status:      "queued",
+		ProjectID:   proj.ID,
+		ProjectName: proj.Name,
+		Action:      "delete",
+		Target:      proj.Name,
+		SourcePath:  proj.StorageID,
+		Phase:       "Queued — waiting to delete project...",
+		CanCancel:   true,
+		Actor:       actor,
+		LockKeys:    lockKeys,
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Stopping containers and removing project...", func() (string, error) {
+			return m.DeleteUserProjectWithProgress(ctx, id, deleteFiles, deleteVDiskIDs, removeImages, actor, func(phase string, pct float64) {
+				st.setProgress(phase, pct, -1, -1, -1, -1)
+			})
+		})
+	}()
+	return snap, nil
+}
+
+// StartCreateProjectOperation creates a Compose project asynchronously in the Container Manager task queue.
+func (m *Manager) StartCreateProjectOperation(req CreateUserProjectRequest, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	name := sanitizeCMName(req.Name)
+	if name == "" {
+		return CMOperation{}, errors.New("valid project name is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "project_create",
+		Title:       fmt.Sprintf("Create Project: %s", name),
+		Status:      "queued",
+		ProjectName: name,
+		Action:      "create",
+		Target:      name,
+		DestPath:    strings.TrimSpace(req.StorageID),
+		Phase:       "Queued — preparing project...",
+		CanCancel:   true,
+		Actor:       actor,
+		LockKeys:    []string{"project-name:" + strings.ToLower(name)},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Creating Compose project "+name+"...", func() (string, error) {
+			detail, cerr := m.CreateUserProject(ctx, req, actor)
+			if cerr != nil {
+				return "", cerr
+			}
+			return fmt.Sprintf("Created project %s at %s", detail.Project.Name, detail.Project.Path), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartImportProjectOperation imports a Compose project asynchronously in the Container Manager task queue.
+func (m *Manager) StartImportProjectOperation(req CMImportRequest, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	name := sanitizeCMName(req.Name)
+	if name == "" {
+		name = "imported-project"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "project_import",
+		Title:       fmt.Sprintf("Import Project: %s", name),
+		Status:      "queued",
+		ProjectName: name,
+		Action:      "import",
+		Target:      name,
+		DestPath:    strings.TrimSpace(req.CustomPath),
+		Phase:       "Queued — preparing import...",
+		CanCancel:   true,
+		Actor:       actor,
+		LockKeys:    []string{"project-name:" + strings.ToLower(name)},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Importing Compose project "+name+"...", func() (string, error) {
+			detail, ierr := m.ImportUserProject(ctx, req, actor)
+			if ierr != nil {
+				return "", ierr
+			}
+			return fmt.Sprintf("Imported project %s", detail.Project.Name), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartRelocateProjectOperation relocates a project and optionally its quota volumes to targetStorageID.
+func (m *Manager) StartRelocateProjectOperation(id, targetStorageID string, includeVolumes bool, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	p, ok := m.cmProjects[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	proj := *p
+	lockKeys := []string{"project:" + proj.ID}
+	if includeVolumes {
+		for vid, v := range m.cmVDisks {
+			if v.ProjectID == proj.ID || strings.EqualFold(v.ProjectName, proj.Name) {
+				lockKeys = append(lockKeys, "vdisk:"+vid)
+			}
+		}
+	}
+	m.cmMu.RUnlock()
+
+	action := "relocate_project"
+	if includeVolumes {
+		action = "relocate_all"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "project_relocate",
+		Title:       fmt.Sprintf("Relocate Project: %s", proj.Name),
+		Status:      "queued",
+		ProjectID:   proj.ID,
+		ProjectName: proj.Name,
+		Action:      action,
+		Target:      proj.Name,
+		SourcePath:  proj.StorageID,
+		DestPath:    targetStorageID,
+		Phase:       "Queued — waiting for storage slot...",
+		CanCancel:   true,
+		Actor:       actor,
+		LockKeys:    lockKeys,
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Relocating project "+proj.Name+"...", func() (string, error) {
+			moved, rerr := m.RelocateUserProjectWithProgress(ctx, id, targetStorageID, includeVolumes, actor, func(phase string, pct float64) {
+				st.setProgress(phase, pct, -1, -1, -1, -1)
+			})
+			if rerr != nil {
+				return "", rerr
+			}
+			return fmt.Sprintf("Relocated %s to %s", moved.Name, moved.StorageName), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartDeleteQuotaVolumeOperation deletes a quota volume asynchronously.
+func (m *Manager) StartDeleteQuotaVolumeOperation(id string, keepFile bool, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	v, ok := m.cmVDisks[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	vd := *v
+	m.cmMu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "vdisk_delete",
+		Title:       fmt.Sprintf("Delete Quota Volume: %s", vd.Name),
+		Status:      "queued",
+		ProjectName: vd.ProjectName,
+		Action:      "delete",
+		Target:      vd.ID,
+		SourcePath:  vd.StorageID,
+		Phase:       "Queued — waiting to delete quota volume...",
+		CanCancel:   false,
+		Actor:       actor,
+		LockKeys:    []string{"vdisk:" + vd.ID},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Deleting quota volume "+vd.Name+"...", func() (string, error) {
+			if derr := m.DeleteQuotaVolumeWithOpts(ctx, id, keepFile, actor); derr != nil {
+				return "", derr
+			}
+			return fmt.Sprintf("Deleted quota volume %s", vd.Name), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartMountQuotaVolumeOperation mounts a quota volume asynchronously.
+func (m *Manager) StartMountQuotaVolumeOperation(id, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	v, ok := m.cmVDisks[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	vd := *v
+	m.cmMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "vdisk_mount",
+		Title:       fmt.Sprintf("Mount Quota Volume: %s", vd.Name),
+		Status:      "queued",
+		ProjectName: vd.ProjectName,
+		Action:      "mount",
+		Target:      vd.ID,
+		SourcePath:  vd.StorageID,
+		Phase:       "Queued — mounting quota volume...",
+		CanCancel:   false,
+		Actor:       actor,
+		LockKeys:    []string{"vdisk:" + vd.ID},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Mounting quota volume "+vd.Name+"...", func() (string, error) {
+			rec, merr := m.MountQuotaVolume(ctx, id, actor)
+			if merr != nil {
+				return "", merr
+			}
+			return fmt.Sprintf("Mounted %s at %s", rec.Name, rec.MountPoint), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartUnmountQuotaVolumeOperation unmounts a quota volume asynchronously.
+func (m *Manager) StartUnmountQuotaVolumeOperation(id, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	v, ok := m.cmVDisks[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	vd := *v
+	m.cmMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "vdisk_unmount",
+		Title:       fmt.Sprintf("Unmount Quota Volume: %s", vd.Name),
+		Status:      "queued",
+		ProjectName: vd.ProjectName,
+		Action:      "unmount",
+		Target:      vd.ID,
+		SourcePath:  vd.StorageID,
+		Phase:       "Queued — unmounting quota volume...",
+		CanCancel:   false,
+		Actor:       actor,
+		LockKeys:    []string{"vdisk:" + vd.ID},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Unmounting quota volume "+vd.Name+"...", func() (string, error) {
+			rec, uerr := m.UnmountQuotaVolume(ctx, id, actor)
+			if uerr != nil {
+				return "", uerr
+			}
+			return fmt.Sprintf("Unmounted %s", rec.Name), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartRelinkQuotaVolumeOperation relinks a quota volume's backing image asynchronously.
+func (m *Manager) StartRelinkQuotaVolumeOperation(id, imagePath, actor string) (CMOperation, error) {
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	v, ok := m.cmVDisks[id]
+	if !ok {
+		m.cmMu.RUnlock()
+		return CMOperation{}, os.ErrNotExist
+	}
+	vd := *v
+	m.cmMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "vdisk_relink",
+		Title:       fmt.Sprintf("Relink Quota Volume: %s", vd.Name),
+		Status:      "queued",
+		ProjectName: vd.ProjectName,
+		Action:      "relink",
+		Target:      vd.ID,
+		SourcePath:  vd.StorageID,
+		DestPath:    imagePath,
+		Phase:       "Queued — relinking quota volume...",
+		CanCancel:   false,
+		Actor:       actor,
+		LockKeys:    []string{"vdisk:" + vd.ID},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Relinking quota volume "+vd.Name+"...", func() (string, error) {
+			rec, rerr := m.RelinkQuotaVolume(ctx, id, imagePath, actor)
+			if rerr != nil {
+				return "", rerr
+			}
+			return fmt.Sprintf("Relinked %s to %s", rec.Name, rec.ImagePath), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartDeleteImageOperation removes a Docker image asynchronously.
+func (m *Manager) StartDeleteImageOperation(id string, force bool, actor string) (CMOperation, error) {
+	if m.engine == nil {
+		return CMOperation{}, errors.New("Docker Engine is not available")
+	}
+	label := id[:min(16, len(id))]
+	for _, im := range m.ListUserImages(context.Background()) {
+		if im.ID == id {
+			if im.Repository != "" && im.Tag != "" {
+				label = im.Repository + ":" + im.Tag
+			}
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:        "image_delete",
+		Title:       "Delete Image: " + label,
+		Status:      "queued",
+		ProjectName: label,
+		Action:      "delete",
+		Target:      id,
+		Phase:       "Queued — removing Docker image...",
+		CanCancel:   false,
+		Actor:       actor,
+		LockKeys:    []string{"image:" + id},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Removing Docker image "+label+"...", func() (string, error) {
+			st.setProgress("Removing Docker image...", 35, -1, -1, -1, -1)
+			if rerr := m.RemoveUserImage(ctx, id, force, actor); rerr != nil {
+				return "", rerr
+			}
+			return "Docker image deleted.", nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartImportImageTarOperation loads an uploaded Docker image tar archive asynchronously.
+func (m *Manager) StartImportImageTarOperation(fileName string, data []byte, actor string) (CMOperation, error) {
+	if m.engine == nil {
+		return CMOperation{}, errors.New("Docker Engine is not available")
+	}
+	name := strings.TrimSpace(fileName)
+	if name == "" {
+		name = "image.tar"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	st := m.registerCMOperation(CMOperation{
+		Kind:       "image_import",
+		Title:      "Import Image: " + name,
+		Action:     "import",
+		Target:     name,
+		Phase:      "Loading image archive into Docker Engine...",
+		Percent:    60,
+		BytesTotal: int64(len(data)),
+		BytesDone:  int64(len(data)),
+		CanCancel:  false,
+		Actor:      actor,
+	}, cancel)
+	go func() {
+		defer cancel()
+		if err := m.ImportUserImageTar(ctx, data, actor); err != nil {
+			st.finish("failed", err.Error(), "")
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "failed"})
+			return
+		}
+		st.finish("completed", "", "Imported Docker image from "+name)
+		m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "completed"})
+	}()
+	return st.snapshot(), nil
+}
+
+// StartCreateNetworkOperation creates a Docker network asynchronously.
+func (m *Manager) StartCreateNetworkOperation(req CreateUserNetworkRequest, actor string) (CMOperation, error) {
+	name := strings.TrimSpace(req.Name)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:      "network_create",
+		Title:     "Create Network: " + name,
+		Status:    "queued",
+		Action:    "create",
+		Target:    name,
+		Phase:     "Queued — creating Docker network...",
+		CanCancel: false,
+		Actor:     actor,
+		LockKeys:  []string{"network:" + strings.ToLower(name)},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Creating Docker network "+name+"...", func() (string, error) {
+			id, cerr := m.CreateUserNetwork(ctx, req, actor)
+			if cerr != nil {
+				return "", cerr
+			}
+			return fmt.Sprintf("Created network %s (%s)", name, id[:min(12, len(id))]), nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartDeleteNetworkOperation deletes a Docker network asynchronously.
+func (m *Manager) StartDeleteNetworkOperation(idOrName, actor string) (CMOperation, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:      "network_delete",
+		Title:     "Delete Network: " + idOrName,
+		Status:    "queued",
+		Action:    "delete",
+		Target:    idOrName,
+		Phase:     "Queued — removing Docker network...",
+		CanCancel: false,
+		Actor:     actor,
+		LockKeys:  []string{"network:" + strings.ToLower(idOrName)},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, false, "Removing Docker network...", func() (string, error) {
+			if derr := m.DeleteUserNetwork(ctx, idOrName, actor); derr != nil {
+				return "", derr
+			}
+			return "Docker network deleted.", nil
+		})
+	}()
+	return snap, nil
+}
+
+// StartStorageCleanupOperation cleans orphaned directories and temporary files on a CM pool asynchronously.
+func (m *Manager) StartStorageCleanupOperation(id string, paths []string, actor string) (CMOperation, error) {
+	destMarker := "*"
+	if len(paths) > 0 {
+		destMarker = strings.Join(paths, "\n")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:       "storage_cleanup",
+		Title:      "Cleanup Storage Orphans",
+		Status:     "queued",
+		Action:     "cleanup",
+		Target:     id,
+		SourcePath: id,
+		DestPath:   destMarker,
+		Phase:      "Queued — scanning orphaned files...",
+		CanCancel:  false,
+		Actor:      actor,
+		LockKeys:   []string{"storage:" + id},
+	}, cancel, false)
+	if err != nil {
+		return CMOperation{}, err
+	}
+	snap := st.snapshot()
+	go func() {
+		defer cancel()
+		m.runWithCMWorker(ctx, st, true, "Cleaning orphaned files...", func() (string, error) {
+			cnt, freed, cerr := m.CleanupCMStorageOrphansWithProgress(ctx, id, paths, actor, func(phase string, pct float64) {
+				st.setProgress(phase, pct, -1, -1, -1, -1)
+			})
+			if cerr != nil {
+				return "", cerr
+			}
+			return fmt.Sprintf("Removed %d orphan(s), reclaimed %d MiB.", cnt, freed/(1024*1024)), nil
+		})
+	}()
+	return snap, nil
 }
 
 func (m *Manager) pruneFinishedCMOpsLocked() {
@@ -344,19 +1320,11 @@ func (m *Manager) StartProjectComposeOperation(id, action, actor string) (CMOper
 	proj := *p
 	m.cmMu.RUnlock()
 
-	m.cmOpsMu.RLock()
-	for _, existing := range m.cmOps {
-		snap := existing.snapshot()
-		if snap.ProjectID == proj.ID && (snap.Status == "running" || snap.Status == "queued") {
-			if snap.Action == action {
-				m.cmOpsMu.RUnlock()
-				return snap, nil
-			}
-			m.cmOpsMu.RUnlock()
-			return CMOperation{}, fmt.Errorf("compose %s is already active for project %s", snap.Action, proj.Name)
+	if action == "up" || action == "start" || action == "restart" || action == "pull" {
+		if broken, _, reason := m.checkCMProjectStorageOperational(context.Background(), proj); broken {
+			return CMOperation{}, errors.New(reason)
 		}
 	}
-	m.cmOpsMu.RUnlock()
 
 	engState := "running"
 	if m.daemon != nil {
@@ -373,7 +1341,8 @@ func (m *Manager) StartProjectComposeOperation(id, action, actor string) (CMOper
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
-	st := m.registerCMOperation(CMOperation{
+	op := CMOperation{
+		ID:          randomCMID("op"),
 		Kind:        "compose",
 		Title:       fmt.Sprintf("Compose %s: %s", strings.ToUpper(action), proj.Name),
 		Status:      initStatus,
@@ -384,9 +1353,49 @@ func (m *Manager) StartProjectComposeOperation(id, action, actor string) (CMOper
 		Phase:       initPhase,
 		CanCancel:   true,
 		Actor:       actor,
+		StartedAt:   time.Now().UTC().Format(time.RFC3339),
 		Layers:      []CMLayerProgress{},
 		Lines:       []string{},
-	}, cancel)
+	}
+
+	m.cmOpsMu.Lock()
+	for _, existing := range m.cmOps {
+		snap := existing.snapshot()
+		if snap.ProjectID == proj.ID && (snap.Status == "running" || snap.Status == "queued") {
+			if snap.Action == action {
+				m.cmOpsMu.Unlock()
+				cancel()
+				return snap, nil
+			}
+			m.cmOpsMu.Unlock()
+			cancel()
+			return CMOperation{}, fmt.Errorf("compose %s is already active for project %s", snap.Action, proj.Name)
+		}
+	}
+	if m.cmOps == nil {
+		m.cmOps = make(map[string]*cmOperationState)
+	}
+	m.pruneFinishedCMOpsLocked()
+	op.QueueSeq = m.cmQueueSeq.Add(1)
+	if cmOperationSlotKind(op.Kind) != "" && op.Status != "queued" {
+		op.Status = "queued"
+	}
+	st := &cmOperationState{
+		op:         op,
+		layersByID: make(map[string]CMLayerProgress),
+		cancel:     cancel,
+		onChange: func(snap CMOperation, terminal bool) {
+			m.PublishEvent("docker.tasks", map[string]string{"op_id": snap.ID, "status": snap.Status})
+			m.mirrorCMOpToJobs(snap)
+			if terminal {
+				go m.saveCMOpsToVault()
+			}
+		},
+	}
+	m.cmOps[op.ID] = st
+	m.recomputeCMQueuePositionsLocked()
+	m.cmOpsMu.Unlock()
+	m.PublishEvent("docker.tasks", map[string]string{"op_id": op.ID, "status": op.Status})
 
 	go func() {
 		defer cancel()
@@ -472,6 +1481,11 @@ func (m *Manager) StartCreateQuotaVolumeOperation(req CreateQuotaVolumeRequest, 
 	if req.SizeBytes < 256*1024*1024 {
 		return CMOperation{}, errors.New("minimum quota volume size is 256 MiB")
 	}
+	proj := sanitizeCMName(req.ProjectName)
+	if proj == "" {
+		proj = "shared"
+	}
+	_ = os.MkdirAll(filepath.Join(defaultVDiskMountDir, proj, name), 0o755)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	st := m.registerCMOperation(CMOperation{
 		Kind:        "vdisk_create",
@@ -506,90 +1520,104 @@ func (m *Manager) StartCreateQuotaVolumeOperation(req CreateQuotaVolumeRequest, 
 
 // StartMoveQuotaVolumeOperation validates and moves a quota volume in the background with live byte progress.
 func (m *Manager) StartMoveQuotaVolumeOperation(ctx context.Context, id string, req MoveQuotaVolumeRequest, actor string) (CMOperation, error) {
-	if m.isVDiskBusy(id) {
-		return CMOperation{}, errors.New("another disk operation is already running on this quota volume")
-	}
-	rec, newProj, _, _, newImgPath, _, err := m.ValidateMoveQuotaVolume(ctx, id, req)
+	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:      "vdisk_move",
+		Title:     "Move Quota Volume: " + id,
+		Status:    "queued",
+		Action:    "move",
+		Target:    id,
+		Phase:     "Queued — waiting for worker slot...",
+		CanCancel: true,
+		Actor:     actor,
+		LockKeys:  []string{"vdisk:" + id},
+	}, cancel, false)
 	if err != nil {
 		return CMOperation{}, err
 	}
 
-	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
-	st := m.registerCMOperation(CMOperation{
-		Kind:        "vdisk_move",
-		Title:       fmt.Sprintf("Move Quota Volume: %s", rec.Name),
-		ProjectName: newProj,
-		Action:      "move",
-		Target:      rec.ID,
-		SourcePath:  rec.ImagePath,
-		DestPath:    newImgPath,
-		Phase:       "Preparing move...",
-		BytesTotal:  int64(rec.QuotaBytes),
-		CanCancel:   true,
-		Actor:       actor,
-	}, cancel)
+	rec, newProj, _, _, newImgPath, _, err := m.ValidateMoveQuotaVolume(ctx, id, req)
+	if err != nil {
+		cancel()
+		st.finish("failed", err.Error(), "")
+		m.cmOpsMu.Lock()
+		delete(m.cmOps, st.op.ID)
+		m.cmOpsMu.Unlock()
+		return CMOperation{}, err
+	}
+	st.mu.Lock()
+	st.op.Title = fmt.Sprintf("Move Quota Volume: %s", rec.Name)
+	st.op.ProjectName = newProj
+	st.op.SourcePath = rec.ImagePath
+	st.op.DestPath = newImgPath
+	st.op.BytesTotal = int64(rec.QuotaBytes)
+	st.mu.Unlock()
+	snap := st.snapshot()
 
 	go func() {
 		defer cancel()
-		moved, err := m.MoveQuotaVolumeWithProgress(bgCtx, id, req, actor, func(phase string, pct float64, done, total, speedBps, etaSec int64) {
-			st.setProgress(phase, pct, done, total, speedBps, etaSec)
+		m.runWithCMWorker(bgCtx, st, true, "Preparing move...", func() (string, error) {
+			moved, err := m.MoveQuotaVolumeWithProgress(bgCtx, id, req, actor, func(phase string, pct float64, done, total, speedBps, etaSec int64) {
+				st.setProgress(phase, pct, done, total, speedBps, etaSec)
+			})
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Moved %s to %s (%s)", moved.Name, moved.ProjectName, moved.ImagePath), nil
 		})
-		if errors.Is(bgCtx.Err(), context.Canceled) {
-			st.finish("cancelled", "move cancelled by user (original disk preserved)", "")
-			m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "cancelled"})
-			return
-		}
-		if err != nil {
-			st.finish("failed", err.Error(), "")
-			m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "failed"})
-			return
-		}
-		st.finish("completed", "", fmt.Sprintf("Moved %s to %s (%s)", moved.Name, moved.ProjectName, moved.ImagePath))
-		m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "completed"})
 	}()
 
-	return st.snapshot(), nil
+	return snap, nil
 }
 
 // StartResizeQuotaVolumeOperation validates and resizes a quota volume in the background.
 func (m *Manager) StartResizeQuotaVolumeOperation(id string, newSizeBytes uint64, actor string) (CMOperation, error) {
-	if m.isVDiskBusy(id) {
-		return CMOperation{}, errors.New("another disk operation is already running on this quota volume")
-	}
-	rec, err := m.ValidateResizeQuotaVolume(id, newSizeBytes)
+	bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+	st, _, err := m.reserveOrEnqueueCMOperation(CMOperation{
+		Kind:       "vdisk_resize",
+		Title:      "Resize Quota Volume: " + id,
+		Status:     "queued",
+		Action:     "resize",
+		Target:     id,
+		Phase:      "Queued — waiting for worker slot...",
+		BytesTotal: int64(newSizeBytes),
+		CanCancel:  false,
+		Actor:      actor,
+		LockKeys:   []string{"vdisk:" + id},
+	}, cancel, false)
 	if err != nil {
 		return CMOperation{}, err
 	}
 
-	bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
-	st := m.registerCMOperation(CMOperation{
-		Kind:        "vdisk_resize",
-		Title:       fmt.Sprintf("Resize Quota Volume: %s", rec.Name),
-		ProjectName: rec.ProjectName,
-		Action:      "resize",
-		Target:      rec.ID,
-		SourcePath:  rec.ImagePath,
-		Phase:       "Preparing resize...",
-		BytesTotal:  int64(newSizeBytes),
-		CanCancel:   false,
-		Actor:       actor,
-	}, cancel)
+	rec, err := m.ValidateResizeQuotaVolume(id, newSizeBytes)
+	if err != nil {
+		cancel()
+		m.cmOpsMu.Lock()
+		delete(m.cmOps, st.op.ID)
+		m.cmOpsMu.Unlock()
+		return CMOperation{}, err
+	}
+	st.mu.Lock()
+	st.op.Title = fmt.Sprintf("Resize Quota Volume: %s", rec.Name)
+	st.op.ProjectName = rec.ProjectName
+	st.op.SourcePath = rec.ImagePath
+	st.mu.Unlock()
+	snap := st.snapshot()
 
 	go func() {
 		defer cancel()
-		updated, err := m.ResizeQuotaVolumeWithProgress(bgCtx, id, newSizeBytes, actor, func(phase string, pct float64) {
-			st.setProgress(phase, pct, -1, -1, -1, -1)
+		m.runWithCMWorker(bgCtx, st, true, "Preparing resize...", func() (string, error) {
+			updated, err := m.ResizeQuotaVolumeWithProgress(bgCtx, id, newSizeBytes, actor, func(phase string, pct float64) {
+				st.setProgress(phase, pct, -1, -1, -1, -1)
+			})
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Resized %s to %d MiB", updated.Name, updated.QuotaBytes/(1024*1024)), nil
 		})
-		if err != nil {
-			st.finish("failed", err.Error(), "")
-			m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "failed"})
-			return
-		}
-		st.finish("completed", "", fmt.Sprintf("Resized %s to %d MiB", updated.Name, updated.QuotaBytes/(1024*1024)))
-		m.PublishEvent("docker.tasks", map[string]string{"op_id": st.op.ID, "status": "completed"})
 	}()
 
-	return st.snapshot(), nil
+	return snap, nil
 }
 
 // StartImportQuotaVolumeOperation imports an existing .img file in the background.
@@ -860,13 +1888,13 @@ func (m *Manager) CancelCMOperation(opID string) error {
 	}
 	st.mu.Lock()
 	cancel := st.cancel
-	running := st.op.Status == "running"
-	canCancel := st.op.CanCancel
+	active := st.op.Status == "running" || st.op.Status == "queued"
+	canCancel := st.op.CanCancel || st.op.Status == "queued"
 	st.mu.Unlock()
-	if running && !canCancel {
+	if active && !canCancel {
 		return errors.New("this operation cannot be cancelled safely while running")
 	}
-	if running && cancel != nil {
+	if active && cancel != nil {
 		cancel()
 	}
 	return nil
@@ -885,6 +1913,7 @@ func (m *Manager) RemoveCMOperation(opID string) error {
 		return errors.New("cannot remove a running task; cancel it first")
 	}
 	delete(m.cmOps, opID)
+	jobs.DeleteMirroredJob(opID)
 	return nil
 }
 
@@ -897,6 +1926,7 @@ func (m *Manager) ClearCompletedCMOperations() int {
 		snap := st.snapshot()
 		if snap.Status != "running" && snap.Status != "queued" {
 			delete(m.cmOps, id)
+			jobs.DeleteMirroredJob(id)
 			cleared++
 		}
 	}

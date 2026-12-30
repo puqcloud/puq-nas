@@ -74,6 +74,42 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 		netName = netName + "-u-" + sanitizeUserSlug(instanceUser)
 	}
 	activeCDIGPUs := resolveActiveCDIDevices(app.AssignedGPUs, drivers.DefaultCDIDir)
+	declaredNets := make(map[string]map[string]any)
+	netKeyMap := make(map[string]string)
+	if len(app.Compose.Networks) > 0 {
+		for k, netSpec := range app.Compose.Networks {
+			cleanKey := strings.TrimSpace(k)
+			if cleanKey == "" {
+				continue
+			}
+			fullNet := netName + "-" + cleanKey
+			netKeyMap[cleanKey] = fullNet
+			drv := strings.TrimSpace(netSpec.Driver)
+			if drv == "" {
+				drv = "bridge"
+			}
+			netObj := map[string]any{
+				"driver": drv,
+				"labels": map[string]string{
+					"puqnas.scope":  "app",
+					"puqnas.app_id": app.ID,
+				},
+			}
+			if netSpec.Internal {
+				netObj["internal"] = true
+			}
+			declaredNets[fullNet] = netObj
+		}
+	}
+	if len(declaredNets) == 0 {
+		declaredNets[netName] = map[string]any{
+			"driver": "bridge",
+			"labels": map[string]string{
+				"puqnas.scope":  "app",
+				"puqnas.app_id": app.ID,
+			},
+		}
+	}
 	servicesOut := make(map[string]any, len(app.Compose.Services))
 
 	for svcName, svc := range app.Compose.Services {
@@ -142,6 +178,24 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 			}
 			_ = os.MkdirAll(hostPath, 0o755)
 			volumes = append(volumes, hostPath+":"+sl.ContainerPath)
+			env["PUQ_SLOT_HOST_"+strings.ToUpper(sl.ID)] = hostPath
+		}
+		if app.Manifest.FolderAccess != nil && len(app.SharedFolderMounts) > 0 {
+			for _, sf := range app.Manifest.FolderAccess.SharedFolders {
+				hostPath, ok := app.SharedFolderMounts[sf.ID]
+				if !ok || strings.TrimSpace(hostPath) == "" {
+					continue
+				}
+				cleanHost := filepath.Clean(hostPath)
+				if !strings.HasPrefix(cleanHost, "/mnt/volumes/") {
+					continue
+				}
+				mode := "ro"
+				if strings.EqualFold(strings.TrimSpace(sf.Mode), "rw") {
+					mode = "rw"
+				}
+				volumes = append(volumes, cleanHost+":"+sf.ContainerPath+":"+mode)
+			}
 		}
 
 		var ports []string
@@ -151,13 +205,28 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 			}
 		}
 
+		svcNets := make([]string, 0, len(declaredNets))
+		if len(svc.Networks) > 0 && len(netKeyMap) > 0 {
+			for _, nk := range svc.Networks {
+				if mapped, ok := netKeyMap[nk]; ok {
+					svcNets = append(svcNets, mapped)
+				}
+			}
+		}
+		if len(svcNets) == 0 {
+			for fullNet := range declaredNets {
+				svcNets = append(svcNets, fullNet)
+			}
+			sort.Strings(svcNets)
+		}
+
 		svcMap := map[string]any{
 			"image":        svc.Image,
 			"restart":      "unless-stopped",
 			"labels":       labels,
 			"environment":  env,
 			"volumes":      volumes,
-			"networks":     []string{netName},
+			"networks":     svcNets,
 			"security_opt": []string{"no-new-privileges:true"},
 			"pids_limit":   512,
 			"cap_drop":     []string{"ALL"},
@@ -202,15 +271,7 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 
 	composeObj := map[string]any{
 		"services": servicesOut,
-		"networks": map[string]any{
-			netName: map[string]any{
-				"driver": "bridge",
-				"labels": map[string]string{
-					"puqnas.scope":  "app",
-					"puqnas.app_id": app.ID,
-				},
-			},
-		},
+		"networks": declaredNets,
 	}
 	raw, err := json.MarshalIndent(composeObj, "", "  ")
 	if err != nil {

@@ -96,6 +96,7 @@ func TestDeviceManagerAPIRBACAndExport(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/system/devices/rescan", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(operatorCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -105,6 +106,7 @@ func TestDeviceManagerAPIRBACAndExport(t *testing.T) {
 
 	// 4. Admin -> 200 on rescan & export (json + txt)
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/system/devices/rescan", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)

@@ -215,7 +215,11 @@ func (m *Manager) buildCloudInitPayloads(cfg *VMConfig, redactHash bool) (metaDa
 				}
 			}
 		}
-		ub.WriteString("ssh_pwauth: true\n")
+		if keys != "" {
+			ub.WriteString("ssh_pwauth: false\n")
+		} else {
+			ub.WriteString("ssh_pwauth: true\n")
+		}
 		ub.WriteString("chpasswd:\n  expire: false\n")
 		userData = ub.String()
 	}

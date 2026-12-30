@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
-import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-vue-next'
+import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-vue-next'
 import { useToastStore } from '../desktop/useToastStore'
 
 const { toasts, dismissToast } = useToastStore()
@@ -26,8 +26,12 @@ function handleAction(id: string, cb?: () => void) {
           color: var(--puq-text);
         "
       >
+        <XCircle
+          v-if="t.kind === 'error'"
+          class="h-4 w-4 shrink-0 text-rose-500 mt-0.5"
+        />
         <AlertTriangle
-          v-if="t.kind === 'warning'"
+          v-else-if="t.kind === 'warning'"
           class="h-4 w-4 shrink-0 text-amber-500 mt-0.5"
         />
         <Info

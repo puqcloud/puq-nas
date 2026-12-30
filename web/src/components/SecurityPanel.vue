@@ -703,7 +703,98 @@ function formatDateShort(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString()
 }
 
-onMounted(fetchSecurity)
+onMounted(() => {
+  void fetchSecurity()
+  void fetchBackupTokens()
+})
+
+interface BackupProviderTokenInfo {
+  id: string
+  client_name: string
+  created_by: string
+  token_prefix: string
+  created_at: string
+  last_used_at?: string
+}
+
+const backupTokens = ref<BackupProviderTokenInfo[]>([])
+const backupTlsSha256 = ref('')
+const backupTokensLoading = ref(false)
+const newBackupTokenName = ref('Backup Center')
+const createdBackupToken = ref<{
+  token: string
+  tls_cert_sha256: string
+  info: BackupProviderTokenInfo
+} | null>(null)
+
+async function fetchBackupTokens() {
+  backupTokensLoading.value = true
+  try {
+    const res = await fetch('/api/v1/system/backup-tokens')
+    if (!res.ok) return
+    const payload = await res.json().catch(() => ({}))
+    backupTokens.value = Array.isArray(payload.tokens) ? payload.tokens : []
+    backupTlsSha256.value = typeof payload.tls_cert_sha256 === 'string' ? payload.tls_cert_sha256 : ''
+  } catch {
+    // Non-admin or unavailable token store should not block the rest of SecurityPanel
+  } finally {
+    backupTokensLoading.value = false
+  }
+}
+
+async function createBackupToken() {
+  errMsg.value = null
+  okMsg.value = null
+  saving.value = true
+  try {
+    const res = await fetch('/api/v1/system/backup-tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: newBackupTokenName.value.trim() || 'Backup Center' }),
+    })
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    createdBackupToken.value = payload
+    okMsg.value = 'Backup Provider API token created. Copy it now; it will not be shown again.'
+    await fetchBackupTokens()
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Failed to create backup token'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function revokeBackupToken(id: string) {
+  errMsg.value = null
+  okMsg.value = null
+  saving.value = true
+  try {
+    const res = await fetch(`/api/v1/system/backup-tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+    const payload = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
+    if (createdBackupToken.value?.info?.id === id) {
+      createdBackupToken.value = null
+    }
+    okMsg.value = 'Backup Provider API token revoked.'
+    await fetchBackupTokens()
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Failed to revoke backup token'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function copyText(val: string) {
+  if (!val) return
+  try {
+    await navigator.clipboard.writeText(val)
+    okMsg.value = 'Copied to clipboard.'
+  } catch {
+    errMsg.value = 'Clipboard copy failed'
+  }
+}
 </script>
 
 <template>
@@ -813,6 +904,80 @@ onMounted(fetchSecurity)
             <ActionButton size="sm" @click="showTrustedProxiesModal = true">
               Trusted Proxies ({{ draft.general.trusted_proxies.length }})
             </ActionButton>
+          </div>
+
+          <div class="rounded-xl border p-4 space-y-3" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="space-y-1">
+                <h3 class="text-sm font-bold">Backup Provider API Tokens</h3>
+                <p style="color: var(--puq-text-muted);">
+                  Allow remote PUQ-NAS Backup Center instances to connect securely via HTTPS using Bearer tokens and TLS certificate pinning.
+                </p>
+              </div>
+              <ActionButton size="sm" :disabled="backupTokensLoading" @click="fetchBackupTokens">
+                Refresh
+              </ActionButton>
+            </div>
+
+            <div v-if="backupTlsSha256" class="flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2" style="background-color: var(--puq-bg-window); border-color: var(--puq-border);">
+              <span class="font-medium">TLS SHA-256 Pin:</span>
+              <code class="text-[11px] break-all flex-1">{{ backupTlsSha256 }}</code>
+              <ActionButton size="sm" @click="copyText(backupTlsSha256)">Copy</ActionButton>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                v-model="newBackupTokenName"
+                type="text"
+                placeholder="Client name (e.g. Offsite Backup NAS)"
+                class="flex-1 min-w-[200px] rounded-lg border px-2.5 py-1.5 text-xs"
+                style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);"
+              />
+              <ActionButton size="sm" variant="primary" :disabled="saving" @click="createBackupToken">
+                Create Token
+              </ActionButton>
+            </div>
+
+            <div v-if="createdBackupToken" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-emerald-600 dark:text-emerald-400">New Token (copy now, shown once):</span>
+                <div class="flex items-center gap-2">
+                  <ActionButton size="sm" @click="copyText(createdBackupToken.token)">Copy Token</ActionButton>
+                  <ActionButton size="sm" @click="createdBackupToken = null">Dismiss</ActionButton>
+                </div>
+              </div>
+              <code class="block text-[11px] break-all select-all">{{ createdBackupToken.token }}</code>
+            </div>
+
+            <div v-if="backupTokens.length > 0" class="overflow-x-auto rounded-lg border" style="border-color: var(--puq-border);">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
+                    <th class="px-3 py-2 font-semibold">Client</th>
+                    <th class="px-3 py-2 font-semibold">Prefix</th>
+                    <th class="px-3 py-2 font-semibold">Created</th>
+                    <th class="px-3 py-2 font-semibold">Last Used</th>
+                    <th class="px-3 py-2 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="tok in backupTokens" :key="tok.id" class="border-b last:border-b-0" style="border-color: var(--puq-border);">
+                    <td class="px-3 py-2 font-medium">{{ tok.client_name }}</td>
+                    <td class="px-3 py-2 font-mono text-[11px]">{{ tok.token_prefix }}</td>
+                    <td class="px-3 py-2">{{ formatDateShort(tok.created_at) }}</td>
+                    <td class="px-3 py-2">{{ tok.last_used_at ? formatDateShort(tok.last_used_at) : 'Never' }}</td>
+                    <td class="px-3 py-2 text-right">
+                      <ActionButton size="sm" variant="danger" :disabled="saving" @click="revokeBackupToken(tok.id)">
+                        Revoke
+                      </ActionButton>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="text-[11px]" style="color: var(--puq-text-muted);">
+              No Backup Provider API tokens issued yet.
+            </p>
           </div>
         </div>
 

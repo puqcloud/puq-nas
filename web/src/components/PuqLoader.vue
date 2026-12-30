@@ -33,12 +33,13 @@ const sizeClass = computed(() => {
   return 'h-4 w-4'
 })
 
-const useSmallSpinner = computed(() => {
+// Use a crisp vector SVG spinner with currentColor for compact (<48px) UI controls.
+const useVectorSpinner = computed(() => {
   if (props.variant !== 'spinner') return false
-  if (props.size === 'xs' || props.size === 'sm') return true
-  if (props.size) return false
+  if (props.size === 'xl' || props.size === '2xl') return false
+  if (props.size) return true
   const c = attrClassStr.value
-  return /\b(?:h|w)-(?:2\.5|3|3\.5|4)\b/.test(c) || c === ''
+  return !/\b(?:h|w)-(?:12|14|16|20|24)\b/.test(c)
 })
 
 const src = computed(() => {
@@ -50,15 +51,31 @@ const src = computed(() => {
     case 'wave':
       return '/branding/loaders/puq-loader-wave.webp'
     default:
-      return useSmallSpinner.value
-        ? '/branding/loaders/puq-loader-spinner-sm.webp'
-        : '/branding/loaders/puq-loader-spinner.webp'
+      return '/branding/loaders/puq-loader-spinner.webp'
   }
 })
 </script>
 
 <template>
+  <svg
+    v-if="useVectorSpinner"
+    viewBox="0 0 24 24"
+    fill="none"
+    aria-hidden="true"
+    class="inline-block shrink-0 animate-spin select-none pointer-events-none"
+    :class="sizeClass"
+  >
+    <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-opacity="0.25" stroke-width="2.5" />
+    <path
+      d="M21.5 12a9.5 9.5 0 0 0-9.5-9.5"
+      stroke="currentColor"
+      stroke-opacity="0.95"
+      stroke-width="2.5"
+      stroke-linecap="round"
+    />
+  </svg>
   <img
+    v-else
     :src="src"
     alt=""
     aria-hidden="true"

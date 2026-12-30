@@ -5,13 +5,17 @@ package api
 import (
 	"bufio"
 	"compress/gzip"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -430,13 +434,32 @@ func resolveClientIPWithTrust(r *http.Request, trustedProxies []string) string {
 	}
 	if trustHeaders {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				return first
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				if addr, err := netip.ParseAddr(cand); err == nil {
+					isTrusted := cand == "127.0.0.1" || cand == "::1"
+					if !isTrusted {
+						for _, p := range trustedProxies {
+							if runtime.MatchIPOrCIDR(cand, p) {
+								isTrusted = true
+								break
+							}
+						}
+					}
+					if !isTrusted || i == 0 {
+						return addr.String()
+					}
+				}
 			}
 		}
 		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-			return xrip
+			if addr, err := netip.ParseAddr(xrip); err == nil {
+				return addr.String()
+			}
 		}
 	}
 	return peerHost
@@ -456,9 +479,29 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 
 		// Embedded applications (/app/*) must never call host /api/* endpoints directly.
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+			ref := strings.TrimSpace(r.Header.Get("Referer"))
+			if ref != "" {
 				if refURL, err := url.Parse(ref); err == nil {
 					if refURL.Path == "/app" || strings.HasPrefix(refURL.Path, "/app/") {
+						writeError(w, http.StatusForbidden, "embedded applications cannot access host /api endpoints")
+						return
+					}
+				}
+			}
+			secMode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+			secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			secDest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+			if secMode != "" && secMode != "navigate" {
+				if secSite != "" && secSite != "same-origin" {
+					writeError(w, http.StatusForbidden, "cross-site API request blocked")
+					return
+				}
+				isMediaOrDoc := secDest == "image" || secDest == "video" || secDest == "audio" || secDest == "font" || secDest == "document"
+				if !isMediaOrDoc && ref == "" {
+					hasValidOrigin := isSameOriginHeader(r.Header.Get("Origin"), r.Host)
+					hasValidCSRF := hasValidSessionCSRF(r)
+					hasUnauthUI := !hasSessionCookie(r) && r.Header.Get("X-PUQ-UI") == "1"
+					if !hasValidOrigin && !hasValidCSRF && !hasUnauthUI {
 						writeError(w, http.StatusForbidden, "embedded applications cannot access host /api endpoints")
 						return
 					}
@@ -497,14 +540,34 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 		}
 
 		isAppIconRoute := strings.HasPrefix(r.URL.Path, "/api/v1/apps/") && (strings.HasSuffix(r.URL.Path, "/icon") || strings.HasSuffix(r.URL.Path, "/tray-icon") || strings.Contains(r.URL.Path, "/tray-icon/") || strings.HasSuffix(r.URL.Path, "/screenshot"))
-		if snap.EnableCSPHeader && !isAppIconRoute {
+		if isAppIconRoute {
+			iconCSP := "sandbox; default-src 'none'"
+			if frameAncestors != "'self'" {
+				iconCSP += "; frame-ancestors " + frameAncestors
+			}
+			h.Set("Content-Security-Policy", iconCSP)
+		} else if snap.EnableCSPHeader {
 			csp := fmt.Sprintf(
 				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors %s",
 				frameAncestors,
 			)
 			if isAppRoute {
+				connectSrc := "'self' ws: wss:"
+				if reqHost := strings.TrimSpace(r.Host); reqHost != "" {
+					if parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/app/"), "/"); len(parts) > 0 && parts[0] != "" {
+						appPrefix := "/app/" + parts[0] + "/"
+						httpScheme := "http"
+						wsScheme := "ws"
+						if isSecureRequest(r) {
+							httpScheme = "https"
+							wsScheme = "wss"
+						}
+						connectSrc = fmt.Sprintf("%s://%s%s %s://%s%s", httpScheme, reqHost, appPrefix, wsScheme, reqHost, appPrefix)
+					}
+				}
 				csp = fmt.Sprintf(
-					"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors %s",
+					"default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors %s",
+					connectSrc,
 					frameAncestors,
 				)
 			}
@@ -546,20 +609,63 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
+func hasSessionCookie(r *http.Request) bool {
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return true
+	}
+	if c, err := r.Cookie(appSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return true
+	}
+	return false
+}
+
+func deriveCSRFToken(sessionToken string) string {
+	tok := strings.TrimSpace(sessionToken)
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("puqnas-csrf-v1:" + tok))
+	return hex.EncodeToString(sum[:16])
+}
+
+func isSameOriginHeader(rawOrigin, reqHost string) bool {
+	origin := strings.TrimSpace(rawOrigin)
+	reqHost = strings.ToLower(strings.TrimSpace(reqHost))
+	if origin == "" || reqHost == "" || strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func hasValidSessionCSRF(r *http.Request) bool {
+	csrf := strings.TrimSpace(r.Header.Get("X-PUQ-CSRF"))
+	if csrf == "" {
+		return false
+	}
+	var sessionTok string
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		sessionTok = strings.TrimSpace(c.Value)
+	} else if c, err := r.Cookie(appSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		sessionTok = strings.TrimSpace(c.Value)
+	}
+	if sessionTok == "" {
+		return false
+	}
+	expected := deriveCSRFToken(sessionTok)
+	return len(csrf) == len(expected) && subtle.ConstantTimeCompare([]byte(csrf), []byte(expected)) == 1
+}
+
 func checkCSRFOrigin(r *http.Request) bool {
 	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
 	if reqHost == "" {
-		return true
+		return false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if strings.EqualFold(origin, "null") {
-			return false
-		}
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, reqHost)
+		return isSameOriginHeader(origin, reqHost)
 	}
 	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
 		u, err := url.Parse(ref)
@@ -568,7 +674,13 @@ func checkCSRFOrigin(r *http.Request) bool {
 		}
 		return strings.EqualFold(u.Host, reqHost)
 	}
-	return true
+	if !hasSessionCookie(r) {
+		return true
+	}
+	if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" && !strings.EqualFold(secSite, "same-origin") {
+		return false
+	}
+	return hasValidSessionCSRF(r)
 }
 
 func shouldCompressResponse(r *http.Request) bool {

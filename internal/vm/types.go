@@ -2,6 +2,12 @@
 
 package vm
 
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
 // Canonical schema version for vm.json.
 const CurrentVMSchemaVersion = 1
 
@@ -14,9 +20,11 @@ type VMConfig struct {
 	Description   string               `json:"description,omitempty"`
 	Tags          []string             `json:"tags,omitempty"`
 	Generation    uint64               `json:"generation"`
-	OwnerNodeID   string               `json:"owner_node_id,omitempty"`
-	Template      bool                 `json:"template,omitempty"`
-	Lock          string               `json:"lock,omitempty"` // "" | "creating" | "snapshot" | "rollback" | "backup" | "restore" | "migrating"
+	OwnerNodeID        string               `json:"owner_node_id,omitempty"`
+	Template           bool                 `json:"template,omitempty"`
+	TemplateParentUUID string               `json:"template_parent_uuid,omitempty"`
+	PoolID             string               `json:"pool_id,omitempty"`
+	Lock               string               `json:"lock,omitempty"` // "" | "creating" | "snapshot" | "rollback" | "backup" | "restore" | "migrating"
 	PathMode      string               `json:"path_mode"`      // "datastore" | "share" | "custom"
 	StorageID     string               `json:"storage_id"`
 	StorageGroup  string               `json:"storage_group,omitempty"`
@@ -224,8 +232,10 @@ type VMOptions struct {
 	Autostart           string           `json:"autostart"` // "no" | "yes" | "last_state"
 	LastRunning         bool             `json:"last_running,omitempty"`
 	StartOrder          int              `json:"start_order,omitempty"`
+	ShutdownOrder       int              `json:"shutdown_order,omitempty"`
 	StartupDelaySec     int              `json:"startup_delay_sec,omitempty"`
 	ShutdownTimeoutSec  int              `json:"shutdown_timeout_sec,omitempty"`
+	IgnoreMissingMedia  bool             `json:"ignore_missing_media,omitempty"`
 	OSType              string           `json:"os_type"` // "linux" | "win11" | "win10" | "other"
 	BootOrder           []VMBootEntry    `json:"boot_order,omitempty"`
 	TabletPointer       bool             `json:"tablet_pointer"`
@@ -368,6 +378,41 @@ type VMBackupRetention struct {
 	KeepYearly  int  `json:"keep_yearly,omitempty"`
 }
 
+// UnmarshalJSON accepts cleared empty-string or null numeric fields without failing.
+func (r *VMBackupRetention) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	parseFlexInt := func(b json.RawMessage) int {
+		s := strings.TrimSpace(string(b))
+		if s == "" || s == "null" || s == `""` {
+			return 0
+		}
+		s = strings.Trim(s, `"`)
+		if s == "" {
+			return 0
+		}
+		v, _ := strconv.Atoi(s)
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	if b, ok := raw["keep_all"]; ok {
+		var ka bool
+		_ = json.Unmarshal(b, &ka)
+		r.KeepAll = ka
+	}
+	r.KeepLast = parseFlexInt(raw["keep_last"])
+	r.KeepHourly = parseFlexInt(raw["keep_hourly"])
+	r.KeepDaily = parseFlexInt(raw["keep_daily"])
+	r.KeepWeekly = parseFlexInt(raw["keep_weekly"])
+	r.KeepMonthly = parseFlexInt(raw["keep_monthly"])
+	r.KeepYearly = parseFlexInt(raw["keep_yearly"])
+	return nil
+}
+
 // VMDatastore represents a configured VM storage backend (local Btrfs, NAS folder, remote NFS, or PBS).
 type VMDatastore struct {
 	ID              string            `json:"id"`
@@ -396,8 +441,10 @@ type VMDatastore struct {
 	PBSFingerprint  string            `json:"pbs_fingerprint,omitempty"`
 	PBSEncrypt      bool              `json:"pbs_encrypt,omitempty"`
 	RAIDType        string            `json:"raid_type,omitempty"`
-	Status          string            `json:"status"` // "healthy" | "offline" | "locked" | "error" | "disabled"
+	Status          string            `json:"status"` // "healthy" | "offline" | "locked" | "error" | "disabled" | "crashed" | "missing" | "read_only"
 	Mounted         bool              `json:"mounted"`
+	ReadOnly        bool              `json:"read_only,omitempty"`
+	StatusReason    string            `json:"status_reason,omitempty"`
 	TotalBytes      uint64            `json:"total_bytes"`
 	UsedBytes       uint64 `json:"used_bytes"`
 	FreeBytes       uint64 `json:"free_bytes"`
@@ -462,7 +509,31 @@ type VMSettings struct {
 	MemAlertPercent            int    `json:"mem_alert_percent"`              // default 90
 	StatsEnabled               *bool  `json:"stats_enabled,omitempty"`        // nil -> true
 	StatsRetentionDays         int    `json:"stats_retention_days,omitempty"` // default 30
+	MaxConcurrentMigrations    int    `json:"max_concurrent_migrations,omitempty"` // default 2
+	MaxConcurrentBackups       int    `json:"max_concurrent_backups,omitempty"`    // default 2
 	NextVMID                   int    `json:"next_vmid"`                      // starts at 100
+}
+
+// EffectiveMaxConcurrentMigrations returns the clamped concurrency limit for storage migrations (1..16, default 2).
+func (s VMSettings) EffectiveMaxConcurrentMigrations() int {
+	if s.MaxConcurrentMigrations <= 0 {
+		return 2
+	}
+	if s.MaxConcurrentMigrations > 16 {
+		return 16
+	}
+	return s.MaxConcurrentMigrations
+}
+
+// EffectiveMaxConcurrentBackups returns the clamped concurrency limit for VM backups (1..16, default 2).
+func (s VMSettings) EffectiveMaxConcurrentBackups() int {
+	if s.MaxConcurrentBackups <= 0 {
+		return 2
+	}
+	if s.MaxConcurrentBackups > 16 {
+		return 16
+	}
+	return s.MaxConcurrentBackups
 }
 
 // EffectiveStatsEnabled returns whether global VM statistics collection is enabled.
@@ -521,6 +592,9 @@ type VMStatusView struct {
 	PendingChanges    []string               `json:"pending_changes,omitempty"`
 	UptimeSec         int64                  `json:"uptime_sec,omitempty"`
 	LastError         string                 `json:"last_error,omitempty"`
+	StorageBroken     bool                   `json:"storage_broken,omitempty"`
+	StorageReadOnly   bool                   `json:"storage_read_only,omitempty"`
+	StorageError      string                 `json:"storage_error,omitempty"`
 }
 
 // VMDiskRate reports live read/write throughput and IOPS for one virtual disk.
@@ -613,8 +687,10 @@ type VMOperation struct {
 	TargetID        string   `json:"target_id,omitempty"`
 	TargetStorageID string   `json:"target_storage_id,omitempty"`
 	Action          string   `json:"action"`
-	Status        string   `json:"status"` // "queued" | "running" | "completed" | "failed" | "cancelled"
-	Phase         string   `json:"phase,omitempty"`
+	Status          string   `json:"status"` // "queued" | "running" | "completed" | "failed" | "cancelled"
+	QueuePosition   int      `json:"queue_position,omitempty"`
+	QueueSeq        uint64   `json:"-"`
+	Phase           string   `json:"phase,omitempty"`
 	Percent       float64  `json:"percent"`
 	BytesDone     int64    `json:"bytes_done,omitempty"`
 	BytesTotal    int64    `json:"bytes_total,omitempty"`
@@ -695,6 +771,7 @@ type VMBackupScheduleJob struct {
 	Schedule           string            `json:"schedule"` // "03:00", "sun 04:00", "hourly", "every 6h"
 	SelectionMode      string            `json:"selection_mode"` // "include" | "all" | "exclude"
 	VMUUIDs            []string          `json:"vm_uuids,omitempty"`
+	PoolIDs            []string          `json:"pool_ids,omitempty"`
 	VMIDs              []int             `json:"vmids,omitempty"`
 	Mode               string            `json:"mode"` // "snapshot" | "suspend" | "stop"
 	Compress           string            `json:"compress"` // "zstd" | "gzip" | "none"
@@ -736,4 +813,45 @@ type VMSecrets struct {
 	CloudInitPasswords map[string]string `json:"cloud_init_passwords,omitempty"` // vm_uuid -> plaintext/hashed secret
 	PBSSecrets         map[string]string `json:"pbs_secrets,omitempty"`          // repo_id -> token secret/password
 	PBSEncryptKeys     map[string]string `json:"pbs_encrypt_keys,omitempty"`     // repo_id -> encryption key JSON
+}
+
+// VMPoolQuotas defines resource caps enforced for VMs within a Resource Pool.
+type VMPoolQuotas struct {
+	MaxVMs       int `json:"max_vms,omitempty"`
+	MaxVCPU      int `json:"max_vcpu,omitempty"`
+	MaxRAMMB     int `json:"max_ram_mb,omitempty"`
+	MaxStorageGB int `json:"max_storage_gb,omitempty"`
+}
+
+// VMPoolRBACBinding grants a user or group a role within a Resource Pool.
+type VMPoolRBACBinding struct {
+	Principal string `json:"principal"`
+	IsGroup   bool   `json:"is_group,omitempty"`
+	Role      string `json:"role"` // "viewer" | "operator" | "admin"
+}
+
+// VMPool models a Proxmox-style Resource Pool persisted in vault.luks (vm-pools.json).
+type VMPool struct {
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Comment        string              `json:"comment,omitempty"`
+	Color          string              `json:"color,omitempty"`
+	VMUUIDs        []string            `json:"vm_uuids,omitempty"`
+	StorageIDs     []string            `json:"storage_ids,omitempty"`
+	Quotas         VMPoolQuotas        `json:"quotas"`
+	BackupPolicyID string              `json:"backup_policy_id,omitempty"`
+	RBACBindings   []VMPoolRBACBinding `json:"rbac_bindings,omitempty"`
+	CreatedAt      string              `json:"created_at"`
+	UpdatedAt      string              `json:"updated_at"`
+}
+
+// VMCloudInitSnippet stores a reusable Cloud-Init template (user-data, network-config, meta-data).
+type VMCloudInitSnippet struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"` // "user-data" | "network-config" | "meta-data"
+	Description string `json:"description,omitempty"`
+	Content     string `json:"content"`
+	BuiltIn     bool   `json:"built_in,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }

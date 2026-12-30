@@ -101,7 +101,7 @@ func (m *Manager) ListBridges() []VMBridge {
 			}
 		}
 		for _, live := range sysOv.Interfaces {
-			if live.Kind != "bridge" {
+			if live.Kind != "bridge" || isDockerManagedBridge(live.Name) {
 				continue
 			}
 			br, ok := byName[live.Name]
@@ -445,16 +445,22 @@ func applyLinuxBridge(br *VMBridge) error {
 		}
 	}
 	if br.MTU >= 576 {
-		_ = exec.Command("ip", "link", "set", "dev", br.Name, "mtu", strconv.Itoa(br.MTU)).Run()
+		if out, err := exec.Command("ip", "link", "set", "dev", br.Name, "mtu", strconv.Itoa(br.MTU)).CombinedOutput(); err != nil {
+			return fmt.Errorf("set mtu on %s: %w (%s)", br.Name, err, strings.TrimSpace(string(out)))
+		}
 	}
 	if br.VLANFiltering {
-		_ = exec.Command("ip", "link", "set", "dev", br.Name, "type", "bridge", "vlan_filtering", "1").Run()
+		if out, err := exec.Command("ip", "link", "set", "dev", br.Name, "type", "bridge", "vlan_filtering", "1").CombinedOutput(); err != nil {
+			return fmt.Errorf("enable vlan_filtering on %s: %w (%s)", br.Name, err, strings.TrimSpace(string(out)))
+		}
 	}
 	if out, err := exec.Command("ip", "link", "set", "dev", br.Name, "up").CombinedOutput(); err != nil {
 		return fmt.Errorf("bring up bridge %s: %w (%s)", br.Name, err, strings.TrimSpace(string(out)))
 	}
 	if br.VLANFiltering {
-		_ = exec.Command("bridge", "vlan", "add", "vid", "1", "dev", br.Name, "self", "pvid", "untagged").Run()
+		if out, err := exec.Command("bridge", "vlan", "add", "vid", "1", "dev", br.Name, "self", "pvid", "untagged").CombinedOutput(); err != nil {
+			return fmt.Errorf("configure bridge self vlan on %s: %w (%s)", br.Name, err, strings.TrimSpace(string(out)))
+		}
 	}
 
 	for _, sl := range br.Slaves {
@@ -465,10 +471,16 @@ func applyLinuxBridge(br *VMBridge) error {
 		if out, err := exec.Command("ip", "link", "set", sl, "master", br.Name).CombinedOutput(); err != nil {
 			return fmt.Errorf("attach %s to %s: %w (%s)", sl, br.Name, err, strings.TrimSpace(string(out)))
 		}
-		_ = exec.Command("ip", "link", "set", sl, "up").Run()
+		if out, err := exec.Command("ip", "link", "set", sl, "up").CombinedOutput(); err != nil {
+			return fmt.Errorf("bring up slave %s: %w (%s)", sl, err, strings.TrimSpace(string(out)))
+		}
 		if br.VLANFiltering {
-			_ = exec.Command("bridge", "vlan", "add", "vid", "1", "dev", sl, "pvid", "untagged").Run()
-			_ = exec.Command("bridge", "vlan", "add", "vid", "2-4094", "dev", sl).Run()
+			if out, err := exec.Command("bridge", "vlan", "add", "vid", "1", "dev", sl, "pvid", "untagged").CombinedOutput(); err != nil {
+				return fmt.Errorf("configure vlan 1 on %s: %w (%s)", sl, err, strings.TrimSpace(string(out)))
+			}
+			if out, err := exec.Command("bridge", "vlan", "add", "vid", "2-4094", "dev", sl).CombinedOutput(); err != nil {
+				return fmt.Errorf("configure vlan trunk on %s: %w (%s)", sl, err, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	return nil
@@ -573,6 +585,17 @@ func isVirtualTapOrVethPort(name string) bool {
 		if strings.HasPrefix(lower, p) {
 			return true
 		}
+	}
+	return false
+}
+
+func isDockerManagedBridge(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "docker0" || strings.HasPrefix(lower, "docker") || strings.HasPrefix(lower, "veth") || strings.HasPrefix(lower, "virbr") {
+		return true
+	}
+	if strings.HasPrefix(lower, "br-") && len(lower) >= 15 {
+		return true
 	}
 	return false
 }

@@ -187,23 +187,46 @@ func (m *Manager) executeCreateSnapshot(ctx context.Context, opID, vmUUID, snapN
 			m.updateOperation(opID, "Saving live RAM state", 40, -1, -1, -1, -1, "")
 			stateRel = filepath.ToSlash(filepath.Join("snapshots", snapName, "ram.state"))
 			stateFile = filepath.Join(vmDir, stateRel)
-			if _, merr := rs.QMP.Execute(ctx, "migrate", map[string]any{
-				"uri": "exec:cat > " + stateFile,
-			}); merr != nil {
+			cleanState, cerr := ValidateVMFolderPath(stateFile)
+			if cerr != nil || !strings.HasPrefix(cleanState, filepath.Clean(vmDir)+string(filepath.Separator)) {
+				return VMSnapshotRecord{}, errors.New("invalid snapshot RAM state path")
+			}
+			// Adaptive timeout scaled by VM memory (minimum 2m, +30s per GiB up to 15m).
+			ramTimeout := 2*time.Minute + time.Duration(cfgCopy.Hardware.MemoryMB/1024)*30*time.Second
+			if ramTimeout > 15*time.Minute {
+				ramTimeout = 15 * time.Minute
+			}
+			migURI := fmt.Sprintf("exec:sh -c 'cat > \"$1\"' -- %s", cleanState)
+			if _, merr := rs.QMP.Execute(ctx, "migrate", map[string]any{"uri": migURI}); merr != nil {
+				_ = os.Remove(cleanState)
 				return VMSnapshotRecord{}, fmt.Errorf("live migrate RAM state: %w", merr)
 			}
-			for i := 0; i < 120; i++ {
+			deadline := time.Now().Add(ramTimeout)
+			migDone := false
+			for time.Now().Before(deadline) {
+				if ctx.Err() != nil {
+					_, _ = rs.QMP.Execute(context.Background(), "migrate_cancel", nil)
+					_ = os.Remove(cleanState)
+					return VMSnapshotRecord{}, ctx.Err()
+				}
 				stRaw, serr := rs.QMP.Execute(ctx, "query-migrate", nil)
 				if serr == nil {
 					stStr := string(stRaw)
 					if strings.Contains(stStr, `"completed"`) {
+						migDone = true
 						break
 					}
-					if strings.Contains(stStr, `"failed"`) {
+					if strings.Contains(stStr, `"failed"`) || strings.Contains(stStr, `"cancelled"`) {
+						_ = os.Remove(cleanState)
 						return VMSnapshotRecord{}, fmt.Errorf("live RAM state save failed: %s", stStr)
 					}
 				}
 				time.Sleep(150 * time.Millisecond)
+			}
+			if !migDone {
+				_, _ = rs.QMP.Execute(context.Background(), "migrate_cancel", nil)
+				_ = os.Remove(cleanState)
+				return VMSnapshotRecord{}, fmt.Errorf("live RAM state save timed out after %s", ramTimeout)
 			}
 		}
 		m.updateOperation(opID, "Snapshotting virtual disks", 70, -1, -1, -1, -1, "")
@@ -329,8 +352,20 @@ func (m *Manager) executeRollbackSnapshot(ctx context.Context, opID, vmUUID, sna
 	m.runMu.RUnlock()
 
 	if rs != nil {
-		_ = m.ShutdownVM(ctx, vmUUID, true, actor)
-		time.Sleep(500 * time.Millisecond)
+		if err := m.ShutdownVM(ctx, vmUUID, true, actor); err != nil {
+			return "", fmt.Errorf("stop VM before rollback: %w", err)
+		}
+		// Deterministically wait for QEMU runtime state to clear instead of fixed sleep.
+		waitDeadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			m.runMu.RLock()
+			curRS := m.running[vmUUID]
+			m.runMu.RUnlock()
+			if curRS == nil || curRS.Status == "stopped" {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	snapsDir := filepath.Join(vmDir, "snapshots", snap.Name)
 	for _, p := range diskPaths {
@@ -368,9 +403,18 @@ func (m *Manager) executeRollbackSnapshot(ctx context.Context, opID, vmUUID, sna
 		if !filepath.IsAbs(statePath) {
 			statePath = filepath.Join(vmDir, statePath)
 		}
-		if _, serr := os.Stat(statePath); serr == nil {
-			if serr := m.startVMInternal(ctx, vmUUID, "exec:cat "+statePath, actor); serr != nil {
-				return "", fmt.Errorf("restore live RAM state: %w", serr)
+		if cleanState, cerr := ValidateVMFolderPath(statePath); cerr == nil {
+			if _, serr := os.Stat(cleanState); serr == nil {
+				migURI := fmt.Sprintf("exec:sh -c 'cat \"$1\"' -- %s", cleanState)
+				if serr := m.startVMInternal(ctx, vmUUID, migURI, actor, true); serr != nil {
+					return "", fmt.Errorf("restore live RAM state: %w", serr)
+				}
+				if snap.Options.GuestAgent.Enabled {
+					go func() {
+						time.Sleep(1500 * time.Millisecond)
+						_ = QGASetTime(context.Background(), filepath.Join(m.vmRunDir(vmUUID), "qga.sock"))
+					}()
+				}
 			}
 		}
 	}
@@ -423,20 +467,40 @@ func (m *Manager) executeDeleteSnapshot(ctx context.Context, vmUUID, snapID, act
 			diskPaths[d.ID] = dp
 		}
 	}
-	cfg.Snapshots = append(cfg.Snapshots[:idx], cfg.Snapshots[idx+1:]...)
-	cfg.Generation++
-	vmsCopy := cloneVMsMap(m.vms)
-	curCopy := cloneVMConfig(cfg)
 	m.mu.Unlock()
 
 	for _, p := range diskPaths {
 		if snap.Backend == "qcow2" {
-			_ = exec.CommandContext(ctx, "qemu-img", "snapshot", "-d", snap.Name, p).Run()
+			if out, derr := exec.CommandContext(ctx, "qemu-img", "snapshot", "-d", snap.Name, p).CombinedOutput(); derr != nil && !strings.Contains(string(out), "does not exist") {
+				return "", fmt.Errorf("delete qcow2 snapshot %s: %w (%s)", snap.Name, derr, strings.TrimSpace(string(out)))
+			}
 		}
 	}
-	_ = os.RemoveAll(filepath.Join(vmDir, "snapshots", snap.Name))
-	_ = m.store.SaveVMs(vmsCopy)
-	_ = m.store.WriteFolderVMConfig(vmDir, curCopy)
+	if err := os.RemoveAll(filepath.Join(vmDir, "snapshots", snap.Name)); err != nil {
+		return "", fmt.Errorf("remove snapshot directory: %w", err)
+	}
+	var vmsCopy map[string]*VMConfig
+	var curCopy *VMConfig
+	m.mu.Lock()
+	if cur := m.vms[vmUUID]; cur != nil {
+		newList := make([]VMSnapshotRecord, 0, len(cur.Snapshots))
+		for _, s := range cur.Snapshots {
+			if s.ID != snap.ID && s.Name != snap.Name {
+				newList = append(newList, s)
+			}
+		}
+		cur.Snapshots = newList
+		cur.Generation++
+		vmsCopy = cloneVMsMap(m.vms)
+		curCopy = cloneVMConfig(cur)
+	}
+	m.mu.Unlock()
+	if vmsCopy != nil {
+		_ = m.store.SaveVMs(vmsCopy)
+	}
+	if curCopy != nil && vmDir != "" {
+		_ = m.store.WriteFolderVMConfig(vmDir, curCopy)
+	}
 	m.appendLog("Information", actor, vmUUID, fmt.Sprintf("Deleted snapshot %q on %q.", snap.Name, vmName))
 	return fmt.Sprintf("Deleted snapshot %q", snap.Name), nil
 }

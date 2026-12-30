@@ -5,6 +5,7 @@ package storage
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -262,5 +263,103 @@ func TestFileManagerPermissionsPathTraversalUploadDownloadAndBackgroundTasks(t *
 	}
 	if qProps.QuotaBytes != 10<<20 || qProps.QuotaUsedBytes < 1<<20 || qProps.QuotaFreeBytes == 0 {
 		t.Fatalf("unexpected quota properties telemetry: %+v", qProps)
+	}
+}
+
+func TestFileManagerRemoteNFSScopes(t *testing.T) {
+	volMount := t.TempDir()
+	m, rt, _, _ := newTestSharedFolderManager(t, volMount)
+
+	_, err := rt.CreateUser(runtime.CreateUserRequest{
+		Username: "alice",
+		Password: "StrongVaultUser99!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminShareDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(adminShareDir, "secret.txt"), []byte("admin-only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allRODir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(allRODir, "public.txt"), []byte("read-only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vmmOnlyDir := t.TempDir()
+
+	remoteCfg := []map[string]any{
+		{
+			"id":          "rs-admin",
+			"name":        "AdminNFS",
+			"type":        "nfs",
+			"enabled":     true,
+			"scopes":      []string{"files"},
+			"file_access": "admin_rw",
+			"server":      "10.0.0.10",
+			"export":      "/export/admin",
+			"mount_path":  adminShareDir,
+		},
+		{
+			"id":          "rs-ro",
+			"name":        "PublicRO",
+			"type":        "nfs",
+			"enabled":     true,
+			"scopes":      []string{"files", "vmm"},
+			"file_access": "all_ro",
+			"server":      "10.0.0.10",
+			"export":      "/export/public",
+			"mount_path":  allRODir,
+		},
+		{
+			"id":         "rs-vmm",
+			"name":       "VMMOnlyNFS",
+			"type":       "nfs",
+			"enabled":    true,
+			"scopes":     []string{"vmm"},
+			"server":     "10.0.0.10",
+			"export":     "/export/vmm",
+			"mount_path": vmmOnlyDir,
+		},
+	}
+	raw, _ := json.Marshal(remoteCfg)
+	if err := rt.WriteVaultFile("remote-storage.json", raw); err != nil {
+		t.Fatal(err)
+	}
+
+	adminRoots, err := m.ListAccessibleRoots("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundAdmin, foundRO, foundVMM bool
+	for _, r := range adminRoots {
+		switch r.Name {
+		case "AdminNFS":
+			foundAdmin = r.Kind == RootKindRemote && r.Permission == runtime.FolderPermReadWrite
+		case "PublicRO":
+			foundRO = r.Kind == RootKindRemote && r.Permission == runtime.FolderPermReadOnly
+		case "VMMOnlyNFS":
+			foundVMM = true
+		}
+	}
+	if !foundAdmin || !foundRO || foundVMM {
+		t.Fatalf("unexpected admin remote roots: foundAdmin=%v foundRO=%v foundVMM=%v roots=%+v", foundAdmin, foundRO, foundVMM, adminRoots)
+	}
+
+	aliceRoots, err := m.ListAccessibleRoots("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range aliceRoots {
+		if r.Name == "AdminNFS" {
+			t.Fatalf("non-admin alice must not see admin_rw remote share")
+		}
+	}
+	_, entries, err := m.ListDirectory("alice", "/PublicRO", "")
+	if err != nil || len(entries) != 1 || entries[0].Name != "public.txt" {
+		t.Fatalf("expected alice to list PublicRO, got entries=%+v err=%v", entries, err)
+	}
+	if _, err := m.CreateDirectory("alice", "/PublicRO", "blocked"); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected read-only remote share to reject mkdir, got %v", err)
 	}
 }

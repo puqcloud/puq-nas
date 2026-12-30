@@ -31,6 +31,8 @@ const props = defineProps<{
   settings: VMSettings
   activeTaskCount: number
   refreshing?: boolean
+  loading?: boolean
+  telemetryError?: string
   isAdmin?: boolean
 }>()
 
@@ -42,6 +44,10 @@ const emit = defineEmits<{
   (e: 'open-tasks'): void
   (e: 'open-vm', vm: VMStatusView): void
 }>()
+
+const brokenDatastores = computed(() =>
+  props.datastores.filter((d) => d.status === 'crashed' || d.status === 'missing' || d.status === 'read_only'),
+)
 
 const cpuAlertPct = computed(() => Number(props.settings.cpu_alert_percent || 90))
 const memAlertPct = computed(() => Number(props.settings.mem_alert_percent || 90))
@@ -130,7 +136,7 @@ function formatUptime(sec?: number): string {
             </span>
           </div>
           <p class="text-xs" style="color: var(--puq-text-muted);">
-            {{ overview?.message || 'Loading hypervisor telemetry...' }}
+            {{ telemetryError || overview?.message || (loading ? 'Loading hypervisor telemetry...' : 'Hypervisor telemetry ready.') }}
           </p>
           <div v-if="overview?.qemu_version || overview?.kernel_version" class="flex flex-wrap gap-3 text-[11px]" style="color: var(--puq-text-muted);">
             <span v-if="overview?.kernel_version" class="font-mono">Kernel {{ overview.kernel_version }}</span>
@@ -185,6 +191,24 @@ function formatUptime(sec?: number): string {
           <RefreshCw v-else class="h-3.5 w-3.5" />
         </button>
       </div>
+    </div>
+
+    <!-- Broken Storage Banner -->
+    <div
+      v-if="brokenDatastores.length > 0"
+      class="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs space-y-1.5"
+    >
+      <div class="flex items-center gap-2 font-semibold text-rose-400">
+        <AlertTriangle class="h-4 w-4 shrink-0" />
+        <span>Affected VM Storage {{ brokenDatastores.length === 1 ? 'Pool' : 'Pools' }} Crashed or Read-Only</span>
+      </div>
+      <ul class="space-y-1 text-[11px]" style="color: var(--puq-text-muted);">
+        <li v-for="ds in brokenDatastores" :key="ds.id">
+          <strong style="color: var(--puq-text);">{{ ds.name }}</strong>
+          <span class="uppercase font-mono text-rose-400 ml-1">({{ ds.status }})</span>
+          <span v-if="ds.status_reason"> — {{ ds.status_reason }}</span>
+        </li>
+      </ul>
     </div>
 
     <!-- 4 Key Metric Cards -->
@@ -307,39 +331,65 @@ function formatUptime(sec?: number): string {
         <div class="flex items-center justify-between">
           <h4 class="text-xs font-semibold flex items-center gap-2">
             <Play class="h-3.5 w-3.5 text-emerald-400" />
-            Active Virtual Machines
+            CPU &amp; Host Monitoring
           </h4>
           <button
             type="button"
             class="text-[11px] text-sky-400 hover:underline cursor-pointer"
             @click="emit('navigate', 'vms')"
           >
-            View all ({{ vms.length }})
+            Manage VMs ({{ vms.length }})
           </button>
         </div>
-        <div v-if="runningList.length === 0" class="rounded-xl border border-dashed p-5 text-center text-xs" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
-          No running virtual machines.
+        <div class="grid grid-cols-2 gap-2.5 text-xs">
+          <div class="rounded-xl border px-3 py-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">Host CPU Load</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold">{{ cpuPct.toFixed(1) }}%</div>
+            <div class="text-[10px] font-mono" style="color: var(--puq-text-muted);">
+              {{ overview?.host_cpu_cores || 0 }} Cores · {{ overview?.allocated_vcpus || 0 }} vCPU assigned
+            </div>
+          </div>
+          <div class="rounded-xl border px-3 py-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">Host Memory</div>
+            <div class="mt-0.5 font-mono text-sm font-semibold">{{ memPct.toFixed(1) }}%</div>
+            <div class="text-[10px] font-mono" style="color: var(--puq-text-muted);">
+              {{ formatBytes((overview?.host_mem_used_mb || 0) * 1024 * 1024) }} / {{ formatBytes((overview?.host_mem_total_mb || 0) * 1024 * 1024) }}
+            </div>
+          </div>
+          <div class="rounded-xl border px-3 py-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">Guest Disk I/O</div>
+            <div class="mt-0.5 font-mono text-xs font-semibold">
+              <span class="text-emerald-400">R {{ formatBps(overview?.vm_disk_rx_per_sec || 0) }}</span>
+              <span class="mx-1" style="color: var(--puq-text-muted);">·</span>
+              <span class="text-sky-400">W {{ formatBps(overview?.vm_disk_tx_per_sec || 0) }}</span>
+            </div>
+          </div>
+          <div class="rounded-xl border px-3 py-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">Guest Network I/O</div>
+            <div class="mt-0.5 font-mono text-xs font-semibold">
+              <span class="text-emerald-400">↓ {{ formatBps(overview?.vm_net_rx_per_sec || 0) }}</span>
+              <span class="mx-1" style="color: var(--puq-text-muted);">·</span>
+              <span class="text-sky-400">↑ {{ formatBps(overview?.vm_net_tx_per_sec || 0) }}</span>
+            </div>
+          </div>
         </div>
-        <div v-else class="space-y-2">
+        <div v-if="runningList.length > 0" class="space-y-1.5 pt-1">
+          <div class="text-[11px] font-medium" style="color: var(--puq-text-muted);">Top Active Consumers ({{ runningList.length }} running)</div>
           <div
-            v-for="vm in runningList"
+            v-for="vm in [...runningList].sort((a, b) => (b.host_cpu_percent || 0) - (a.host_cpu_percent || 0)).slice(0, 4)"
             :key="vm.config.uuid"
-            class="flex items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs cursor-pointer hover:border-[#0077e6]/50 transition"
+            class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] cursor-pointer hover:border-[#0077e6]/50 transition"
             style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);"
             @click="emit('open-vm', vm)"
           >
-            <div class="min-w-0">
-              <div class="font-semibold truncate">{{ vm.config.name }}</div>
-              <div class="text-[11px]" style="color: var(--puq-text-muted);">
-                {{ (vm.config.hardware.sockets || 1) * (vm.config.hardware.cores || 1) }} vCPU · {{ vm.config.hardware.memory_mb }} MiB
-                <span v-if="vm.guest_ips?.length" class="ml-1 font-mono text-sky-400">{{ vm.guest_ips[0] }}</span>
-              </div>
-            </div>
-            <div class="text-right font-mono text-[11px] shrink-0">
-              <div>CPU {{ (vm.host_cpu_percent || 0).toFixed(1) }}%</div>
-              <div style="color: var(--puq-text-muted);">RAM {{ formatBytes(vm.host_mem_bytes || 0) }}</div>
-            </div>
+            <span class="font-semibold truncate">{{ vm.config.name }}</span>
+            <span class="font-mono shrink-0" style="color: var(--puq-text-muted);">
+              CPU {{ (vm.host_cpu_percent || 0).toFixed(1) }}% · RAM {{ formatBytes(vm.host_mem_bytes || 0) }}
+            </span>
           </div>
+        </div>
+        <div v-else class="rounded-xl border border-dashed p-3 text-center text-xs" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
+          No active guest consumers.
         </div>
       </div>
 
@@ -377,11 +427,12 @@ function formatUptime(sec?: number): string {
                 <span class="rounded px-1.5 py-0.5 text-[10px] uppercase" style="background-color: var(--puq-bg-elevated); color: var(--puq-text-muted);">{{ formatNFSTypeLabel(ds) }}</span>
               </div>
               <span class="font-mono text-[11px]" style="color: var(--puq-text-muted);">
-                <template v-if="ds.type === 'pbs'">PBS</template>
-                <template v-else>{{ formatBytes(ds.used_bytes || 0) }} / {{ formatBytes(ds.total_bytes || 0) }}</template>
+                <template v-if="(ds.total_bytes || 0) > 0">{{ formatBytes(ds.used_bytes || 0) }} / {{ formatBytes(ds.total_bytes || 0) }}</template>
+                <template v-else-if="ds.type === 'pbs'">PBS</template>
+                <template v-else>0 B / 0 B</template>
               </span>
             </div>
-            <div v-if="ds.type !== 'pbs' && (ds.total_bytes || 0) > 0" class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-elevated);">
+            <div v-if="(ds.total_bytes || 0) > 0" class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-elevated);">
               <div
                 class="h-full bg-[#0077e6]"
                 :style="{ width: `${Math.min(100, ((ds.used_bytes || 0) / ds.total_bytes) * 100)}%` }"

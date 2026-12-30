@@ -138,13 +138,24 @@ func (m *Manager) ensureCMLoaded() {
 	}
 	m.cmProjects = make(map[string]*CMProject)
 	m.cmVDisks = make(map[string]*CMQuotaVolume)
+	m.cmStorages = make(map[string]*CMStoragePool)
+	m.cmStorageSecrets = make(map[string]string)
+	m.cmBackupJobs = make(map[string]*CMBackupJob)
+	if m.cmDiskSem == nil {
+		m.cmDiskSem = make(chan struct{}, 2)
+	}
+	if m.cmCtlSem == nil {
+		m.cmCtlSem = make(chan struct{}, 4)
+	}
 	m.cmSettings = CMSettings{
-		DefaultLogDriver:  "json-file",
-		DefaultLogMaxSize: "50m",
-		DefaultLogMaxFile: "3",
-		TmpfsLimitMB:      256,
-		WarnThresholdPct:  85,
-		CritThresholdPct:  95,
+		DefaultLogDriver:        "json-file",
+		DefaultLogMaxSize:       "50m",
+		DefaultLogMaxFile:       "3",
+		TmpfsLimitMB:            256,
+		WarnThresholdPct:        85,
+		CritThresholdPct:        95,
+		MaxConcurrentMigrations: 2,
+		MaxConcurrentBackups:    2,
 	}
 	m.cmRegistries = []CMRegistry{
 		{
@@ -184,6 +195,8 @@ func (m *Manager) ensureCMLoaded() {
 		if raw, err := m.systemClient.ReadVaultFile(cmSettingsVaultFile); err == nil {
 			var st CMSettings
 			if json.Unmarshal(raw, &st) == nil && st.DefaultLogDriver != "" {
+				st.MaxConcurrentMigrations = normalizeCMConcurrency(st.MaxConcurrentMigrations)
+				st.MaxConcurrentBackups = normalizeCMConcurrency(st.MaxConcurrentBackups)
 				m.cmSettings = st
 			}
 		}
@@ -199,8 +212,62 @@ func (m *Manager) ensureCMLoaded() {
 				m.cmMigrateState = st
 			}
 		}
+		if raw, err := m.systemClient.ReadVaultFile(cmStoragesVaultFile); err == nil {
+			var list []CMStoragePool
+			if json.Unmarshal(raw, &list) == nil {
+				for i := range list {
+					st := list[i]
+					st.ContentTypes = normalizeCMContentTypes(st.Type, st.ContentTypes)
+					m.cmStorages[st.ID] = &st
+				}
+			}
+		}
+		if raw, err := m.systemClient.ReadVaultFile(cmStorageSecretsVaultFile); err == nil {
+			var secDoc struct {
+				PBSSecrets map[string]string `json:"pbs_secrets"`
+			}
+			if json.Unmarshal(raw, &secDoc) == nil && secDoc.PBSSecrets != nil {
+				m.cmStorageSecrets = secDoc.PBSSecrets
+			}
+		}
+		if raw, err := m.systemClient.ReadVaultFile(cmBackupJobsVaultFile); err == nil {
+			var jobsList []CMBackupJob
+			if json.Unmarshal(raw, &jobsList) == nil {
+				for i := range jobsList {
+					j := jobsList[i]
+					m.cmBackupJobs[j.ID] = &j
+				}
+			}
+		}
+		if raw, err := m.systemClient.ReadVaultFile(cmOperationsVaultFile); err == nil {
+			var opsList []CMOperation
+			if json.Unmarshal(raw, &opsList) == nil {
+				m.cmOpsMu.Lock()
+				if m.cmOps == nil {
+					m.cmOps = make(map[string]*cmOperationState)
+				}
+				for _, op := range opsList {
+					if op.ID == "" {
+						continue
+					}
+					if op.Status == "running" || op.Status == "queued" {
+						op.Status = "failed"
+						op.Phase = "Failed"
+						op.Error = "Operation interrupted by service restart"
+						op.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+					}
+					m.cmOps[op.ID] = &cmOperationState{
+						op:         op,
+						layersByID: make(map[string]CMLayerProgress),
+					}
+				}
+				m.cmOpsMu.Unlock()
+			}
+		}
 	}
 	m.cmLoaded = true
+	m.reconcileCMUUIDsAndPoolsLocked()
+	m.startCMBackupSchedulerOnce()
 }
 
 func (m *Manager) saveCMProjectsToVault() {
@@ -329,7 +396,10 @@ func ValidateUserProjectPath(rawPath string) (string, error) {
 	if _, after, ok := strings.Cut(clean, "/@homes/"); ok && strings.Trim(after, "/") != "" {
 		return clean, nil
 	}
-	return "", errors.New("path must reside inside @puq-docker-user, a shared folder (@shares/<name>), or user home (@homes/<user>)")
+	if strings.HasPrefix(clean, "/mnt/puq-remote/") && strings.TrimPrefix(clean, "/mnt/puq-remote/") != "" {
+		return clean, nil
+	}
+	return "", errors.New("path must reside inside @puq-docker-user, a shared folder (@shares/<name>), user home (@homes/<user>), or remote storage pool (/mnt/puq-remote/<id>)")
 }
 
 func countProjectsByStatus(list []CMProject, status string) int {
@@ -349,8 +419,72 @@ func (m *Manager) ListUserProjects(ctx context.Context) []CMProject {
 	return m.buildUserProjectsFromContainers(containers)
 }
 
+func (m *Manager) checkCMProjectStorageOperationalLocked(cp CMProject, crashedVols map[string]bool) (broken, readOnly bool, reason string) {
+	volID := cp.VolumeID
+	if volID == "" {
+		volID = storage.ExtractManagedVolumeID(cp.Path)
+	}
+	if volID == "" && cp.StorageID != "" {
+		if pool := m.cmStorages[cp.StorageID]; pool != nil {
+			volID = pool.VolumeID
+			if volID == "" && pool.Path != "" {
+				volID = storage.ExtractManagedVolumeID(pool.Path)
+			}
+		}
+	}
+	if volID != "" {
+		if crashedVols[volID] {
+			return true, false, "Backing storage pool/volume is crashed"
+		}
+		st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+		if !st.Mounted {
+			return true, false, "Backing storage volume is crashed or unmounted"
+		}
+		if st.ReadOnly {
+			return true, true, "Backing storage volume is mounted read-only (I/O error)"
+		}
+	} else if cp.StorageID != "" {
+		if pool := m.cmStorages[cp.StorageID]; pool != nil && pool.Type == "nfs" && pool.Path != "" && !isMountPointActive(pool.Path) {
+			return true, false, "Backing NFS storage pool is offline"
+		}
+	}
+	return false, false, ""
+}
+
+func (m *Manager) checkCMProjectStorageOperational(ctx context.Context, cp CMProject) (broken, readOnly bool, reason string) {
+	crashedVols := map[string]bool{}
+	if locs, err := m.FetchStorageLocations(ctx); err == nil {
+		for _, v := range locs.Volumes {
+			if v.HealthStatus == "crashed" || v.HealthStatus == "broken" || v.HealthStatus == "missing" {
+				crashedVols[v.VolumeID] = true
+			}
+		}
+	}
+	m.cmMu.RLock()
+	defer m.cmMu.RUnlock()
+	return m.checkCMProjectStorageOperationalLocked(cp, crashedVols)
+}
+
 func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) []CMProject {
 	m.ensureCMLoaded()
+	crashedVols := map[string]bool{}
+	if locs, err := m.FetchStorageLocations(context.Background()); err == nil {
+		for _, v := range locs.Volumes {
+			if v.HealthStatus == "crashed" || v.HealthStatus == "broken" || v.HealthStatus == "missing" {
+				crashedVols[v.VolumeID] = true
+			}
+		}
+	}
+	m.cmOpsMu.RLock()
+	restoringIDs := make(map[string]bool)
+	for _, st := range m.cmOps {
+		snap := st.snapshot()
+		if (snap.Status == "running" || snap.Status == "queued") && snap.Kind == "project_restore" && snap.ProjectID != "" {
+			restoringIDs[snap.ProjectID] = true
+		}
+	}
+	m.cmOpsMu.RUnlock()
+
 	m.cmMu.RLock()
 	out := make([]CMProject, 0, len(m.cmProjects))
 	var clearedIDs []string
@@ -372,6 +506,8 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 		cp.RunningCount = runCnt
 		cp.TotalCount = totCnt
 		switch {
+		case restoringIDs[cp.ID] || p.Status == "restoring":
+			cp.Status = "restoring"
 		case totCnt == 0:
 			cp.Status = "stopped"
 		case runCnt == totCnt:
@@ -384,6 +520,19 @@ func (m *Manager) buildUserProjectsFromContainers(containers []CMContainerRow) [
 			cp.Status = "partial"
 		default:
 			cp.Status = "stopped"
+		}
+		if broken, ro, reason := m.checkCMProjectStorageOperationalLocked(cp, crashedVols); broken {
+			cp.StorageBroken = true
+			cp.StorageReadOnly = ro
+			if ro {
+				cp.StorageStatus = "read_only"
+			} else if cp.StorageID != "" && m.cmStorages[cp.StorageID] != nil && m.cmStorages[cp.StorageID].Type == "nfs" {
+				cp.StorageStatus = "offline"
+			} else {
+				cp.StorageStatus = "crashed"
+			}
+			cp.StorageError = reason
+			cp.Status = "storage_error"
 		}
 		out = append(out, cp)
 	}
@@ -441,6 +590,7 @@ func (m *Manager) GetUserProjectWithStats(ctx context.Context, id string, withSt
 			projC = append(projC, c)
 		}
 	}
+	m.applyMetaToVisual(proj.Path, &visual)
 	return CMProjectDetail{
 		Project:     proj,
 		ComposeYAML: string(rawYAML),
@@ -453,9 +603,10 @@ func (m *Manager) GetUserProjectWithStats(ctx context.Context, id string, withSt
 // CreateUserProjectRequest configures creating or importing a Compose project.
 type CreateUserProjectRequest struct {
 	Name           string         `json:"name"`
+	StorageID      string         `json:"storage_id,omitempty"`
 	VolumeID       string         `json:"volume_id,omitempty"`
 	CustomPath     string         `json:"custom_path,omitempty"`
-	PathMode       string         `json:"path_mode,omitempty"` // "default" | "share" | "existing"
+	PathMode       string         `json:"path_mode,omitempty"` // "default" | "pool" | "share" | "existing"
 	AutoCreateDirs bool           `json:"auto_create_dirs"`
 	ComposeYAML    string         `json:"compose_yaml,omitempty"`
 	EnvText        string         `json:"env_text,omitempty"`
@@ -480,6 +631,9 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 	m.cmMu.RUnlock()
 
 	var projDir string
+	projUUID := newUUIDv4()
+	storageID := strings.TrimSpace(req.StorageID)
+	storageName := ""
 	volID := strings.TrimSpace(req.VolumeID)
 	pathMode := strings.TrimSpace(req.PathMode)
 	if pathMode == "" {
@@ -489,27 +643,53 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 			pathMode = "default"
 		}
 	}
+	legacyPath := false
 
-	if pathMode == "default" {
-		if volID == "" {
-			m.mu.RLock()
-			volID = m.cfg.EngineVolumeID
-			m.mu.RUnlock()
+	if pathMode == "default" || pathMode == "pool" {
+		var pool CMStoragePool
+		var poolErr error
+		if storageID != "" {
+			pool, poolErr = m.resolveCMStoragePool(ctx, storageID, "projects")
+			if poolErr != nil {
+				return CMProjectDetail{}, poolErr
+			}
+		} else if volID == "" {
+			pool, poolErr = m.resolveDefaultCMStoragePool(ctx, "projects")
+		} else {
+			poolErr = errors.New("explicit volume_id requested")
 		}
-		mountPath, _, resolvedVolID, err := m.resolveStorageVolume(ctx, volID)
-		if err != nil {
-			return CMProjectDetail{}, err
+
+		if poolErr == nil && pool.Path != "" {
+			storageID = pool.ID
+			storageName = pool.Name
+			if pool.VolumeID != "" {
+				volID = pool.VolumeID
+			}
+			_ = ensureCMPoolLayout(pool.Path)
+			projDir = filepath.Join(pool.Path, "projects", projUUID)
+		} else {
+			if volID == "" {
+				m.mu.RLock()
+				volID = m.cfg.EngineVolumeID
+				m.mu.RUnlock()
+			}
+			mountPath, _, resolvedVolID, err := m.resolveStorageVolume(ctx, volID)
+			if err != nil {
+				return CMProjectDetail{}, err
+			}
+			volID = resolvedVolID
+			baseSubvol := filepath.Join(mountPath, "@puq-docker-user")
+			_ = os.MkdirAll(baseSubvol, 0o755)
+			projDir = filepath.Join(baseSubvol, name)
+			legacyPath = true
 		}
-		volID = resolvedVolID
-		baseSubvol := filepath.Join(mountPath, "@puq-docker-user")
-		_ = os.MkdirAll(baseSubvol, 0o755)
-		projDir = filepath.Join(baseSubvol, name)
 	} else {
 		validated, err := ValidateUserProjectPath(req.CustomPath)
 		if err != nil {
 			return CMProjectDetail{}, err
 		}
 		projDir = validated
+		legacyPath = true
 	}
 
 	composePath := filepath.Join(projDir, "compose.yaml")
@@ -620,17 +800,22 @@ func (m *Manager) CreateUserProject(ctx context.Context, req CreateUserProjectRe
 	now := time.Now().UTC().Format(time.RFC3339)
 	proj := CMProject{
 		ID:             randomCMID("prj"),
+		UUID:           projUUID,
 		Name:           name,
+		StorageID:      storageID,
+		StorageName:    storageName,
 		VolumeID:       volID,
 		Path:           projDir,
 		ComposeFile:    composePath,
 		EnvFile:        envPath,
 		PathMode:       pathMode,
+		LegacyPath:     legacyPath,
 		AutoCreateDirs: req.AutoCreateDirs,
 		Status:         "stopped",
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+	_ = writeCMProjectMetaFile(&proj, req.Visual)
 
 	m.cmMu.Lock()
 	m.cmProjects[proj.ID] = &proj
@@ -701,13 +886,19 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 	}
 
 	m.cmMu.Lock()
+	var savedProj *CMProject
 	if cur, exists := m.cmProjects[id]; exists {
 		if autoCreateDirs != nil {
 			cur.AutoCreateDirs = *autoCreateDirs
 		}
 		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		cp := *cur
+		savedProj = &cp
 	}
 	m.cmMu.Unlock()
+	if savedProj != nil {
+		_ = writeCMProjectMetaFile(savedProj, visual)
+	}
 	m.saveCMProjectsToVault()
 	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, proj.Name, "", "Updated Compose configuration for project %s", proj.Name)
@@ -716,28 +907,68 @@ func (m *Manager) UpdateUserProject(ctx context.Context, id string, composeYAML,
 
 // DeleteUserProject stops/removes containers and optionally deletes project files and selected quota disks.
 func (m *Manager) DeleteUserProject(ctx context.Context, id string, deleteFiles bool, deleteVDiskIDs []string, actor string) error {
+	_, err := m.DeleteUserProjectWithOptions(ctx, id, deleteFiles, deleteVDiskIDs, false, actor)
+	return err
+}
+
+// DeleteUserProjectWithOptions deletes a Compose project and optionally removes exclusively owned unused Docker images.
+func (m *Manager) DeleteUserProjectWithOptions(ctx context.Context, id string, deleteFiles bool, deleteVDiskIDs []string, removeImages bool, actor string) (string, error) {
+	return m.DeleteUserProjectWithProgress(ctx, id, deleteFiles, deleteVDiskIDs, removeImages, actor, nil)
+}
+
+// DeleteUserProjectWithProgress deletes a Compose project with live progress updates.
+func (m *Manager) DeleteUserProjectWithProgress(ctx context.Context, id string, deleteFiles bool, deleteVDiskIDs []string, removeImages bool, actor string, onProgress func(phase string, pct float64)) (string, error) {
 	m.ensureCMLoaded()
 	m.cmMu.RLock()
 	p, ok := m.cmProjects[id]
 	if !ok {
 		m.cmMu.RUnlock()
-		return os.ErrNotExist
+		return "", os.ErrNotExist
 	}
 	proj := *p
 	m.cmMu.RUnlock()
 
+	var preview CMDeletePreview
+	if removeImages {
+		preview, _ = m.GetProjectDeletePreview(ctx, id)
+	}
+
+	if onProgress != nil {
+		onProgress("Stopping project containers...", 15)
+	}
 	if m.engine != nil {
 		if _, err := os.Stat(proj.ComposeFile); err == nil {
-			_ = m.engine.ComposeDown(ctx, composeProjectName(proj.Name), proj.ComposeFile, false)
+			cCtx, cCancel := context.WithTimeout(ctx, 15*time.Second)
+			cerr := m.engine.ComposeDown(cCtx, composeProjectName(proj.Name), proj.ComposeFile, false)
+			cCancel()
+			if cerr != nil {
+				volID := proj.VolumeID
+				if volID == "" {
+					volID = storage.ExtractManagedVolumeID(proj.Path)
+				}
+				storageBroken := false
+				if volID != "" {
+					st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+					storageBroken = !st.Mounted || st.ReadOnly
+				}
+				if !storageBroken && !storage.IsFilesystemErrorIgnorableOnDelete(cerr) {
+					return "", fmt.Errorf("stop compose project %s: %w", proj.Name, cerr)
+				}
+			}
 		}
 	}
 
+	if onProgress != nil {
+		onProgress("Handling associated quota volumes...", 45)
+	}
 	delSet := make(map[string]struct{}, len(deleteVDiskIDs))
 	for _, vid := range deleteVDiskIDs {
 		vid = strings.TrimSpace(vid)
 		if vid != "" {
 			delSet[vid] = struct{}{}
-			_ = m.DeleteQuotaVolume(ctx, vid, actor)
+			if derr := m.DeleteQuotaVolume(ctx, vid, actor); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+				return "", fmt.Errorf("delete quota volume %s: %w", vid, derr)
+			}
 		}
 	}
 
@@ -757,6 +988,18 @@ func (m *Manager) DeleteUserProject(ctx context.Context, id string, deleteFiles 
 
 	for _, vid := range keptIDs {
 		if _, err := m.MoveQuotaVolume(ctx, vid, MoveQuotaVolumeRequest{ProjectName: "shared"}, actor); err != nil {
+			m.cmMu.RLock()
+			cur, exists := m.cmVDisks[vid]
+			imgPath := ""
+			if exists && cur != nil {
+				imgPath = cur.ImagePath
+			}
+			m.cmMu.RUnlock()
+			if deleteFiles && proj.Path != "" && imgPath != "" && strings.HasPrefix(filepath.Clean(imgPath), filepath.Clean(proj.Path)+string(filepath.Separator)) {
+				if _, statErr := os.Stat(imgPath); statErr == nil {
+					return "", fmt.Errorf("relocate kept quota volume %s before deleting project %s: %w", vid, proj.Name, err)
+				}
+			}
 			m.cmMu.Lock()
 			if cur, exists := m.cmVDisks[vid]; exists {
 				cur.ProjectName = "shared"
@@ -768,8 +1011,39 @@ func (m *Manager) DeleteUserProject(ctx context.Context, id string, deleteFiles 
 	}
 
 	if deleteFiles && proj.Path != "" {
-		if _, err := ValidateUserProjectPath(proj.Path); err == nil {
-			_ = os.RemoveAll(proj.Path)
+		if onProgress != nil {
+			onProgress("Deleting project files...", 75)
+		}
+		if cleanProjPath, err := ValidateUserProjectPath(proj.Path); err == nil {
+			prefix := filepath.Clean(cleanProjPath) + string(filepath.Separator)
+			m.cmMu.RLock()
+			for _, v := range m.cmVDisks {
+				if _, deleted := delSet[v.ID]; deleted {
+					continue
+				}
+				if strings.HasPrefix(filepath.Clean(v.ImagePath), prefix) {
+					m.cmMu.RUnlock()
+					return "", fmt.Errorf("refusing to delete %s: kept quota volume %s image %s still resides inside project folder", cleanProjPath, v.Name, v.ImagePath)
+				}
+			}
+			m.cmMu.RUnlock()
+			if rerr := os.RemoveAll(cleanProjPath); rerr != nil && !storage.IsFilesystemErrorIgnorableOnDelete(rerr) {
+				return "", fmt.Errorf("remove project directory %s: %w", cleanProjPath, rerr)
+			}
+		}
+	}
+
+	removedImgs := 0
+	var reclaimedBytes int64
+	if removeImages && m.engine != nil {
+		if onProgress != nil {
+			onProgress("Removing unused project images...", 90)
+		}
+		for _, im := range preview.RemovableImages {
+			if rerr := m.engine.RemoveImage(ctx, im.ID, false); rerr == nil {
+				removedImgs++
+				reclaimedBytes += im.SizeBytes
+			}
 		}
 	}
 
@@ -778,8 +1052,15 @@ func (m *Manager) DeleteUserProject(ctx context.Context, id string, deleteFiles 
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
 	m.InvalidateCMCaches()
-	m.appendCMLogScoped("INFO", actor, proj.Name, "", "Deleted Compose project %s (delete_files=%v, deleted_vdisks=%d)", proj.Name, deleteFiles, len(delSet))
-	return nil
+	if onProgress != nil {
+		onProgress("Project deleted.", 100)
+	}
+	summary := fmt.Sprintf("Deleted Compose project %s (delete_files=%v, deleted_vdisks=%d, removed_images=%d)", proj.Name, deleteFiles, len(delSet), removedImgs)
+	if removedImgs > 0 {
+		summary = fmt.Sprintf("Deleted %s and removed %d unused image(s) (%d MiB reclaimed).", proj.Name, removedImgs, reclaimedBytes/(1024*1024))
+	}
+	m.appendCMLogScoped("INFO", actor, proj.Name, "", "%s", summary)
+	return summary, nil
 }
 
 // projectComposeArgs builds the `docker compose` subcommand arguments for a project lifecycle action.
@@ -818,7 +1099,11 @@ func (m *Manager) RunProjectComposeAction(ctx context.Context, id, action, actor
 	proj := *p
 	m.cmMu.RUnlock()
 
-	if action == "up" || action == "start" || action == "restart" {
+	if action == "up" || action == "start" || action == "restart" || action == "pull" {
+		if broken, _, reason := m.checkCMProjectStorageOperational(ctx, proj); broken {
+			m.appendCMLogScoped("ERROR", actor, proj.Name, "", "Project %s compose %s blocked: %s", proj.Name, action, reason)
+			return errors.New(reason)
+		}
 		if qerr := m.EnsureProjectQuotaVolumesMounted(ctx, proj); qerr != nil {
 			m.appendCMLogScoped("ERROR", actor, proj.Name, "", "Project %s compose %s blocked: %s", proj.Name, action, qerr.Error())
 			return qerr
@@ -928,8 +1213,14 @@ func (m *Manager) autoCreateProjectBindDirs(ctx context.Context, proj CMProject,
 			if strings.HasPrefix(src, "/etc/") || strings.HasPrefix(src, "/usr/") || strings.HasPrefix(src, "/dev/") || strings.HasPrefix(src, "/mnt/puq-docker-vdisks/") {
 				continue
 			}
-			if !strings.Contains(src, "/@shares/") && !strings.Contains(src, "/@puq-docker-user/") {
+			if _, err := ValidateUserProjectPath(src); err != nil {
 				continue
+			}
+			if volID := storage.ExtractManagedVolumeID(src); volID != "" {
+				st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+				if !st.Mounted || st.ReadOnly {
+					continue
+				}
 			}
 			if _, statErr := os.Stat(src); os.IsNotExist(statErr) {
 				if mkErr := os.MkdirAll(src, 0o755); mkErr == nil && onLine != nil {
@@ -1890,28 +2181,89 @@ func (m *Manager) DeleteRegistry(id, actor string) error {
 func (m *Manager) SetActiveRegistry(id, actor string) error {
 	m.ensureCMLoaded()
 	m.cmMu.Lock()
-	found := false
+	found := id == ""
 	for i := range m.cmRegistries {
 		if m.cmRegistries[i].ID == id {
 			found = true
+			break
 		}
+	}
+	if !found {
+		m.cmMu.Unlock()
+		return os.ErrNotExist
+	}
+	for i := range m.cmRegistries {
 		m.cmRegistries[i].Active = (m.cmRegistries[i].ID == id)
 	}
 	m.cmMu.Unlock()
-	if !found {
-		return os.ErrNotExist
-	}
 	m.saveCMRegistriesToVault()
 	m.appendCMLog("INFO", actor, "Switched active registry to %s", id)
 	return nil
 }
 
-// SearchRegistry queries Docker Hub search API for images matching q.
+// SearchRegistry queries the active registry (or Docker Hub search API) for images matching q.
 func (m *Manager) SearchRegistry(ctx context.Context, query string) ([]CMRegistrySearchItem, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil, nil
 	}
+	m.ensureCMLoaded()
+	m.cmMu.RLock()
+	var activeReg *CMRegistry
+	for i := range m.cmRegistries {
+		if m.cmRegistries[i].Active {
+			cp := m.cmRegistries[i]
+			activeReg = &cp
+			break
+		}
+	}
+	m.cmMu.RUnlock()
+
+	if activeReg != nil && activeReg.URL != "" && !strings.Contains(strings.ToLower(activeReg.URL), "docker.io") {
+		base := strings.TrimRight(activeReg.URL, "/")
+		if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			base = "https://" + base
+		}
+		endpoint := base + "/v2/_catalog?n=100"
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		if activeReg.Username != "" {
+			req.SetBasicAuth(activeReg.Username, activeReg.Password)
+		}
+		client := &http.Client{Timeout: 12 * time.Second}
+		res, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = res.Body.Close() }()
+		raw, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode >= 400 {
+			return nil, fmt.Errorf("registry catalog returned HTTP %d", res.StatusCode)
+		}
+		var cat struct {
+			Repositories []string `json:"repositories"`
+		}
+		if err := json.Unmarshal(raw, &cat); err != nil {
+			return nil, err
+		}
+		ql := strings.ToLower(q)
+		var out []CMRegistrySearchItem
+		for _, repo := range cat.Repositories {
+			if strings.Contains(strings.ToLower(repo), ql) {
+				out = append(out, CMRegistrySearchItem{
+					Name:        repo,
+					Description: "Repository from " + activeReg.Name,
+				})
+			}
+		}
+		return out, nil
+	}
+
 	endpoint := "https://index.docker.io/v1/search?q=" + url.QueryEscape(q) + "&n=25"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -2011,6 +2363,10 @@ func (m *Manager) ListUserNetworks(ctx context.Context) ([]CMNetworkRow, error) 
 		if v, ok := n.Options["com.docker.network.bridge.enable_ip_masquerade"]; ok && v == "false" {
 			masq = false
 		}
+		hostBindIPv4 := strings.TrimSpace(n.Options["com.docker.network.bridge.host_binding_ipv4"])
+		if hostBindIPv4 == "" {
+			hostBindIPv4 = strings.TrimSpace(n.Labels["io.puqnas.network.host_ip"])
+		}
 		out = append(out, CMNetworkRow{
 			ID:                 n.ID,
 			ShortID:            n.ID[:min(12, len(n.ID))],
@@ -2023,14 +2379,87 @@ func (m *Manager) ListUserNetworks(ctx context.Context) ([]CMNetworkRow, error) 
 			Subnet:             subnet,
 			Gateway:            gw,
 			IPRange:            ipr,
+			ParentInterface:    n.Options["parent"],
+			HostInterface:      n.Labels["io.puqnas.network.host_interface"],
+			HostBindingIPv4:    hostBindIPv4,
+			BridgeName:         n.Options["com.docker.network.bridge.name"],
 			Containers:         cnames,
 			AttachedContainers: attached,
-			System:             n.Name == "bridge" || n.Name == "host" || n.Name == "none",
+			System:             n.Name == "bridge" || n.Name == "host" || n.Name == "none" || n.Name == "ingress",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name
 	})
+	return out, nil
+}
+
+// CMHostInterface represents an eligible host NIC, bond, or host bridge for Docker network binding.
+type CMHostInterface struct {
+	Name   string   `json:"name"`
+	Kind   string   `json:"kind"` // "physical" | "bond" | "bridge"
+	State  string   `json:"state"`
+	IPv4   []string `json:"ipv4"`
+	IsUp   bool     `json:"is_up"`
+}
+
+func isDockerInternalInterfaceName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" || low == "lo" || low == "docker0" {
+		return true
+	}
+	if strings.HasPrefix(low, "veth") || strings.HasPrefix(low, "tap") || strings.HasPrefix(low, "vnet") || strings.HasPrefix(low, "virbr") {
+		return true
+	}
+	if strings.HasPrefix(low, "br-") && len(low) >= 15 {
+		return true
+	}
+	return false
+}
+
+// ListCMHostNetworkInterfaces enumerates host physical NICs, bonds, and host bridges (excluding Docker/VMM virtual interfaces).
+func (m *Manager) ListCMHostNetworkInterfaces() ([]CMHostInterface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CMHostInterface, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		if isDockerInternalInterfaceName(ifc.Name) {
+			continue
+		}
+		if ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		kind := "physical"
+		if strings.HasPrefix(ifc.Name, "bond") {
+			kind = "bond"
+		} else if strings.HasPrefix(ifc.Name, "br") {
+			kind = "bridge"
+		}
+		var ips []string
+		if addrs, aerr := ifc.Addrs(); aerr == nil {
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil {
+					if v4 := ipn.IP.To4(); v4 != nil {
+						ips = append(ips, v4.String())
+					}
+				}
+			}
+		}
+		state := "down"
+		if ifc.Flags&net.FlagUp != 0 {
+			state = "up"
+		}
+		out = append(out, CMHostInterface{
+			Name:  ifc.Name,
+			Kind:  kind,
+			State: state,
+			IPv4:  ips,
+			IsUp:  ifc.Flags&net.FlagUp != 0,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
 
@@ -2045,6 +2474,9 @@ type CreateUserNetworkRequest struct {
 	Internal          bool   `json:"internal"`
 	DisableMasquerade bool   `json:"disable_masquerade"`
 	ParentInterface   string `json:"parent_interface,omitempty"`
+	HostInterface     string `json:"host_interface,omitempty"`
+	HostBindingIPv4   string `json:"host_binding_ipv4,omitempty"`
+	BridgeName        string `json:"bridge_name,omitempty"`
 }
 
 // CreateUserNetwork creates a Docker network with puqnas.scope=user label.
@@ -2060,33 +2492,107 @@ func (m *Manager) CreateUserNetwork(ctx context.Context, req CreateUserNetworkRe
 	case "bridge", "host", "none", "ingress":
 		return "", errors.New("reserved network name cannot be used")
 	}
-	driver := strings.TrimSpace(req.Driver)
+	driver := strings.ToLower(strings.TrimSpace(req.Driver))
 	if driver == "" {
 		driver = "bridge"
 	}
+	if driver != "bridge" && driver != "macvlan" && driver != "ipvlan" {
+		return "", fmt.Errorf("unsupported network driver %q (allowed: bridge, macvlan, ipvlan)", driver)
+	}
+
 	opts := make(map[string]string)
-	if driver == "bridge" && req.DisableMasquerade {
-		opts["com.docker.network.bridge.enable_ip_masquerade"] = "false"
-	}
-	if (driver == "macvlan" || driver == "ipvlan") && strings.TrimSpace(req.ParentInterface) != "" {
-		opts["parent"] = strings.TrimSpace(req.ParentInterface)
-	}
-	var ipam *docker.NetworkIPAM
-	if strings.TrimSpace(req.Subnet) != "" {
-		if _, err := netip.ParsePrefix(strings.TrimSpace(req.Subnet)); err != nil {
-			return "", fmt.Errorf("invalid subnet CIDR %q", req.Subnet)
+	labels := map[string]string{"puqnas.scope": "user"}
+
+	hostIface := strings.TrimSpace(req.HostInterface)
+	hostBindIP := strings.TrimSpace(req.HostBindingIPv4)
+	if hostIface != "" {
+		if isDockerInternalInterfaceName(hostIface) {
+			return "", fmt.Errorf("host interface %q is a virtual/Docker interface and cannot be bound", hostIface)
 		}
-		if gw := strings.TrimSpace(req.Gateway); gw != "" {
-			if _, err := netip.ParseAddr(gw); err != nil {
-				return "", fmt.Errorf("invalid gateway IP %q", req.Gateway)
+		labels["io.puqnas.network.host_interface"] = hostIface
+		if hostBindIP == "" {
+			if ifcs, err := m.ListCMHostNetworkInterfaces(); err == nil {
+				for _, ifc := range ifcs {
+					if ifc.Name == hostIface && len(ifc.IPv4) > 0 {
+						hostBindIP = ifc.IPv4[0]
+						break
+					}
+				}
+			}
+		}
+	}
+	if hostBindIP != "" {
+		addr, err := netip.ParseAddr(hostBindIP)
+		if err != nil || !addr.Is4() {
+			return "", fmt.Errorf("invalid host_binding_ipv4 %q", hostBindIP)
+		}
+		labels["io.puqnas.network.host_ip"] = addr.String()
+	}
+
+	if driver == "bridge" {
+		if req.DisableMasquerade {
+			opts["com.docker.network.bridge.enable_ip_masquerade"] = "false"
+		}
+		if hostBindIP != "" {
+			opts["com.docker.network.bridge.host_binding_ipv4"] = hostBindIP
+		}
+		if bn := strings.TrimSpace(req.BridgeName); bn != "" {
+			if !isValidCMNetworkName(bn) || len(bn) > 15 {
+				return "", errors.New("bridge_name must be a valid interface name up to 15 characters")
+			}
+			opts["com.docker.network.bridge.name"] = bn
+		}
+	} else {
+		parent := strings.TrimSpace(req.ParentInterface)
+		if parent == "" {
+			parent = hostIface
+		}
+		if parent == "" {
+			return "", fmt.Errorf("parent_interface is required for %s networks", driver)
+		}
+		if isDockerInternalInterfaceName(parent) {
+			return "", fmt.Errorf("parent_interface %q cannot be a Docker or virtual interface", parent)
+		}
+		opts["parent"] = parent
+	}
+
+	subnetStr := strings.TrimSpace(req.Subnet)
+	gwStr := strings.TrimSpace(req.Gateway)
+	ipRangeStr := strings.TrimSpace(req.IPRange)
+	if subnetStr == "" && (gwStr != "" || ipRangeStr != "") {
+		return "", errors.New("subnet is required when gateway or ip_range is specified")
+	}
+
+	var ipam *docker.NetworkIPAM
+	if subnetStr != "" {
+		subPfx, err := netip.ParsePrefix(subnetStr)
+		if err != nil {
+			return "", fmt.Errorf("invalid subnet CIDR %q", subnetStr)
+		}
+		if ipRangeStr != "" {
+			rngPfx, rerr := netip.ParsePrefix(ipRangeStr)
+			if rerr != nil {
+				return "", fmt.Errorf("invalid ip_range CIDR %q", ipRangeStr)
+			}
+			if !subPfx.Contains(rngPfx.Addr()) {
+				return "", fmt.Errorf("ip_range %q must lie within subnet %q", ipRangeStr, subnetStr)
+			}
+		}
+		if gwStr != "" {
+			gwAddr, gerr := netip.ParseAddr(gwStr)
+			if gerr != nil {
+				return "", fmt.Errorf("invalid gateway IP %q", gwStr)
+			}
+			if !subPfx.Contains(gwAddr) {
+				return "", fmt.Errorf("gateway %q must belong to subnet %q", gwStr, subnetStr)
 			}
 		}
 		ipam = &docker.NetworkIPAM{
 			Driver: "default",
 			Config: []docker.NetworkIPAMConfig{{
-				Subnet:  strings.TrimSpace(req.Subnet),
-				IPRange: strings.TrimSpace(req.IPRange),
-				Gateway: strings.TrimSpace(req.Gateway),
+				Subnet:  subnetStr,
+				IPRange: ipRangeStr,
+				Gateway: gwStr,
 			}},
 		}
 	}
@@ -2097,7 +2603,7 @@ func (m *Manager) CreateUserNetwork(ctx context.Context, req CreateUserNetworkRe
 		EnableIPv6: req.EnableIPv6,
 		Attachable: true,
 		Options:    opts,
-		Labels:     map[string]string{"puqnas.scope": "user"},
+		Labels:     labels,
 		IPAM:       ipam,
 	})
 	if err != nil {
@@ -2119,8 +2625,9 @@ func (m *Manager) DeleteUserNetwork(ctx context.Context, idOrName, actor string)
 	if isAppScopedNetwork(netInfo.Name, netInfo.Labels) {
 		return errors.New("forbidden: network belongs to App Center")
 	}
-	if netInfo.Name == "bridge" || netInfo.Name == "host" || netInfo.Name == "none" {
-		return errors.New("default Docker networks cannot be deleted")
+	switch strings.ToLower(netInfo.Name) {
+	case "bridge", "host", "none", "ingress":
+		return errors.New("forbidden: default Docker system networks cannot be deleted")
 	}
 	if err := m.engine.RemoveNetwork(ctx, netInfo.ID); err != nil {
 		return err
@@ -2151,12 +2658,25 @@ func (m *Manager) ClearCMLogs(actor string) {
 	m.appendCMLog("INFO", actor, "Cleared Container Manager logs")
 }
 
+func normalizeCMConcurrency(v int) int {
+	if v <= 0 {
+		return 2
+	}
+	if v > 16 {
+		return 16
+	}
+	return v
+}
+
 // GetCMSettings returns global Container Manager defaults.
 func (m *Manager) GetCMSettings() CMSettings {
 	m.ensureCMLoaded()
 	m.cmMu.RLock()
 	defer m.cmMu.RUnlock()
-	return m.cmSettings
+	st := m.cmSettings
+	st.MaxConcurrentMigrations = normalizeCMConcurrency(st.MaxConcurrentMigrations)
+	st.MaxConcurrentBackups = normalizeCMConcurrency(st.MaxConcurrentBackups)
+	return st
 }
 
 // UpdateCMSettings updates global Container Manager defaults.
@@ -2177,9 +2697,12 @@ func (m *Manager) UpdateCMSettings(st CMSettings, actor string) CMSettings {
 	if st.CritThresholdPct <= 0 {
 		st.CritThresholdPct = 95
 	}
+	st.MaxConcurrentMigrations = normalizeCMConcurrency(st.MaxConcurrentMigrations)
+	st.MaxConcurrentBackups = normalizeCMConcurrency(st.MaxConcurrentBackups)
 	m.cmMu.Lock()
 	m.cmSettings = st
 	m.cmMu.Unlock()
+	m.notifyCMSlotCond()
 	m.saveCMSettingsToVault()
 	m.appendCMLog("INFO", actor, "Updated Container Manager global settings")
 	return st

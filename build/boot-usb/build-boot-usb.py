@@ -685,24 +685,38 @@ def main():
         udhcpc_script = os.path.join(initrd_root, "etc", "udhcpc.script")
         with open(udhcpc_script, "w", encoding="utf-8") as f:
             f.write("""#!/bin/sh
+IP="/sbin/ip"
+[ -x "$IP" ] || IP="ip"
 case "$1" in
   deconfig)
-    ip addr flush dev "$interface"
+    "$IP" link set dev "$interface" up 2>/dev/null || true
     ;;
   bound|renew)
-    ip addr flush dev "$interface"
-    ip addr add "${ip}/${subnet}" dev "$interface"
+    PREFIX="${mask:-$subnet}"
+    "$IP" -4 addr replace "${ip}/${PREFIX}" dev "$interface"
+    for old_cidr in $("$IP" -4 -o addr show dev "$interface" 2>/dev/null | awk '{print $4}'); do
+      old_ip="${old_cidr%%/*}"
+      if [ "$old_ip" != "$ip" ] || { [ -n "${mask:-}" ] && [ "$old_cidr" != "${ip}/${mask}" ]; }; then
+        "$IP" -4 addr del "$old_cidr" dev "$interface" 2>/dev/null || true
+      fi
+    done
     if [ -n "$router" ]; then
       for r in $router; do
-        ip route replace default via "$r" dev "$interface"
+        "$IP" route replace default via "$r" dev "$interface"
         break
       done
     fi
     if [ -n "$dns" ]; then
-      : > /etc/resolv.conf
+      TMP_RESOLV="/run/resolv.conf.${interface}.$$"
+      : > "$TMP_RESOLV"
       for d in $dns; do
-        echo "nameserver $d" >> /etc/resolv.conf
+        echo "nameserver $d" >> "$TMP_RESOLV"
       done
+      if [ "$(cat "$TMP_RESOLV" 2>/dev/null)" != "$(cat /etc/resolv.conf 2>/dev/null)" ]; then
+        mv -f "$TMP_RESOLV" /etc/resolv.conf
+      else
+        rm -f "$TMP_RESOLV"
+      fi
     fi
     if [ -n "${tzdbstr:-}" ]; then
       printf '%s\n' "$tzdbstr" > /run/dhcp_timezone

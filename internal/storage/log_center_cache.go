@@ -317,15 +317,32 @@ func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
 		return discovered[i].modTime.After(discovered[j].modTime)
 	})
 
-	sourceSet := make(map[string]struct{}, len(discovered))
+	sourceSet := make(map[string]LogSourceMeta, len(discovered))
 	for _, df := range discovered {
-		sourceSet[df.info.Source] = struct{}{}
+		if _, exists := sourceSet[df.info.Source]; !exists {
+			sourceSet[df.info.Source] = classifyLogSourceMeta(df.info.Category, df.info.Source)
+		}
 	}
 	sources := make([]string, 0, len(sourceSet))
+	sourceGroups := make([]LogSourceMeta, 0, len(sourceSet))
 	for s := range sourceSet {
 		sources = append(sources, s)
 	}
 	sort.Strings(sources)
+	for _, s := range sources {
+		sourceGroups = append(sourceGroups, sourceSet[s])
+	}
+
+	isMirrorVMFile := func(df discoveredLogFile) bool {
+		if srcFilter != "" {
+			return false
+		}
+		if df.info.Category != LogCategoryVMs {
+			return false
+		}
+		s := df.info.Source
+		return strings.HasPrefix(s, "vm-") && s != "vm-manager" && s != "vm-tasks"
+	}
 
 	matched := make([]LogCenterEntry, 0)
 	total := 0
@@ -333,10 +350,10 @@ func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
 	// Fast cached path: active files without substring search and within cached tail window.
 	if qLower == "" && !req.IncludeArchived && limit <= cachedTailMaxEntries {
 		for _, df := range discovered {
-			if df.info.Compressed {
+			if df.info.Compressed || isMirrorVMFile(df) {
 				continue
 			}
-			if catFilter != "" && df.info.Category != catFilter {
+			if !matchesLogCategory(catFilter, df.info.Category) {
 				continue
 			}
 			if srcFilter != "" && df.info.Source != srcFilter {
@@ -365,9 +382,10 @@ func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
 			matched = matched[:limit]
 		}
 		return LogQueryResponse{
-			Entries: matched,
-			Total:   total,
-			Sources: sources,
+			Entries:      matched,
+			Total:        total,
+			Sources:      sources,
+			SourceGroups: sourceGroups,
 		}, nil
 	}
 
@@ -376,7 +394,10 @@ func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
 		if df.info.Compressed && !req.IncludeArchived {
 			continue
 		}
-		if catFilter != "" && df.info.Category != catFilter {
+		if isMirrorVMFile(df) {
+			continue
+		}
+		if !matchesLogCategory(catFilter, df.info.Category) {
 			continue
 		}
 		if srcFilter != "" && df.info.Source != srcFilter {
@@ -398,10 +419,56 @@ func (m *Manager) QueryLogs(req LogQueryRequest) (LogQueryResponse, error) {
 	}
 
 	return LogQueryResponse{
-		Entries: matched,
-		Total:   total,
-		Sources: sources,
+		Entries:      matched,
+		Total:        total,
+		Sources:      sources,
+		SourceGroups: sourceGroups,
 	}, nil
+}
+
+func matchesLogCategory(catFilter, fileCat string) bool {
+	if catFilter == "" {
+		return true
+	}
+	if catFilter == LogCategoryServices {
+		return fileCat == LogCategoryServices || fileCat == LogCategorySystem || fileCat == LogCategoryStorage
+	}
+	return fileCat == catFilter
+}
+
+func classifyLogSourceMeta(category, source string) LogSourceMeta {
+	meta := LogSourceMeta{
+		Source:   source,
+		Category: category,
+		Group:    category,
+	}
+	switch category {
+	case LogCategoryVMs:
+		if source == "vm" || source == "puqnas-vm" || source == "vm-manager" || source == "vm-tasks" {
+			meta.Group = "vmm_core"
+		} else {
+			meta.Group = "vmm_guests"
+		}
+	case LogCategoryDocker:
+		if source == "container-manager" || source == "dockerd" || source == "containerd" {
+			meta.Group = "cm_core"
+		} else {
+			meta.Group = "cm_containers"
+		}
+	case LogCategoryApps:
+		if source == "apps" || source == "app-center" {
+			meta.Group = "apps_core"
+		} else {
+			meta.Group = "apps_packages"
+		}
+	case LogCategoryStorage:
+		meta.Group = "storage"
+	case LogCategoryAudit:
+		meta.Group = "audit"
+	default:
+		meta.Group = "system"
+	}
+	return meta
 }
 
 func querySingleLogFileFiltered(absPath, relPath, category, source string, compressed bool, minRank int, qLower string, maxKeep int) ([]LogCenterEntry, int, error) {

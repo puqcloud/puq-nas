@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -202,12 +203,23 @@ func (e *Engine) ScanNow(ctx context.Context) (Status, error) {
 		e.mu.Lock()
 		if trigErr != nil {
 			e.status.LastError = fmt.Sprintf("enqueue auto_replace: %v", trigErr)
+			log.Printf("[ERROR] storage monitor auto-replace enqueue failed: %v", trigErr)
 		} else {
 			e.status.LastJobID = jobID
 			e.status.LastTriggerAt = now.Format(time.RFC3339)
+			log.Printf("[WARN] storage monitor triggered auto-replace job %s (degraded pools=%v)", jobID, snap.DegradedPools)
 		}
 		snap = e.snapshotLocked()
 		e.mu.Unlock()
+	}
+
+	if prevHealth != snap.HealthStatus {
+		lvl := "INFO"
+		if snap.HealthStatus == "degraded" || snap.HealthStatus == "critical" || snap.HealthStatus == "crashed" {
+			lvl = "WARN"
+		}
+		log.Printf("[%s] storage health transition: %s -> %s (disks=%d degraded_pools=%v degraded_caches=%v)",
+			lvl, prevHealth, snap.HealthStatus, snap.DiskCount, snap.DegradedPools, snap.DegradedCaches)
 	}
 
 	if onEvent != nil && (prevHealth != snap.HealthStatus || shouldTrigger) {

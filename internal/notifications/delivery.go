@@ -361,16 +361,35 @@ func (s *Store) dispatchExternal(item Notification, levelLabel string) {
 	forceEmail := item.Metadata != nil && item.Metadata["notify_email"] == "true"
 	if !skipEmail && cfg.Email.SenderEnabled && strings.TrimSpace(cfg.Email.SMTPServer) != "" {
 		var rcpts []string
+		seen := map[string]bool{}
+		addRcpt := func(addr string) {
+			addr = strings.TrimSpace(addr)
+			if addr == "" || !strings.Contains(addr, "@") || seen[strings.ToLower(addr)] {
+				return
+			}
+			seen[strings.ToLower(addr)] = true
+			rcpts = append(rcpts, addr)
+		}
+		ruleMatched := false
 		for _, prof := range cfg.Email.Recipients {
 			if !prof.Enabled || strings.TrimSpace(prof.Email) == "" {
 				continue
 			}
 			if forceEmail {
-				rcpts = append(rcpts, prof.Email)
+				addRcpt(prof.Email)
+				ruleMatched = true
 				continue
 			}
 			if rule, ok := rulesByID[prof.RuleID]; ok && ruleMatchesEvent(rule, item.EventKey, levelLabel) {
-				rcpts = append(rcpts, prof.Email)
+				addRcpt(prof.Email)
+				ruleMatched = true
+			}
+		}
+		if item.Metadata != nil {
+			if extra := strings.TrimSpace(item.Metadata["extra_emails"]); extra != "" && (forceEmail || ruleMatched) {
+				for _, part := range strings.Split(extra, ",") {
+					addRcpt(part)
+				}
 			}
 		}
 		if len(rcpts) > 0 {

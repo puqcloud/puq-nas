@@ -8,10 +8,12 @@ import {
   CalendarClock,
   CheckCircle2,
   Cpu,
+  Database,
   Download,
   FileText,
   FolderOpen,
   HardDrive,
+  History,
   Info,
   Layers,
   Network,
@@ -26,11 +28,13 @@ import {
   SlidersHorizontal,
   Square,
   Terminal,
+  Trash2,
   Upload,
   Users,
   X,
 } from 'lucide-vue-next'
 import StorageLocationsPanel from '../components/StorageLocationsPanel.vue'
+import SystemCleanupPanel from '../components/SystemCleanupPanel.vue'
 import LogSettingsPanel from '../components/LogSettingsPanel.vue'
 import RegionalOptionsPanel from '../components/RegionalOptionsPanel.vue'
 import KernelTuningPanel from '../components/KernelTuningPanel.vue'
@@ -40,6 +44,7 @@ import FileServicesPanel from '../components/FileServicesPanel.vue'
 import TaskSchedulerPanel from '../components/TaskSchedulerPanel.vue'
 import UserGroupPanel from '../components/UserGroupPanel.vue'
 import NetworkPanel from '../components/NetworkPanel.vue'
+import RemoteStoragePanel from '../components/RemoteStoragePanel.vue'
 import SecurityPanel from '../components/SecurityPanel.vue'
 import NotificationSettingsPanel from '../components/NotificationSettingsPanel.vue'
 import TerminalSNMPPanel from '../components/TerminalSNMPPanel.vue'
@@ -49,6 +54,7 @@ import ABUpdateWorkflow from '../components/ABUpdateWorkflow.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import PuqLogo from '../components/PuqLogo.vue'
 import PuqLoader from '../components/PuqLoader.vue'
+import { useTaskStore } from '../desktop/useTaskStore'
 import { onServerEvent } from '../desktop/useEventStream'
 import type { AppId, BootUSBFlashProgress, DiskInfo, OnlineUpdateDownloadProgress, OnlineUpdateStatus, RuntimeState, StorageDiskView, StorageOverview, SystemInfo, TelemetrySnapshot } from '../desktop/types'
 
@@ -65,6 +71,8 @@ const emit = defineEmits<{
   (e: 'open-app', appId: AppId, section?: string): void
 }>()
 
+const sysTaskStore = useTaskStore('system')
+const activeSystemTaskCount = computed(() => sysTaskStore.activeTasks.value.length)
 const activeSection = ref(props.initialSection && props.initialSection !== 'overview' ? props.initialSection : 'info-center')
 const filterText = ref('')
 const infoTab = ref<'general' | 'network' | 'storage' | 'service'>('general')
@@ -324,12 +332,14 @@ const ITEMS: PanelItem[] = [
   { id: 'file-services', label: 'File Services', group: 'File Sharing', desc: 'SMB, NFS, FTP/FTPS & SFTP', live: true, icon: Share2 },
   { id: 'users', label: 'User & Group', group: 'File Sharing', desc: 'User Home service, local accounts & quotas', live: true, icon: Users },
   { id: 'network', label: 'Network', group: 'Connectivity', desc: 'Interfaces, Bond/Bridge, VLAN, DNS & static routes', live: true, icon: Network },
+  { id: 'remote-storage', label: 'Remote Storage', group: 'Connectivity', desc: 'External NFS mounts & Proxmox Backup Server (PBS) targets', live: true, icon: Database },
   { id: 'security', label: 'Security', group: 'Connectivity', desc: 'nftables firewall, Auto Block & TLS certificates', live: true, icon: Shield },
   { id: 'terminal', label: 'Terminal & SNMP', group: 'Connectivity', desc: 'SSH access policy & SNMP v1/v2c/v3 monitoring', live: true, icon: Terminal },
   { id: 'info-center', label: 'Info Center', group: 'System', desc: 'CPU, RAM, OS/Boot versions, NICs & services', live: true, icon: Info },
   { id: 'device-manager', label: 'Device Manager', group: 'System', desc: 'Hardware tree, kernel drivers, PCI/USB IDs & diagnostics', live: true, icon: Cpu },
   { id: 'drivers', label: 'Drivers', group: 'System', desc: 'GPU (NVIDIA, Intel, AMD, VirtIO) & firmware drivers with EULA and Docker CDI', live: true, icon: Layers },
   { id: 'storage-locations', label: 'Storage Locations', group: 'System', desc: 'Assign volumes for User Home, System Apps, Default Apps, Docker Engine, System Logs & Temporary Storage', live: true, icon: HardDrive },
+  { id: 'system-cleanup', label: 'Temp & Garbage Cleanup', group: 'System', desc: 'Scan, auto-clean, and manage leftover temporary, backup, archive, and staging files', live: true, icon: Trash2 },
   { id: 'logs', label: 'Logs & Rotation', group: 'System', desc: 'Log storage (@puq-logs), size/day limits, logrotate & remote Syslog', live: true, icon: FileText },
   { id: 'regional', label: 'Regional Options', group: 'System', desc: 'Timezone, NTP sync & date format', live: true, icon: ServerCog },
   { id: 'performance', label: 'Performance & Kernel', group: 'System', desc: 'Adaptive kernel profiles, NIC queues & KVM virtualization tuning', live: true, icon: Cpu },
@@ -988,6 +998,26 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </nav>
+
+      <div class="p-2 border-t border-slate-800">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+          @click="emit('open-app', 'system-tasks', 'system')"
+        >
+          <span class="flex items-center gap-2">
+            <PuqLoader v-if="activeSystemTaskCount > 0" variant="spinner" size="xs" />
+            <History v-else class="h-3.5 w-3.5 text-sky-400" />
+            <span>Task Queue</span>
+          </span>
+          <span
+            v-if="activeSystemTaskCount > 0"
+            class="rounded-full bg-[#0077e6] px-1.5 py-0.5 text-[10px] font-bold text-white"
+          >
+            {{ activeSystemTaskCount }}
+          </span>
+        </button>
+      </div>
     </aside>
 
     <!-- Main Content -->
@@ -1264,6 +1294,11 @@ onBeforeUnmount(() => {
       <!-- Network (TASK-009) -->
       <div v-else-if="activeSection === 'network'" class="flex-1 min-h-full flex flex-col">
         <NetworkPanel @refresh="emit('refresh')" />
+      </div>
+
+      <!-- Remote Storage -->
+      <div v-else-if="activeSection === 'remote-storage'" class="flex-1 min-h-full flex flex-col">
+        <RemoteStoragePanel />
       </div>
 
       <!-- Security (TASK-016) -->
@@ -1858,7 +1893,12 @@ onBeforeUnmount(() => {
 
       <!-- Storage Locations & Migrator -->
       <div v-else-if="activeSection === 'storage-locations'" class="flex-1 min-h-full flex flex-col">
-        <StorageLocationsPanel @open-users="selectSection('users')" />
+        <StorageLocationsPanel @open-users="selectSection('users')" @open-cleanup="selectSection('system-cleanup')" />
+      </div>
+
+      <!-- Temp & Garbage Cleanup -->
+      <div v-else-if="activeSection === 'system-cleanup'" class="flex-1 min-h-full flex flex-col">
+        <SystemCleanupPanel @open-task-monitor="emit('open-app', 'system-tasks', 'system')" />
       </div>
 
       <!-- Logs & Rotation -->

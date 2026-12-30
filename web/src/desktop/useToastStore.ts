@@ -6,7 +6,7 @@ export interface DesktopToast {
   id: string
   title?: string
   message: string
-  kind: 'success' | 'info' | 'warning'
+  kind: 'success' | 'info' | 'warning' | 'error'
   actionLabel?: string
   onAction?: () => void
   createdAt: number
@@ -24,7 +24,7 @@ export function pushToast(opts: {
   id?: string
   title?: string
   message: string
-  kind?: 'success' | 'info' | 'warning'
+  kind?: 'success' | 'info' | 'warning' | 'error'
   actionLabel?: string
   onAction?: () => void
   durationMs?: number

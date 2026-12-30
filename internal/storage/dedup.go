@@ -17,6 +17,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/supervisor"
 )
 
@@ -384,6 +385,19 @@ func (m *Manager) StartVolumeDedup(volID string) (VolumeDedupReport, error) {
 	m.dedupMu.Unlock()
 
 	m.emitChange("dedup_started", "info", "Btrfs data deduplication started on "+target.Name, rep.Note)
+	jobs.MirrorJob(jobs.Job{
+		ID:        "storage-dedup-" + volID,
+		Zone:      jobs.ZoneStorage,
+		Title:     "Data Deduplication (" + target.Name + ")",
+		Phase:     rep.Phase,
+		Type:      "storage_dedup",
+		Service:   "storage",
+		Target:    target.Name,
+		Status:    jobs.StatusRunning,
+		Progress:  0,
+		CreatedAt: rep.StartedAt,
+		StartedAt: rep.StartedAt,
+	})
 
 	go m.runVolumeDedupJob(ctx, target.VolumeRecord)
 	return cp, nil
@@ -435,6 +449,17 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 		if time.Since(lastEmit) >= 600*time.Millisecond {
 			lastEmit = time.Now()
 			m.emitChange("dedup_progress", "", "", "")
+			jobs.MirrorJob(jobs.Job{
+				ID:       "storage-dedup-" + vol.ID,
+				Zone:     jobs.ZoneStorage,
+				Title:    "Data Deduplication (" + vol.Name + ")",
+				Phase:    upd.Phase,
+				Type:     "storage_dedup",
+				Service:  "storage",
+				Target:   vol.Name,
+				Status:   jobs.StatusRunning,
+				Progress: upd.Percent,
+			})
 		}
 	}
 
@@ -481,6 +506,16 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 		m.recordVolumeOp(vol.ID, "dedup", "cancelled", startedAt, finishedAt, noteCopy,
 			fmt.Sprintf("%d/%d files scanned · %d duplicate extents", stats.FilesScanned, stats.FilesTotal, stats.DuplicateExtents), "")
 		m.emitChange("dedup_cancelled", "warning", "Data deduplication cancelled on "+vol.Name, noteCopy)
+		jobs.MirrorJob(jobs.Job{
+			ID:      "storage-dedup-" + vol.ID,
+			Zone:    jobs.ZoneStorage,
+			Title:   "Data Deduplication (" + vol.Name + ")",
+			Phase:   "Cancelled",
+			Type:    "storage_dedup",
+			Service: "storage",
+			Target:  vol.Name,
+			Status:  jobs.StatusCancelled,
+		})
 		return
 	case err != nil:
 		cur.State = "failed"
@@ -492,6 +527,17 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 		m.persistDedupRecords()
 		m.recordVolumeOp(vol.ID, "dedup", "failed", startedAt, finishedAt, "Deduplication failed", "", err.Error())
 		m.emitChange("dedup_failed", "error", "Data deduplication failed on "+vol.Name, noteCopy)
+		jobs.MirrorJob(jobs.Job{
+			ID:      "storage-dedup-" + vol.ID,
+			Zone:    jobs.ZoneStorage,
+			Title:   "Data Deduplication (" + vol.Name + ")",
+			Phase:   "Failed",
+			Type:    "storage_dedup",
+			Service: "storage",
+			Target:  vol.Name,
+			Status:  jobs.StatusFailed,
+			Error:   err.Error(),
+		})
 		return
 	default:
 		cur.State = "completed"
@@ -513,6 +559,17 @@ func (m *Manager) runVolumeDedupJob(ctx context.Context, vol VolumeRecord) {
 		m.persistDedupRecords()
 		m.recordVolumeOp(vol.ID, "dedup", "completed", startedAt, finishedAt, noteCopy, details, "")
 		m.emitChange("dedup_completed", "info", "Btrfs data deduplication completed on "+vol.Name, noteCopy)
+		jobs.MirrorJob(jobs.Job{
+			ID:       "storage-dedup-" + vol.ID,
+			Zone:     jobs.ZoneStorage,
+			Title:    "Data Deduplication (" + vol.Name + ")",
+			Phase:    noteCopy,
+			Type:     "storage_dedup",
+			Service:  "storage",
+			Target:   vol.Name,
+			Status:   jobs.StatusCompleted,
+			Progress: 100,
+		})
 	}
 }
 

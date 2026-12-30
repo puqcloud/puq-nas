@@ -102,6 +102,7 @@ type TunedParamResult struct {
 	Desired         string `json:"desired"`
 	Actual          string `json:"actual"`
 	Status          string `json:"status"` // "applied" | "verified" | "mismatch" | "skipped" | "error"
+	Source          string `json:"source,omitempty"`
 	Optional        bool   `json:"optional,omitempty"`
 	Note            string `json:"note,omitempty"`
 	OverwriteSource string `json:"overwrite_source,omitempty"`
@@ -161,10 +162,13 @@ type KernelTuningReport struct {
 	ConfiguredMode         string             `json:"configured_mode"`
 	DetectedProfile        string             `json:"detected_profile"`
 	Profile                string             `json:"profile"`
-	WritebackMode          string             `json:"writeback_mode"`
-	EffectiveWriteback     string             `json:"effective_writeback"`
-	DirtyBackgroundBytes   uint64             `json:"dirty_background_bytes"`
-	DirtyBytes             uint64             `json:"dirty_bytes"`
+	WritebackMode              string             `json:"writeback_mode"`
+	EffectiveWriteback         string             `json:"effective_writeback"`
+	WritebackSource            string             `json:"writeback_source,omitempty"`
+	DirtyBackgroundBytes       uint64             `json:"dirty_background_bytes"`
+	DirtyBytes                 uint64             `json:"dirty_bytes"`
+	ActualDirtyBackgroundBytes uint64             `json:"actual_dirty_background_bytes,omitempty"`
+	ActualDirtyBytes           uint64             `json:"actual_dirty_bytes,omitempty"`
 	MaxNICSpeedMbps        int                `json:"max_nic_speed_mbps,omitempty"`
 	NICOptimizationEnabled bool               `json:"nic_optimization_enabled"`
 	KVMOptimizationEnabled bool               `json:"kvm_optimization_enabled"`
@@ -665,7 +669,12 @@ func buildTuningSpecs(profile string, procSysDir string, wb resolvedWriteback) [
 		{category: "network", root: "proc", relPath: "net/ipv4/neigh/default/gc_thresh1", desired: "1024"},
 		{category: "network", root: "proc", relPath: "net/ipv4/neigh/default/gc_thresh2", desired: "4096"},
 		{category: "network", root: "proc", relPath: "net/ipv4/neigh/default/gc_thresh3", desired: "8192"},
+		{category: "network", root: "proc", relPath: "net/ipv4/conf/all/arp_ignore", desired: "1", optional: true},
+		{category: "network", root: "proc", relPath: "net/ipv4/conf/default/arp_ignore", desired: "1", optional: true},
+		{category: "network", root: "proc", relPath: "net/ipv4/conf/all/arp_announce", desired: "2", optional: true},
+		{category: "network", root: "proc", relPath: "net/ipv4/conf/default/arp_announce", desired: "2", optional: true},
 		{category: "network", root: "proc", relPath: "net/netfilter/nf_conntrack_max", desired: conntrackMax, optional: true},
+		{category: "network", root: "proc", relPath: "net/netfilter/nf_conntrack_tcp_be_liberal", desired: "1", optional: true},
 		{category: "network", root: "proc", relPath: "net/netfilter/nf_conntrack_tcp_timeout_established", desired: "86400", optional: true},
 		{category: "network", root: "proc", relPath: "net/netfilter/nf_conntrack_tcp_timeout_time_wait", desired: "30", optional: true},
 		{category: "network", root: "proc", relPath: "sunrpc/tcp_max_slot_table_entries", desired: "128", optional: true},
@@ -702,14 +711,24 @@ func runKernelTuning(opts TuningOptions, apply bool) KernelTuningReport {
 	nicEnabled := boolOptOrDefault(opts.EnableNICTuning, true)
 	kvmEnabled := boolOptOrDefault(opts.EnableKVMTuning, true)
 
+	wbSource := "manual"
+	if wb.configuredMode == WritebackAdaptive {
+		wbSource = "adaptive"
+	}
+	actualDirtyBg, _ := strconv.ParseUint(strings.TrimSpace(readTextFile(filepath.Join(opts.ProcSysDir, "vm/dirty_background_bytes"))), 10, 64)
+	actualDirtyMax, _ := strconv.ParseUint(strings.TrimSpace(readTextFile(filepath.Join(opts.ProcSysDir, "vm/dirty_bytes"))), 10, 64)
+
 	report := KernelTuningReport{
-		ConfiguredMode:         configuredMode,
-		DetectedProfile:        detectedProfile,
-		Profile:                profile,
-		WritebackMode:          wb.configuredMode,
-		EffectiveWriteback:     wb.effectiveMode,
-		DirtyBackgroundBytes:   wb.dirtyBgBytes,
-		DirtyBytes:             wb.dirtyMaxBytes,
+		ConfiguredMode:             configuredMode,
+		DetectedProfile:            detectedProfile,
+		Profile:                    profile,
+		WritebackMode:              wb.configuredMode,
+		EffectiveWriteback:         wb.effectiveMode,
+		WritebackSource:            wbSource,
+		DirtyBackgroundBytes:       wb.dirtyBgBytes,
+		DirtyBytes:                 wb.dirtyMaxBytes,
+		ActualDirtyBackgroundBytes: actualDirtyBg,
+		ActualDirtyBytes:           actualDirtyMax,
 		MaxNICSpeedMbps:        wb.maxNICSpeedMbps,
 		NICOptimizationEnabled: nicEnabled,
 		KVMOptimizationEnabled: kvmEnabled,
@@ -743,6 +762,13 @@ func runKernelTuning(opts TuningOptions, apply bool) KernelTuningReport {
 			Path:     fullPath,
 			Desired:  sp.desired,
 			Optional: sp.optional,
+		}
+		if strings.HasPrefix(sp.relPath, "vm/dirty_") {
+			if wb.configuredMode == WritebackAdaptive {
+				res.Source = "adaptive:" + wb.effectiveMode
+			} else {
+				res.Source = "manual:" + wb.effectiveMode
+			}
 		}
 
 		if _, err := os.Stat(fullPath); err != nil {

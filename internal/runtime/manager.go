@@ -123,8 +123,9 @@ type SystemState struct {
 
 // Manager coordinates Stage 1/2 unlock, auth sessions, encrypted swap, and A/B updates.
 type Manager struct {
-	mu      sync.Mutex
-	vaultMu sync.Mutex
+	mu            sync.Mutex
+	vaultMu       sync.Mutex
+	remoteWriteMu sync.Mutex
 
 	MD0Dir        string
 	VaultMountDir string
@@ -152,6 +153,7 @@ type Manager struct {
 	vaultCacheComplete      bool
 	vaultReadHook           func(relPath string) ([]byte, error)
 	vaultWriteHook          func(relPath string, data []byte) error
+	vaultWriteBatchHook     func(files map[string][]byte) error
 	masterKeyHook           func() (string, bool)
 	validateSessionHook     func(token string) (string, bool, bool)
 	validateSessionInfoHook func(token string) ValidatedSession
@@ -524,6 +526,25 @@ func (m *Manager) ReadVaultFile(relPath string) ([]byte, error) {
 	md0Dir, vaultDir, key, readHook, remote := m.MD0Dir, m.VaultMountDir, m.masterKey, m.vaultReadHook, m.remoteMode
 	m.mu.Unlock()
 
+	if readHook != nil {
+		data, err := readHook(cleanRel)
+		if err != nil {
+			return nil, err
+		}
+		if !remote {
+			m.mu.Lock()
+			if !m.locked {
+				if m.vaultCache == nil {
+					m.vaultCache = make(map[string][]byte)
+				}
+				m.vaultCache[cleanRel] = append([]byte(nil), data...)
+				delete(m.vaultMissing, cleanRel)
+			}
+			m.mu.Unlock()
+		}
+		return append([]byte(nil), data...), nil
+	}
+
 	m.vaultMu.Lock()
 	defer m.vaultMu.Unlock()
 
@@ -546,14 +567,9 @@ func (m *Manager) ReadVaultFile(relPath string) ([]byte, error) {
 	}
 	m.mu.Unlock()
 
-	var data []byte
-	if readHook != nil {
-		data, err = readHook(cleanRel)
-	} else {
-		data, err = readVaultBytesRO(md0Dir, vaultDir, key, cleanRel)
-	}
+	data, err := readVaultBytesRO(md0Dir, vaultDir, key, cleanRel)
 	if err != nil {
-		if readHook == nil && errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
 			m.mu.Lock()
 			if !m.locked && !m.remoteMode {
 				if m.vaultMissing == nil {
@@ -643,23 +659,30 @@ func (m *Manager) WriteVaultFiles(files map[string][]byte) error {
 	}
 
 	m.mu.Lock()
-	if (!m.remoteMode && m.locked) || (m.masterKey == "" && m.vaultWriteHook == nil) {
+	if (!m.remoteMode && m.locked) || (m.masterKey == "" && m.vaultWriteHook == nil && m.vaultWriteBatchHook == nil) {
 		m.mu.Unlock()
 		return errors.New("system is locked")
 	}
-	md0Dir, vaultDir, key, writeHook := m.MD0Dir, m.VaultMountDir, m.masterKey, m.vaultWriteHook
+	md0Dir, vaultDir, key, writeHook, writeBatchHook := m.MD0Dir, m.VaultMountDir, m.masterKey, m.vaultWriteHook, m.vaultWriteBatchHook
 	m.mu.Unlock()
 
-	m.vaultMu.Lock()
-	defer m.vaultMu.Unlock()
-
-	if writeHook != nil {
-		for cleanRel, data := range cleanFiles {
-			if err := writeHook(cleanRel, data); err != nil {
+	if writeBatchHook != nil || writeHook != nil {
+		m.remoteWriteMu.Lock()
+		defer m.remoteWriteMu.Unlock()
+		if writeBatchHook != nil {
+			if err := writeBatchHook(cleanFiles); err != nil {
 				return err
+			}
+		} else {
+			for cleanRel, data := range cleanFiles {
+				if err := writeHook(cleanRel, data); err != nil {
+					return err
+				}
 			}
 		}
 	} else {
+		m.vaultMu.Lock()
+		defer m.vaultMu.Unlock()
 		m.mu.Lock()
 		dirtyFiles := make(map[string][]byte, len(cleanFiles))
 		for cleanRel, data := range cleanFiles {

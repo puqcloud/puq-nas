@@ -16,10 +16,12 @@ import (
 	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
-// CloneVMRequest configures full virtual machine cloning (stopped or running).
+// CloneVMRequest configures full or linked virtual machine cloning (stopped or running).
 type CloneVMRequest struct {
 	Name            string `json:"name"`
 	TargetStorageID string `json:"target_storage_id,omitempty"`
+	Mode            string `json:"mode,omitempty"`        // "" / "full" | "linked"
+	PoolID          string `json:"pool_id,omitempty"`
 	DiskFormat      string `json:"disk_format,omitempty"` // "" / "same" | "qcow2" | "raw"
 	RegenerateMACs  *bool  `json:"regenerate_macs,omitempty"`
 	StartAfter      bool   `json:"start_after,omitempty"`
@@ -80,11 +82,34 @@ func (m *Manager) prepareCloneValidation(vmUUID string, req *CloneVMRequest) (st
 	if reqFmt != "" && reqFmt != "same" && reqFmt != "qcow2" && reqFmt != "raw" {
 		return "", "", fmt.Errorf("unsupported disk_format %q (expected same, qcow2, or raw)", req.DiskFormat)
 	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "" && mode != "full" && mode != "linked" {
+		return "", "", fmt.Errorf("unsupported clone mode %q (expected full or linked)", req.Mode)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	src, ok := m.vms[vmUUID]
 	if !ok || src == nil {
 		return "", "", fmt.Errorf("VM %s not found", vmUUID)
+	}
+	if mode == "linked" {
+		if !src.Template {
+			return "", "", errors.New("linked clone requires the source VM to be converted to a Template first")
+		}
+		for _, d := range src.Hardware.Disks {
+			if strings.ToLower(strings.TrimSpace(d.Format)) == "raw" {
+				return "", "", fmt.Errorf("linked clone requires qcow2 disks (disk %s is raw)", d.ID)
+			}
+		}
+	}
+	poolID := strings.TrimSpace(req.PoolID)
+	if poolID == "" {
+		poolID = src.PoolID
+	}
+	if poolID != "" {
+		if err := m.validatePoolQuotaLocked(poolID, "", 1, max(1, src.Hardware.Sockets)*max(1, src.Hardware.Cores), src.Hardware.MemoryMB, totalVMDiskBytes(src)); err != nil {
+			return "", "", err
+		}
 	}
 	if err := m.checkVMEditAllowedLocked(src); err != nil {
 		return "", "", err
@@ -193,6 +218,15 @@ func (m *Manager) executeCloneVM(ctx context.Context, opID, srcUUID string, req 
 	cloneCfg.UUID = ""
 	cloneCfg.Name = newName
 	cloneCfg.Template = false
+	isLinked := strings.EqualFold(strings.TrimSpace(req.Mode), "linked")
+	if isLinked {
+		cloneCfg.TemplateParentUUID = srcUUID
+	} else {
+		cloneCfg.TemplateParentUUID = ""
+	}
+	if strings.TrimSpace(req.PoolID) != "" {
+		cloneCfg.PoolID = strings.TrimSpace(req.PoolID)
+	}
 	cloneCfg.Snapshots = nil
 	cloneCfg.VMDirRel = ""
 	cloneCfg.StorageID = targetSID
@@ -266,7 +300,10 @@ func (m *Manager) executeCloneVM(ctx context.Context, opID, srcUUID string, req 
 	if srcDir != "" && newVMDir != "" {
 		efiSrc := filepath.Join(srcDir, "efivars.fd")
 		if fi, serr := os.Stat(efiSrc); serr == nil && !fi.IsDir() {
-			_ = copyFileRegular(efiSrc, filepath.Join(newVMDir, "efivars.fd"))
+			if cerr := copyFileRegular(efiSrc, filepath.Join(newVMDir, "efivars.fd")); cerr != nil {
+				_ = os.RemoveAll(newVMDir)
+				return nil, fmt.Errorf("copy efivars.fd: %w", cerr)
+			}
 		}
 		_ = copyTPMStateDir(filepath.Join(srcDir, "tpm"), filepath.Join(newVMDir, "tpm"))
 	}
@@ -319,7 +356,14 @@ func (m *Manager) executeCloneVM(ctx context.Context, opID, srcUUID string, req 
 		m.runMu.RUnlock()
 
 		var cloneErr error
-		if rs != nil && rs.QMP != nil {
+		if isLinked {
+			outFmt = "qcow2"
+			cmd := exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", srcPath, dstPath)
+			if out, cerr := cmd.CombinedOutput(); cerr != nil {
+				cloneErr = fmt.Errorf("linked clone disk %s: %w (%s)", d.ID, cerr, strings.TrimSpace(string(out)))
+			}
+			d.ReadOnly = false
+		} else if rs != nil && rs.QMP != nil {
 			cloneErr = m.cloneRunningDiskViaQMP(ctx, opID, rs, d.ID, dstPath, outFmt, srcPath, basePct, 80.0/float64(max(1, totalDisks)))
 		} else if outFmt == srcFmt && sameStorage && srcBtrfs && targetBtrfs {
 			if out, cerr := exec.CommandContext(ctx, "cp", "--reflink=auto", "-f", srcPath, dstPath).CombinedOutput(); cerr != nil {
@@ -367,7 +411,9 @@ func (m *Manager) executeCloneVM(ctx context.Context, opID, srcUUID string, req 
 	}
 
 	if req.StartAfter {
-		_ = m.StartVM(ctx, outCfg.UUID, actor)
+		if serr := m.StartVM(ctx, outCfg.UUID, actor); serr != nil {
+			m.appendLog("Warning", actor, outCfg.UUID, fmt.Sprintf("Cloned VM %q created, but auto-start failed: %v", outCfg.Name, serr))
+		}
 	}
 	m.appendLog("Information", actor, outCfg.UUID, fmt.Sprintf("Cloned VM %q from %q.", outCfg.Name, srcName))
 	return outCfg, nil
@@ -433,10 +479,14 @@ func (m *Manager) cloneRunningDiskViaQMP(
 				}
 			}
 			if match == nil {
-				if st, serr := os.Stat(dstPath); serr == nil && st.Size() >= 0 {
-					return nil
+				st, serr := os.Stat(dstPath)
+				if serr != nil || st.Size() <= 0 {
+					return errors.New("live disk clone job produced missing or empty image")
 				}
-				return errors.New("live disk clone job disappeared unexpectedly")
+				if out, chkErr := exec.CommandContext(ctx, "qemu-img", "check", "-f", outFmt, dstPath).CombinedOutput(); chkErr != nil {
+					return fmt.Errorf("cloned disk %s failed integrity check: %w (%s)", diskID, chkErr, strings.TrimSpace(string(out)))
+				}
+				return nil
 			}
 			if match.Len > 0 && opID != "" {
 				pct := basePct + (float64(match.Offset)/float64(match.Len))*spanPct

@@ -29,6 +29,7 @@ const (
 
 	LogCategoryServices = "services"
 	LogCategorySystem   = "system"
+	LogCategoryStorage  = "storage"
 	LogCategoryAudit    = "audit"
 	LogCategoryApps     = "apps"
 	LogCategoryDocker   = "docker"
@@ -52,6 +53,7 @@ type SyslogConfig struct {
 type LogCategoryToggles struct {
 	Services bool `json:"services"`
 	System   bool `json:"system"`
+	Storage  bool `json:"storage"`
 	Audit    bool `json:"audit"`
 	Apps     bool `json:"apps"`
 	Docker   bool `json:"docker"`
@@ -138,11 +140,20 @@ type LogQueryRequest struct {
 	Limit           int
 }
 
+// LogSourceMeta classifies a log source into a UI group for collapsible aggregation.
+type LogSourceMeta struct {
+	Source   string `json:"source"`
+	Category string `json:"category"`
+	Group    string `json:"group"`
+	Label    string `json:"label,omitempty"`
+}
+
 // LogQueryResponse holds matched log entries and total match count.
 type LogQueryResponse struct {
-	Entries []LogCenterEntry `json:"entries"`
-	Total   int              `json:"total"`
-	Sources []string         `json:"sources"`
+	Entries      []LogCenterEntry `json:"entries"`
+	Total        int              `json:"total"`
+	Sources      []string         `json:"sources"`
+	SourceGroups []LogSourceMeta  `json:"source_groups,omitempty"`
 }
 
 // LogRotateResult reports files rotated, compressed, or deleted during a rotation/pruning pass.
@@ -168,6 +179,7 @@ func defaultLogSettings() LogSettings {
 		Categories: LogCategoryToggles{
 			Services: true,
 			System:   true,
+			Storage:  true,
 			Audit:    true,
 			Apps:     true,
 			Docker:   true,
@@ -457,6 +469,36 @@ func (m *Manager) AppendAuditLog(actor, action, detail string) {
 	m.invalidateLogDiscoveryOnly()
 }
 
+// AppendStorageLog writes a structured storage or file-service operational log line.
+func (m *Manager) AppendStorageLog(level, source, format string, args ...any) {
+	settings := m.GetLogSettings()
+	if !settings.Categories.Storage {
+		return
+	}
+	configured, _, _, baseDir, _ := m.resolveLogStorageBase()
+	targetDir := baseDir
+	if configured {
+		targetDir = filepath.Join(baseDir, LogCategoryStorage)
+	}
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		return
+	}
+	src := sanitizeLogSourceName(source)
+	if src == "" {
+		src = "storage"
+	}
+	lvl := normalizeLogLevel(level, "INFO")
+	msg := svc.Redact(fmt.Sprintf(format, args...))
+	line := fmt.Sprintf("%s [%s] %s\n", time.Now().UTC().Format(time.RFC3339), lvl, msg)
+	f, err := os.OpenFile(filepath.Join(targetDir, src+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line)
+	_ = f.Close()
+	m.invalidateLogDiscoveryOnly()
+}
+
 func buildMutedSourceSet(muted []string) map[string]bool {
 	if len(muted) == 0 {
 		return nil
@@ -491,12 +533,18 @@ func (m *Manager) syncSystemLogsInternal(throttled bool) {
 	}
 	wroteAny := false
 
-	if settings.Categories.Services || settings.Categories.Docker || settings.Categories.Apps || settings.Categories.VMs {
+	if settings.Categories.Services || settings.Categories.System || settings.Categories.Storage || settings.Categories.Audit || settings.Categories.Docker || settings.Categories.Apps || settings.Categories.VMs {
 		svcDstDir := filepath.Join(baseDir, LogCategoryServices)
+		sysDstDir := filepath.Join(baseDir, LogCategorySystem)
+		storageDstDir := filepath.Join(baseDir, LogCategoryStorage)
+		auditDstDir := filepath.Join(baseDir, LogCategoryAudit)
 		dockerDstDir := filepath.Join(baseDir, LogCategoryDocker)
 		appsDstDir := filepath.Join(baseDir, LogCategoryApps)
 		vmsDstDir := filepath.Join(baseDir, LogCategoryVMs)
 		_ = os.MkdirAll(svcDstDir, 0o750)
+		_ = os.MkdirAll(sysDstDir, 0o750)
+		_ = os.MkdirAll(storageDstDir, 0o750)
+		_ = os.MkdirAll(auditDstDir, 0o750)
 		_ = os.MkdirAll(dockerDstDir, 0o750)
 		_ = os.MkdirAll(appsDstDir, 0o750)
 		_ = os.MkdirAll(vmsDstDir, 0o750)
@@ -515,29 +563,39 @@ func (m *Manager) syncSystemLogsInternal(throttled bool) {
 						continue
 					}
 					srcName := strings.TrimSuffix(e.Name(), ".log")
-					if e.Name() == "dockerd.log" || e.Name() == "containerd.log" {
-						if settings.Categories.Docker {
-							if m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(dockerDstDir, e.Name()), LogCategoryDocker, e.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())], maxChunk) {
-								wroteAny = true
-							}
+					isMuted := mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())]
+					switch e.Name() {
+					case "dockerd.log", "containerd.log":
+						if settings.Categories.Docker && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(dockerDstDir, e.Name()), LogCategoryDocker, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
 						}
-						continue
-					}
-					if e.Name() == "vm.log" || e.Name() == "puqnas-vm.log" {
-						if settings.Categories.VMs {
-							if m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(vmsDstDir, e.Name()), LogCategoryVMs, e.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())], maxChunk) {
-								wroteAny = true
-							}
+					case "vm.log", "puqnas-vm.log":
+						if settings.Categories.VMs && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(vmsDstDir, e.Name()), LogCategoryVMs, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
 						}
-						continue
-					}
-					if settings.Categories.Services {
-						if m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(svcDstDir, e.Name()), LogCategoryServices, e.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(e.Name())], maxChunk) {
+					case "storage.log", "storage-maint.log", "files.log", "smb.log", "nfs.log", "sftp.log":
+						if settings.Categories.Storage && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(storageDstDir, e.Name()), LogCategoryStorage, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
+						}
+					case "ssh.log":
+						if settings.Categories.Audit && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(auditDstDir, e.Name()), LogCategoryAudit, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
+						}
+					case "system.log", "gateway.log", "monitor.log", "jobs.log", "logs.log":
+						if settings.Categories.System && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(sysDstDir, e.Name()), LogCategorySystem, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
+						}
+					case "apps.log":
+						if settings.Categories.Apps && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(appsDstDir, e.Name()), LogCategoryApps, e.Name(), settings, isMuted, maxChunk) {
+							wroteAny = true
+						}
+					default:
+						if settings.Categories.Services && m.syncFileIncrementally(filepath.Join(src, e.Name()), filepath.Join(svcDstDir, e.Name()), LogCategoryServices, e.Name(), settings, isMuted, maxChunk) {
 							wroteAny = true
 						}
 					}
 				}
-				if settings.Categories.Apps {
+				if settings.Categories.Apps || settings.Categories.Docker {
 					appsSrcDir := filepath.Join(src, "apps")
 					if appEntries, aErr := os.ReadDir(appsSrcDir); aErr == nil {
 						for _, ae := range appEntries {
@@ -545,7 +603,12 @@ func (m *Manager) syncSystemLogsInternal(throttled bool) {
 								continue
 							}
 							srcName := strings.TrimSuffix(ae.Name(), ".log")
-							if m.syncFileIncrementally(filepath.Join(appsSrcDir, ae.Name()), filepath.Join(appsDstDir, ae.Name()), LogCategoryApps, ae.Name(), settings, mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(ae.Name())], maxChunk) {
+							isMuted := mutedSet[strings.ToLower(srcName)] || mutedSet[strings.ToLower(ae.Name())]
+							if ae.Name() == "container-manager.log" {
+								if settings.Categories.Docker && m.syncFileIncrementally(filepath.Join(appsSrcDir, ae.Name()), filepath.Join(dockerDstDir, ae.Name()), LogCategoryDocker, ae.Name(), settings, isMuted, maxChunk) {
+									wroteAny = true
+								}
+							} else if settings.Categories.Apps && m.syncFileIncrementally(filepath.Join(appsSrcDir, ae.Name()), filepath.Join(appsDstDir, ae.Name()), LogCategoryApps, ae.Name(), settings, isMuted, maxChunk) {
 								wroteAny = true
 							}
 						}
@@ -565,9 +628,15 @@ func (m *Manager) syncSystemLogsInternal(throttled bool) {
 						}
 					}
 				}
-			} else if settings.Categories.Services {
+			} else if settings.Categories.System || settings.Categories.Services {
 				base := filepath.Base(src)
-				if m.syncFileIncrementally(src, filepath.Join(svcDstDir, base), LogCategoryServices, base, settings, mutedSet[strings.ToLower(strings.TrimSuffix(base, ".log"))], maxChunk) {
+				dstDir := sysDstDir
+				cat := LogCategorySystem
+				if !settings.Categories.System {
+					dstDir = svcDstDir
+					cat = LogCategoryServices
+				}
+				if m.syncFileIncrementally(src, filepath.Join(dstDir, base), cat, base, settings, mutedSet[strings.ToLower(strings.TrimSuffix(base, ".log"))], maxChunk) {
 					wroteAny = true
 				}
 			}
@@ -986,7 +1055,7 @@ func inferCategoryFromRel(relSlash string, configured bool) string {
 	parts := strings.Split(strings.TrimLeft(relSlash, "/"), "/")
 	if len(parts) > 1 {
 		switch parts[0] {
-		case LogCategoryServices, LogCategorySystem, LogCategoryAudit, LogCategoryApps, LogCategoryDocker, LogCategoryVMs:
+		case LogCategoryServices, LogCategorySystem, LogCategoryStorage, LogCategoryAudit, LogCategoryApps, LogCategoryDocker, LogCategoryVMs:
 			return parts[0]
 		}
 	}
@@ -1205,12 +1274,13 @@ func (m *Manager) GetLogOverview() LogOverview {
 	discovered := m.discoverLogFilesCached(baseDir, configured)
 
 	catMap := map[string]*LogCategoryStats{
-		LogCategoryServices: {Category: LogCategoryServices, Label: "PUQ-NAS Services"},
 		LogCategorySystem:   {Category: LogCategorySystem, Label: "System & Kernel"},
+		LogCategoryStorage:  {Category: LogCategoryStorage, Label: "Storage & File Services"},
 		LogCategoryAudit:    {Category: LogCategoryAudit, Label: "Audit & Security"},
-		LogCategoryApps:     {Category: LogCategoryApps, Label: "Applications"},
-		LogCategoryDocker:   {Category: LogCategoryDocker, Label: "Docker Containers"},
-		LogCategoryVMs:      {Category: LogCategoryVMs, Label: "Virtual Machines"},
+		LogCategoryVMs:      {Category: LogCategoryVMs, Label: "Virtual Machine Manager"},
+		LogCategoryDocker:   {Category: LogCategoryDocker, Label: "Container Manager"},
+		LogCategoryApps:     {Category: LogCategoryApps, Label: "App Center & Packages"},
+		LogCategoryServices: {Category: LogCategoryServices, Label: "PUQ-NAS Services"},
 	}
 
 	var used uint64
@@ -1232,7 +1302,7 @@ func (m *Manager) GetLogOverview() LogOverview {
 	})
 
 	cats := make([]LogCategoryStats, 0, len(catMap))
-	for _, key := range []string{LogCategoryServices, LogCategorySystem, LogCategoryAudit, LogCategoryApps, LogCategoryDocker, LogCategoryVMs} {
+	for _, key := range []string{LogCategorySystem, LogCategoryStorage, LogCategoryAudit, LogCategoryVMs, LogCategoryDocker, LogCategoryApps, LogCategoryServices} {
 		cats = append(cats, *catMap[key])
 	}
 

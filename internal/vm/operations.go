@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/jobs"
 )
 
 const maxVMOperationsHistory = 200
@@ -53,8 +57,12 @@ func (m *Manager) effectiveVMLockAndStatus(cfg *VMConfig, powerStatus string) (l
 		}
 		if op.VMUUID == cfg.UUID || (op.Kind == "vm_clone" && op.TargetID == cfg.UUID) {
 			switch op.Kind {
+			case "vm_delete":
+				lock = "deleting"
 			case "vm_restore":
-				lock = "restore"
+				if lock == "" {
+					lock = "restore"
+				}
 			case "vm_backup", "vm_backup_job":
 				if lock == "" {
 					lock = "backup"
@@ -62,6 +70,10 @@ func (m *Manager) effectiveVMLockAndStatus(cfg *VMConfig, powerStatus string) (l
 			case "vm_clone":
 				if lock == "" {
 					lock = "cloning"
+				}
+			case "vm_relocate", "vm_storage_move", "vm_move_storage":
+				if lock == "" {
+					lock = "migrating"
 				}
 			}
 		}
@@ -75,6 +87,10 @@ func (m *Manager) effectiveVMLockAndStatus(cfg *VMConfig, powerStatus string) (l
 		return "backup", "backing_up"
 	case "cloning", "cloning_source", "cloning_target":
 		return "cloning", "cloning"
+	case "deleting":
+		return "deleting", "deleting"
+	case "migrating":
+		return "migrating", "migrating"
 	default:
 		return lock, powerStatus
 	}
@@ -110,7 +126,7 @@ func (m *Manager) checkVMEditAllowedExceptOpLocked(cfg *VMConfig, skipOpID strin
 		}
 		if op.VMUUID == cfg.UUID || (op.Kind == "vm_clone" && op.TargetID == cfg.UUID) {
 			switch op.Kind {
-			case "vm_backup", "vm_backup_job", "vm_restore", "vm_clone", "vm_rollback", "vm_delete":
+			case "vm_backup", "vm_backup_job", "vm_restore", "vm_clone", "vm_rollback", "vm_delete", "vm_relocate", "vm_storage_move", "vm_move_storage":
 				return fmt.Errorf("%w: cannot modify VM %q while %s is in progress", ErrVMLocked, cfg.Name, op.Title)
 			}
 		}
@@ -268,7 +284,7 @@ func (m *Manager) startOperationWithTarget(kind, title, action, storageID, targe
 
 	_ = m.store.SaveOperations(snapshot)
 	m.logOperationLine(vmUUID, actor, "INFO", fmt.Sprintf("[%s] %s: %s", op.ID, initPhase, title))
-	go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": op.Status})
+	go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": op.Status, "operation": cp})
 	return cp, opCtx
 }
 
@@ -284,7 +300,14 @@ func (m *Manager) logOperationLine(vmUUID, actor, lvl, msg string) {
 	if strings.TrimSpace(actor) == "" {
 		actor = "SYSTEM"
 	}
-	line := fmt.Sprintf("%s [%s] [user:%s] %s\n", time.Now().UTC().Format(time.RFC3339), lvl, actor, msg)
+	if strings.EqualFold(lvl, "INFO") && (strings.Contains(msg, "ERROR:") || strings.Contains(msg, "failed")) {
+		lvl = "ERROR"
+	}
+	vmLabel := ""
+	if vmUUID != "" {
+		vmLabel = fmt.Sprintf("[vm-%s] ", shortVMUUID(vmUUID))
+	}
+	line := fmt.Sprintf("%s [%s] [user:%s] %s%s\n", time.Now().UTC().Format(time.RFC3339), lvl, actor, vmLabel, msg)
 	m.writeVMLogFile("vm-tasks.log", line)
 	if vmUUID != "" {
 		m.writeVMLogFile(fmt.Sprintf("vm-%s.log", shortVMUUID(vmUUID)), line)
@@ -329,11 +352,12 @@ func (m *Manager) updateOperation(opID, phase string, pct float64, done, total, 
 		logVMUUID = op.VMUUID
 		logActor = op.Actor
 	}
+	cp := cloneVMOperation(op)
 	m.opMu.Unlock()
 	if line != "" {
 		m.logOperationLine(logVMUUID, logActor, "INFO", fmt.Sprintf("[%s] %s", opID, line))
 	}
-	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID})
+	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "operation": cp})
 }
 
 func (m *Manager) finishOperation(opID, status, summary, errText string) {
@@ -348,6 +372,7 @@ func (m *Manager) finishOperation(opID, status, summary, errText string) {
 		delete(m.opCancels, opID)
 	}
 	op.Status = status
+	op.QueuePosition = 0
 	op.CanCancel = false
 	op.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	if status == "completed" {
@@ -366,7 +391,10 @@ func (m *Manager) finishOperation(opID, status, summary, errText string) {
 	}
 	vmUUID := op.VMUUID
 	actor := op.Actor
+	m.recomputeQueuePositionsLocked()
+	cp := cloneVMOperation(op)
 	snapshot := cloneOperationsMapLocked(m.operations)
+	m.ensureSlotCondLocked().Broadcast()
 	m.opMu.Unlock()
 
 	_ = m.store.SaveOperations(snapshot)
@@ -374,8 +402,51 @@ func (m *Manager) finishOperation(opID, status, summary, errText string) {
 		m.logOperationLine(vmUUID, actor, "INFO", fmt.Sprintf("[%s] Completed: %s", opID, summary))
 	} else {
 		m.logOperationLine(vmUUID, actor, "ERROR", fmt.Sprintf("[%s] %s: %s", opID, status, errText))
+		if status == "failed" && strings.TrimSpace(errText) != "" {
+			m.appendLog("Error", actor, vmUUID, fmt.Sprintf("%s failed: %s", op.Title, errText))
+		}
 	}
-	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": status})
+	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": status, "operation": cp})
+	m.mirrorVMOpToJobs(opID)
+}
+
+func (m *Manager) mirrorVMOpToJobs(opID string) {
+	if _, err := os.Stat(jobs.DefaultJobsSocket); err != nil {
+		return
+	}
+	m.opMu.RLock()
+	op := m.operations[opID]
+	if op == nil {
+		m.opMu.RUnlock()
+		return
+	}
+	cp := *op
+	cp.Lines = append([]string(nil), op.Lines...)
+	m.opMu.RUnlock()
+
+	tgt := cp.VMUUID
+	if tgt == "" {
+		tgt = cp.TargetID
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:          cp.ID,
+		Zone:        jobs.ZoneVMM,
+		Title:       cp.Title,
+		Phase:       cp.Phase,
+		Owner:       cp.Actor,
+		Type:        cp.Kind,
+		Service:     "vm",
+		Target:      tgt,
+		Status:      cp.Status,
+		Progress:    int(cp.Percent),
+		Cancellable: cp.CanCancel,
+		Logs:        cp.Lines,
+		Error:       cp.Error,
+		CreatedAt:   cp.StartedAt,
+		StartedAt:   cp.StartedAt,
+		FinishedAt:  cp.FinishedAt,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func (m *Manager) pruneOperationsLocked() {
@@ -439,17 +510,21 @@ func (m *Manager) CancelOperation(opID string) error {
 	}
 	cancel := m.opCancels[opID]
 	op.Status = "cancelled"
+	op.QueuePosition = 0
 	op.CanCancel = false
 	op.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	op.Error = "cancelled by user"
 	op.Lines = append(op.Lines, fmt.Sprintf("[%s] Cancelled by user", time.Now().UTC().Format("15:04:05")))
+	m.recomputeQueuePositionsLocked()
+	cp := cloneVMOperation(op)
 	snapshot := cloneOperationsMapLocked(m.operations)
+	m.ensureSlotCondLocked().Broadcast()
 	m.opMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	_ = m.store.SaveOperations(snapshot)
-	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": "cancelled"})
+	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": "cancelled", "operation": cp})
 	return nil
 }
 
@@ -469,6 +544,7 @@ func (m *Manager) DeleteOperation(opID string) error {
 	snapshot := cloneOperationsMapLocked(m.operations)
 	m.opMu.Unlock()
 	_ = m.store.SaveOperations(snapshot)
+	jobs.DeleteMirroredJob(opID)
 	go m.publishTaskEvent("vm.tasks", map[string]any{"deleted": opID})
 	return nil
 }
@@ -477,15 +553,20 @@ func (m *Manager) DeleteOperation(opID string) error {
 func (m *Manager) ClearCompletedOperations() int {
 	m.opMu.Lock()
 	removed := 0
+	var removedIDs []string
 	for id, op := range m.operations {
 		if op.Status != "running" && op.Status != "queued" {
 			delete(m.operations, id)
+			removedIDs = append(removedIDs, id)
 			removed++
 		}
 	}
 	snapshot := cloneOperationsMapLocked(m.operations)
 	m.opMu.Unlock()
 	_ = m.store.SaveOperations(snapshot)
+	for _, id := range removedIDs {
+		jobs.DeleteMirroredJob(id)
+	}
 	go m.publishTaskEvent("vm.tasks", map[string]any{"cleared": removed})
 	return removed
 }
@@ -598,8 +679,91 @@ func (m *Manager) getOrCreateVMQueueLocked(vmUUID string) chan func() {
 	return ch
 }
 
+func (m *Manager) ensureSlotCondLocked() *sync.Cond {
+	if m.slotCond == nil {
+		m.slotCond = sync.NewCond(&m.opMu)
+	}
+	return m.slotCond
+}
+
+func (m *Manager) notifySlotCond() {
+	m.opMu.Lock()
+	m.ensureSlotCondLocked().Broadcast()
+	m.opMu.Unlock()
+}
+
+func operationSlotKind(kind string) string {
+	switch kind {
+	case "disk_move", "storage_move", "vm_relocate", "vm_storage_move", "vm_move_storage":
+		return "migration"
+	case "vm_backup", "vm_backup_job":
+		return "backup"
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) maxConcurrentForSlot(slotKind string) int {
+	switch slotKind {
+	case "migration":
+		if v := m.maxMigLimit.Load(); v > 0 {
+			return int(v)
+		}
+		return 2
+	case "backup":
+		if v := m.maxBkpLimit.Load(); v > 0 {
+			return int(v)
+		}
+		return 2
+	default:
+		return 16
+	}
+}
+
+func (m *Manager) activeRunningForSlotLocked(slotKind, excludeOpID string) int {
+	if slotKind == "" {
+		return 0
+	}
+	count := 0
+	for _, op := range m.operations {
+		if op == nil || op.ID == excludeOpID || op.Status != "running" {
+			continue
+		}
+		if operationSlotKind(op.Kind) == slotKind {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) recomputeQueuePositionsLocked() {
+	var queued []*VMOperation
+	for _, op := range m.operations {
+		if op == nil {
+			continue
+		}
+		if op.Status == "queued" {
+			queued = append(queued, op)
+		} else {
+			op.QueuePosition = 0
+		}
+	}
+	sort.Slice(queued, func(i, j int) bool {
+		if queued[i].QueueSeq != queued[j].QueueSeq {
+			return queued[i].QueueSeq < queued[j].QueueSeq
+		}
+		if queued[i].StartedAt != queued[j].StartedAt {
+			return queued[i].StartedAt < queued[j].StartedAt
+		}
+		return queued[i].ID < queued[j].ID
+	})
+	for idx, op := range queued {
+		op.QueuePosition = idx + 1
+	}
+}
+
 // enqueueTrackedOperation creates a queued VMOperation (checking duplicate active targets when rejectDupTarget is true)
-// and dispatches fn sequentially in the per-VM FIFO queue (or immediately in a goroutine when vmUUID is empty).
+// and dispatches fn sequentially in the per-VM FIFO queue and global migration/backup concurrency limits.
 func (m *Manager) enqueueTrackedOperation(
 	kind, title, action, storageID, targetType, targetID, targetStorageID, vmUUID, vmName, actor string,
 	canCancel, rejectDupTarget bool,
@@ -610,6 +774,8 @@ func (m *Manager) enqueueTrackedOperation(
 	}
 	opCtx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC().Format(time.RFC3339)
+	slotKind := operationSlotKind(kind)
+	maxSlot := m.maxConcurrentForSlot(slotKind)
 
 	m.opMu.Lock()
 	if m.operations == nil {
@@ -626,11 +792,13 @@ func (m *Manager) enqueueTrackedOperation(
 		}
 	}
 	alreadyBusy := m.hasActiveVMQueueLocked(vmUUID)
+	slotBusy := slotKind != "" && m.activeRunningForSlotLocked(slotKind, "") >= maxSlot
+	queued := alreadyBusy || slotBusy
 	initStatus := "running"
-	if alreadyBusy {
+	if queued {
 		initStatus = "queued"
 	}
-	initPhase := initialPhaseForOperation(kind, action, alreadyBusy)
+	initPhase := initialPhaseForOperation(kind, action, queued)
 	op := &VMOperation{
 		ID:              newShortID("vmop"),
 		NodeID:          m.nodeID,
@@ -645,6 +813,7 @@ func (m *Manager) enqueueTrackedOperation(
 		TargetStorageID: targetStorageID,
 		Action:          action,
 		Status:          initStatus,
+		QueueSeq:        m.opSeq.Add(1),
 		Phase:           initPhase,
 		Percent:         0,
 		CanCancel:       canCancel,
@@ -654,6 +823,7 @@ func (m *Manager) enqueueTrackedOperation(
 	}
 	m.operations[op.ID] = op
 	m.opCancels[op.ID] = cancel
+	m.recomputeQueuePositionsLocked()
 	m.pruneOperationsLocked()
 	snapshot := cloneOperationsMapLocked(m.operations)
 	cp := cloneVMOperation(op)
@@ -665,22 +835,56 @@ func (m *Manager) enqueueTrackedOperation(
 
 	_ = m.store.SaveOperations(snapshot)
 	m.logOperationLine(vmUUID, actor, "INFO", fmt.Sprintf("[%s] %s: %s", op.ID, initPhase, title))
-	go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": op.Status})
+	go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": op.Status, "operation": cp})
 
 	runPhase := initialPhaseForOperation(kind, action, false)
 	runTask := func() {
-		if opCtx.Err() != nil {
-			m.finishOperation(op.ID, "cancelled", "", "cancelled by user")
-			return
+		if slotKind != "" {
+			m.opMu.Lock()
+			cond := m.ensureSlotCondLocked()
+			for opCtx.Err() == nil && m.activeRunningForSlotLocked(slotKind, op.ID) >= m.maxConcurrentForSlot(slotKind) {
+				cond.Wait()
+			}
+			if opCtx.Err() != nil {
+				if cur := m.operations[op.ID]; cur != nil && cur.Status == "queued" {
+					cur.Status = "cancelled"
+					cur.QueuePosition = 0
+					cur.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+					cur.Error = "cancelled by user"
+				}
+				m.recomputeQueuePositionsLocked()
+				m.opMu.Unlock()
+				return
+			}
+			var runCP *VMOperation
+			if cur := m.operations[op.ID]; cur != nil {
+				cur.Status = "running"
+				cur.QueuePosition = 0
+				cur.Phase = runPhase
+				cur.Lines = append(cur.Lines, fmt.Sprintf("[%s] %s (%s)", time.Now().UTC().Format("15:04:05"), runPhase, title))
+				runCP = cloneVMOperation(cur)
+			}
+			m.recomputeQueuePositionsLocked()
+			m.opMu.Unlock()
+			go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": "running", "operation": runCP})
+		} else {
+			if opCtx.Err() != nil {
+				m.finishOperation(op.ID, "cancelled", "", "cancelled by user")
+				return
+			}
+			m.opMu.Lock()
+			var runCP *VMOperation
+			if cur := m.operations[op.ID]; cur != nil && cur.Status == "queued" {
+				cur.Status = "running"
+				cur.QueuePosition = 0
+				cur.Phase = runPhase
+				cur.Lines = append(cur.Lines, fmt.Sprintf("[%s] %s (%s)", time.Now().UTC().Format("15:04:05"), runPhase, title))
+				runCP = cloneVMOperation(cur)
+			}
+			m.recomputeQueuePositionsLocked()
+			m.opMu.Unlock()
+			go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": "running", "operation": runCP})
 		}
-		m.opMu.Lock()
-		if cur := m.operations[op.ID]; cur != nil && cur.Status == "queued" {
-			cur.Status = "running"
-			cur.Phase = runPhase
-			cur.Lines = append(cur.Lines, fmt.Sprintf("[%s] %s (%s)", time.Now().UTC().Format("15:04:05"), runPhase, title))
-		}
-		m.opMu.Unlock()
-		go m.publishTaskEvent("vm.tasks", map[string]any{"id": op.ID, "status": "running"})
 
 		summary, err := fn(op.ID, opCtx)
 		if err != nil {

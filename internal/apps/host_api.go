@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/backupprovider"
 	"github.com/puqcloud/puq-nas/internal/docker"
 )
 
@@ -94,6 +95,20 @@ func (s *HostAPIServer) buildMux() http.Handler {
 	mux.HandleFunc("DELETE /internal/app-api/v1/instances/{username}", s.withAuth("instances.manage", s.handleInstanceDelete))
 	mux.HandleFunc("POST /internal/app-api/v1/instances-restart-all", s.withAuth("instances.manage", s.handleInstancesRestartAll))
 	mux.HandleFunc("PUT /internal/app-api/v1/instance-policy", s.withAuth("instances.manage", s.handleInstancePolicy))
+	mux.HandleFunc("GET /internal/app-api/v1/tasks", s.withAuth("scheduler.manage", s.handleSDKTasksList))
+	mux.HandleFunc("POST /internal/app-api/v1/tasks", s.withAuth("scheduler.manage", s.handleSDKTaskUpsert))
+	mux.HandleFunc("PATCH /internal/app-api/v1/tasks/{id}", s.withAuth("scheduler.manage", s.handleSDKTaskPatch))
+	mux.HandleFunc("POST /internal/app-api/v1/tasks/{id}/cancel", s.withAuth("scheduler.manage", s.handleSDKTaskCancel))
+	mux.HandleFunc("POST /internal/app-api/v1/tasks/{id}/log", s.withAuth("scheduler.manage", s.handleSDKTaskLog))
+	mux.HandleFunc("GET /internal/app-api/v1/schedules", s.withAuth("scheduler.manage", s.handleSDKSchedulesList))
+	mux.HandleFunc("PUT /internal/app-api/v1/schedules/{name}", s.withAuth("scheduler.manage", s.handleSDKSchedulePut))
+	mux.HandleFunc("DELETE /internal/app-api/v1/schedules/{name}", s.withAuth("scheduler.manage", s.handleSDKScheduleDelete))
+	mux.HandleFunc("POST /internal/app-api/v1/schedules/{name}/run", s.withAuth("scheduler.manage", s.handleSDKScheduleRun))
+	mux.HandleFunc("POST /internal/app-api/v1/schedules/{name}/cancel", s.withAuth("scheduler.manage", s.handleSDKScheduleCancel))
+	if s.mgr != nil {
+		bpHandler := backupprovider.NewHandler(s.mgr.BackupProviderService(), backupprovider.ModeHostSock)
+		mux.Handle("/internal/app-api/v1/backup-provider/", s.withAuth("backup.provider", bpHandler.ServeHTTP))
+	}
 	return mux
 }
 
@@ -126,9 +141,11 @@ func (s *HostAPIServer) handleTrayInvalidate(w http.ResponseWriter, _ *http.Requ
 
 func (s *HostAPIServer) handleNotification(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title   string `json:"title"`
-		Message string `json:"message"`
-		Level   string `json:"level"`
+		Title   string            `json:"title"`
+		Message string            `json:"message"`
+		Details string            `json:"details"`
+		Level   string            `json:"level"`
+		Meta    map[string]string `json:"meta,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
 		writeAppError(w, http.StatusBadRequest, "invalid notification payload")
@@ -144,7 +161,7 @@ func (s *HostAPIServer) handleNotification(w http.ResponseWriter, r *http.Reques
 	if body.Level == "" {
 		body.Level = "info"
 	}
-	if err := s.mgr.SendAppNotification(r.Context(), s.appID, body.Level, body.Title, body.Message); err != nil {
+	if err := s.mgr.SendAppNotification(r.Context(), s.appID, body.Level, body.Title, body.Message, body.Details, body.Meta); err != nil {
 		writeAppError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -176,8 +193,18 @@ func (s *HostAPIServer) handleStorageStatus(w http.ResponseWriter, r *http.Reque
 	writeAppJSON(w, http.StatusOK, locs)
 }
 
-func (s *HostAPIServer) handleDisplaySwitch(w http.ResponseWriter, _ *http.Request) {
-	writeAppJSON(w, http.StatusOK, map[string]any{"status": "not_configured_in_wave1"})
+func (s *HostAPIServer) handleDisplaySwitch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Connector string `json:"connector"`
+		Mode      string `json:"mode"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
+	res, err := s.mgr.SwitchAppDisplay(s.appID, body.Connector, body.Mode)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, res)
 }
 
 func (s *HostAPIServer) handleInstancesList(w http.ResponseWriter, r *http.Request) {

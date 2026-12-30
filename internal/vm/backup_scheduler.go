@@ -148,6 +148,15 @@ func (m *Manager) DeleteBackupJob(id, actor string) error {
 
 // RunBackupJobNow executes a backup job immediately in the background VMOperation queue.
 func (m *Manager) RunBackupJobNow(id, actor string) (*VMOperation, error) {
+	m.opMu.RLock()
+	for _, existing := range m.operations {
+		if existing != nil && existing.Kind == "vm_backup_job" && (existing.Status == "running" || existing.Status == "queued") && existing.TargetID == id {
+			m.opMu.RUnlock()
+			return nil, fmt.Errorf("%w: backup job %s is already running", ErrOperationConflict, id)
+		}
+	}
+	m.opMu.RUnlock()
+
 	m.schedMu.Lock()
 	jobPtr := m.backupJobs[id]
 	if jobPtr == nil {
@@ -159,7 +168,7 @@ func (m *Manager) RunBackupJobNow(id, actor string) (*VMOperation, error) {
 	job.VMIDs = append([]int(nil), jobPtr.VMIDs...)
 	m.schedMu.Unlock()
 
-	op, bgCtx := m.startOperation("vm_backup_job", fmt.Sprintf("Backup Job %s (%s)", job.ID, job.StorageID), "backup_job", job.StorageID, "", "", actor, true)
+	op, bgCtx := m.startOperationWithTarget("vm_backup_job", fmt.Sprintf("Backup Job %s (%s)", job.ID, job.StorageID), "backup_job", job.StorageID, "backup_job", job.ID, "", "", "", actor, true)
 	go m.executeBackupJob(bgCtx, op.ID, job, actor)
 	return op, nil
 }
@@ -268,6 +277,15 @@ func (m *Manager) resolveBackupJobVMUUIDs(job VMBackupScheduleJob) []string {
 		for _, cfg := range m.vms {
 			if cfg != nil && legacySet[cfg.VMID] {
 				selected[cfg.UUID] = true
+			}
+		}
+	}
+	for _, pid := range job.PoolIDs {
+		if pool := m.pools[strings.TrimSpace(pid)]; pool != nil {
+			for _, u := range pool.VMUUIDs {
+				if strings.TrimSpace(u) != "" {
+					selected[strings.TrimSpace(u)] = true
+				}
 			}
 		}
 	}

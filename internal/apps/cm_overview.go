@@ -5,11 +5,13 @@ package apps
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
+	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
 // CMContainerTopEntry is a compact container resource summary used by the Overview dashboard.
@@ -365,17 +367,46 @@ func (m *Manager) buildCMOverviewMap(
 		engine = map[string]any{"state": "unavailable"}
 	}
 
+	brokenPools := 0
+	var storageWarnings []string
+	m.cmMu.RLock()
+	for _, pool := range m.cmStorages {
+		if pool == nil || pool.Type == "pbs" || pool.Path == "" {
+			continue
+		}
+		if volID := pool.VolumeID; volID != "" || storage.ExtractManagedVolumeID(pool.Path) != "" {
+			if volID == "" {
+				volID = storage.ExtractManagedVolumeID(pool.Path)
+			}
+			st := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", volID))
+			if !st.Mounted {
+				brokenPools++
+				storageWarnings = append(storageWarnings, fmt.Sprintf("Storage pool %q backing volume is crashed or unmounted", pool.Name))
+			} else if st.ReadOnly {
+				brokenPools++
+				storageWarnings = append(storageWarnings, fmt.Sprintf("Storage pool %q backing volume is read-only (I/O error)", pool.Name))
+			}
+		} else if pool.Type == "nfs" && !isMountPointActive(pool.Path) {
+			brokenPools++
+			storageWarnings = append(storageWarnings, fmt.Sprintf("NFS storage pool %q is offline", pool.Name))
+		}
+	}
+	m.cmMu.RUnlock()
+
 	projectsOut := map[string]int{
-		"total":   len(projects),
-		"running": countProjectsByStatus(projects, "running"),
-		"partial": countProjectsByStatus(projects, "partial"),
-		"stopped": countProjectsByStatus(projects, "stopped"),
-		"error":   countProjectsByStatus(projects, "error"),
+		"total":         len(projects),
+		"running":       countProjectsByStatus(projects, "running"),
+		"partial":       countProjectsByStatus(projects, "partial"),
+		"stopped":       countProjectsByStatus(projects, "stopped"),
+		"error":         countProjectsByStatus(projects, "error") + countProjectsByStatus(projects, "storage_error"),
+		"storage_error": countProjectsByStatus(projects, "storage_error"),
 	}
 
 	out := map[string]any{
-		"engine":   engine,
-		"projects": projectsOut,
+		"engine":           engine,
+		"broken_pools":     brokenPools,
+		"storage_warnings": storageWarnings,
+		"projects":         projectsOut,
 		"containers": map[string]int{
 			"total":      len(containers),
 			"running":    runningC,

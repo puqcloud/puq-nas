@@ -152,17 +152,22 @@ async function applySettings() {
   }
   saving.value = true
   try {
-    const res = await fetch('/api/v1/storage/file-services', {
+    const res = await fetch('/api/v1/storage/file-services?async=1', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(draft.value),
     })
     const payload = (await res.json()) as FileServicesStatus & { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    statusSnapshot.value = payload
-    draft.value = cloneConfig(payload.config)
-    if (!draft.value.ftp.user_root_overrides) draft.value.ftp.user_root_overrides = {}
-    notice.value = 'File Services configuration applied and daemons reconciled.'
+    if (res.status === 202) {
+      notice.value = 'Applying File Services configuration in Task Queue.'
+      void loadAll()
+    } else {
+      statusSnapshot.value = payload
+      draft.value = cloneConfig(payload.config)
+      if (!draft.value.ftp.user_root_overrides) draft.value.ftp.user_root_overrides = {}
+      notice.value = 'File Services configuration applied and daemons reconciled.'
+    }
   } catch (e) {
     err.value = e instanceof Error ? e.message : 'Failed to apply File Services configuration'
   } finally {
@@ -671,6 +676,10 @@ onMounted(() => {
             <label class="flex items-center gap-2 cursor-pointer">
               <input v-model="draft.smb.enable_durable_handles" type="checkbox" />
               <span>Enable durable handles</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input v-model="draft.smb.enable_acl_xattr" type="checkbox" />
+              <span>Enable Windows ACL xattr (acl_xattr)</span>
             </label>
             <label class="flex items-start gap-2 cursor-pointer">
               <input

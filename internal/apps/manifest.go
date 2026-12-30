@@ -97,6 +97,7 @@ type ScheduledTaskSpec struct {
 	Name             string `json:"name"`
 	Description      string `json:"description,omitempty"`
 	Schedule         string `json:"schedule"`
+	OverlapPolicy    string `json:"overlap_policy,omitempty"`
 	EnabledByDefault bool   `json:"enabled_by_default,omitempty"`
 }
 
@@ -139,49 +140,78 @@ type ConfigFieldSpec struct {
 	Options     []string `json:"options,omitempty"`
 }
 
+// HardwareRequestsSpec declares optional physical seat/display/peripheral requirements (TASK-084).
+type HardwareRequestsSpec struct {
+	DisplayMode string `json:"display_mode,omitempty"` // "none" | "wayland-seat" | "exclusive-kms"
+	GPU         bool   `json:"gpu,omitempty"`
+	Audio       bool   `json:"audio,omitempty"`
+	Input       bool   `json:"input,omitempty"`
+	USB         bool   `json:"usb,omitempty"`
+	Bluetooth   bool   `json:"bluetooth,omitempty"`
+}
+
+// WidgetSpec configures Desktop Widgets Sidebar integration (TASK-084).
+type WidgetSpec struct {
+	Enabled    bool   `json:"enabled"`
+	Title      string `json:"title,omitempty"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	RefreshSec int    `json:"refresh_sec,omitempty"`
+}
+
 // AppManifest is the canonical puq-app.json structure.
 type AppManifest struct {
-	SchemaVersion    string            `json:"schema_version"`
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	Version          string            `json:"version"`
-	MinPUQNASVersion string            `json:"min_puqnas_version"`
-	Developer        string            `json:"developer"`
-	License          *LicenseSpec      `json:"license,omitempty"`
-	Category         string            `json:"category"`
-	Description      string            `json:"description"`
-	Icon             string            `json:"icon,omitempty"`
-	PrimaryService   string            `json:"primary_service"`
-	ExecutionMode    string            `json:"execution_mode"` // "shared-service" | "shared-personal" | "per-user-instance"
-	InstancePolicy   *InstancePolicy   `json:"instance_policy,omitempty"`
-	StorageSlots     []StorageSlotSpec `json:"storage_slots,omitempty"`
-	FolderAccess     *FolderAccessSpec `json:"folder_access,omitempty"`
-	Windows          []WindowSpec      `json:"windows"`
-	Ports            []PortSpec        `json:"ports,omitempty"`
-	Permissions      []string          `json:"permissions,omitempty"`
-	DockerAccess     string            `json:"docker_access,omitempty"` // "none" | "readonly" | "user_scope" | "raw"
-	Integrations     *IntegrationsSpec `json:"integrations,omitempty"`
-	Tray             *TraySpec         `json:"tray,omitempty"`
-	ConfigSchema     []ConfigFieldSpec `json:"config_schema,omitempty"`
-	Locales          []string          `json:"locales,omitempty"`
-	ReleaseNotes     []string          `json:"release_notes,omitempty"`
-	Screenshots      []string          `json:"screenshots,omitempty"`
-	Beta             bool              `json:"beta,omitempty"`
-	ImportantUpdate  bool              `json:"important_update,omitempty"`
+	SchemaVersion    string                `json:"schema_version"`
+	ID               string                `json:"id"`
+	Name             string                `json:"name"`
+	Version          string                `json:"version"`
+	MinPUQNASVersion string                `json:"min_puqnas_version"`
+	Developer        string                `json:"developer"`
+	License          *LicenseSpec          `json:"license,omitempty"`
+	Category         string                `json:"category"`
+	Description      string                `json:"description"`
+	Icon             string                `json:"icon,omitempty"`
+	PrimaryService   string                `json:"primary_service"`
+	ExecutionMode    string                `json:"execution_mode"` // "shared-service" | "shared-personal" | "per-user-instance" | "hybrid"
+	InstancePolicy   *InstancePolicy       `json:"instance_policy,omitempty"`
+	StorageSlots     []StorageSlotSpec     `json:"storage_slots,omitempty"`
+	FolderAccess     *FolderAccessSpec     `json:"folder_access,omitempty"`
+	Windows          []WindowSpec          `json:"windows"`
+	Ports            []PortSpec            `json:"ports,omitempty"`
+	Permissions      []string              `json:"permissions,omitempty"`
+	DockerAccess     string                `json:"docker_access,omitempty"` // "none" | "readonly" | "user_scope" | "raw"
+	Integrations     *IntegrationsSpec     `json:"integrations,omitempty"`
+	Tray             *TraySpec             `json:"tray,omitempty"`
+	Widget           *WidgetSpec           `json:"widget,omitempty"`
+	HardwareRequests *HardwareRequestsSpec `json:"hardware_requests,omitempty"`
+	ConfigSchema     []ConfigFieldSpec     `json:"config_schema,omitempty"`
+	Locales          []string              `json:"locales,omitempty"`
+	ReleaseNotes     []string              `json:"release_notes,omitempty"`
+	Screenshots      []string              `json:"screenshots,omitempty"`
+	Beta             bool                  `json:"beta,omitempty"`
+	ImportantUpdate  bool                  `json:"important_update,omitempty"`
+}
+
+// ComposeNetwork is a sanitized network definition inside compose.json.
+type ComposeNetwork struct {
+	Driver   string            `json:"driver,omitempty"`
+	Internal bool              `json:"internal,omitempty"`
+	Labels   map[string]string `json:"labels,omitempty"`
 }
 
 // ComposeService is a sanitized service definition inside compose.json.
 type ComposeService struct {
-	Image       string            `json:"image"`
-	Restart     string            `json:"restart,omitempty"`
-	Command     any               `json:"command,omitempty"`
-	Entrypoint  any               `json:"entrypoint,omitempty"`
+	Image          string            `json:"image"`
+	Restart        string            `json:"restart,omitempty"`
+	LifecycleScope string            `json:"lifecycle_scope,omitempty"` // "shared" | "per_user" (when execution_mode == "hybrid")
+	Command        any               `json:"command,omitempty"`
+	Entrypoint     any               `json:"entrypoint,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Environment map[string]string `json:"environment,omitempty"`
 	DependsOn   any               `json:"depends_on,omitempty"`
 	Healthcheck map[string]any    `json:"healthcheck,omitempty"`
 	Volumes     []string          `json:"volumes,omitempty"`
 	Ports       []string          `json:"ports,omitempty"`
+	Networks    []string          `json:"networks,omitempty"`
 	Privileged  bool              `json:"privileged,omitempty"`
 	NetworkMode string            `json:"network_mode,omitempty"`
 	Pid         string            `json:"pid,omitempty"`
@@ -191,6 +221,7 @@ type ComposeService struct {
 // ComposeDefinition is the canonical compose.json structure.
 type ComposeDefinition struct {
 	Services map[string]ComposeService `json:"services"`
+	Networks map[string]ComposeNetwork `json:"networks,omitempty"`
 }
 
 // AppIconAsset stores validated icon bytes and MIME type for package or window icons.
@@ -216,6 +247,7 @@ var allowedPermissions = map[string]bool{
 	"desktop.tray":       true,
 	"desktop.widget":     true,
 	"scheduler.manage":   true,
+	"backup.provider":    true,
 	"instances.manage":   true,
 	"users.read":         true,
 	"shares.read":        true,
@@ -413,7 +445,7 @@ func ValidateManifestAndCompose(m *AppManifest, c *ComposeDefinition) error {
 		return fmt.Errorf("invalid primary_service %q", m.PrimaryService)
 	}
 	switch m.ExecutionMode {
-	case "shared-service", "shared-personal", "per-user-instance":
+	case "shared-service", "shared-personal", "per-user-instance", "hybrid":
 	default:
 		return fmt.Errorf("unsupported execution_mode %q", m.ExecutionMode)
 	}
@@ -489,6 +521,24 @@ func ValidateManifestAndCompose(m *AppManifest, c *ComposeDefinition) error {
 	if m.Tray != nil && m.Tray.Enabled {
 		if err := validateTraySpec(m.Tray); err != nil {
 			return err
+		}
+	}
+	if m.Integrations != nil {
+		seenTasks := make(map[string]bool, len(m.Integrations.ScheduledTasks))
+		for i := range m.Integrations.ScheduledTasks {
+			st := &m.Integrations.ScheduledTasks[i]
+			if !validSlotIDRe.MatchString(st.ID) || seenTasks[st.ID] {
+				return fmt.Errorf("invalid or duplicate scheduled_task id %q", st.ID)
+			}
+			seenTasks[st.ID] = true
+			if strings.TrimSpace(st.Name) == "" || len(strings.Fields(st.Schedule)) != 5 {
+				return fmt.Errorf("scheduled_task %q requires name and 5-field cron schedule", st.ID)
+			}
+			pol, perr := normalizeOverlapPolicy(st.OverlapPolicy)
+			if perr != nil {
+				return fmt.Errorf("scheduled_task %q: %w", st.ID, perr)
+			}
+			st.OverlapPolicy = pol
 		}
 	}
 

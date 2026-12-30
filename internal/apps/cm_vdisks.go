@@ -33,18 +33,35 @@ const (
 type CreateQuotaVolumeRequest struct {
 	Name         string `json:"name"`
 	ProjectName  string `json:"project_name"`
+	StorageID    string `json:"storage_id,omitempty"`
 	VolumeID     string `json:"volume_id"`
 	CustomDir    string `json:"custom_dir,omitempty"`
 	SizeBytes    uint64 `json:"size_bytes"`
 	FSType       string `json:"fs_type"`      // "btrfs" | "ext4"
 	Provisioning string `json:"provisioning"` // "thin" | "thick"
+	Backup       *bool  `json:"backup,omitempty"`
 }
 
 // MoveQuotaVolumeRequest reassigns a quota volume to another project and/or moves its .img file.
 type MoveQuotaVolumeRequest struct {
-	ProjectName string `json:"project_name"`
-	VolumeID    string `json:"volume_id,omitempty"`
-	CustomDir   string `json:"custom_dir,omitempty"`
+	ProjectName        string `json:"project_name"`
+	StorageID          string `json:"storage_id,omitempty"`
+	VolumeID           string `json:"volume_id,omitempty"`
+	CustomDir          string `json:"custom_dir,omitempty"`
+	AutoStopContainers bool   `json:"auto_stop_containers,omitempty"`
+}
+
+func mountLoopWithFallback(ctx context.Context, imgPath, mountPoint string) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", imgPath, mountPoint).CombinedOutput()
+	if err == nil {
+		return out, nil
+	}
+	// NFS and some backing filesystems reject discard on loop devices; retry without discard.
+	out2, err2 := exec.CommandContext(ctx, "mount", "-o", "loop", imgPath, mountPoint).CombinedOutput()
+	if err2 == nil {
+		return out2, nil
+	}
+	return out, err
 }
 
 // ImportQuotaVolumeRequest registers an existing .img disk image (e.g. migrated from another NAS).
@@ -165,7 +182,10 @@ func (m *Manager) listQuotaVolumesWithRows(ctx context.Context, rows []docker.Co
 		if out[i].ProjectName != out[j].ProjectName {
 			return out[i].ProjectName < out[j].ProjectName
 		}
-		return out[i].Name < out[j].Name
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out
 }
@@ -242,11 +262,25 @@ func (m *Manager) CreateQuotaVolumeWithProgress(ctx context.Context, req CreateQ
 	}
 
 	volMount, volName, volID, err := m.resolveStorageVolume(ctx, req.VolumeID)
-	if err != nil {
+	var pool *CMStoragePool
+	var storageID, storageName string
+	if sid := strings.TrimSpace(req.StorageID); sid != "" {
+		p, serr := m.resolveCMStoragePool(ctx, sid, "volumes")
+		if serr != nil {
+			return CMQuotaVolume{}, serr
+		}
+		pool = &p
+	} else if err != nil || strings.TrimSpace(req.CustomDir) == "" {
+		if p, derr := m.resolveDefaultCMStoragePool(ctx, "volumes"); derr == nil && strings.TrimSpace(req.VolumeID) == "" {
+			pool = &p
+		}
+	}
+	if pool == nil && err != nil {
 		return CMQuotaVolume{}, err
 	}
 
-	vdiskDir := filepath.Join(volMount, "@puq-docker-user", proj, ".vdisks")
+	volUUID := newUUIDv4()
+	var vdiskDir string
 	if custom := strings.TrimSpace(req.CustomDir); custom != "" {
 		cleanCustom, verr := ValidateUserProjectPath(custom)
 		if verr != nil {
@@ -262,6 +296,16 @@ func (m *Manager) CreateQuotaVolumeWithProgress(ctx context.Context, req CreateQ
 				}
 			}
 		}
+	} else if pool != nil {
+		storageID = pool.ID
+		storageName = pool.Name
+		if pool.VolumeID != "" {
+			volID = pool.VolumeID
+			volName = pool.Name
+		}
+		vdiskDir = filepath.Join(pool.Path, "volumes", volUUID)
+	} else {
+		vdiskDir = filepath.Join(volMount, "@puq-docker-user", proj, ".vdisks")
 	}
 	if err := os.MkdirAll(vdiskDir, 0o755); err != nil {
 		return CMQuotaVolume{}, fmt.Errorf("create vdisks dir: %w", err)
@@ -315,7 +359,7 @@ func (m *Manager) CreateQuotaVolumeWithProgress(ctx context.Context, req CreateQ
 	if onProgress != nil {
 		onProgress("Mounting loop device with TRIM...", 90)
 	}
-	if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", imgPath, mountPoint).CombinedOutput(); err != nil {
+	if out, err := mountLoopWithFallback(ctx, imgPath, mountPoint); err != nil {
 		_ = os.Remove(imgPath)
 		return CMQuotaVolume{}, fmt.Errorf("mount loop failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -323,7 +367,10 @@ func (m *Manager) CreateQuotaVolumeWithProgress(ctx context.Context, req CreateQ
 	now := time.Now().UTC().Format(time.RFC3339)
 	rec := CMQuotaVolume{
 		ID:                 randomCMID("vd"),
+		UUID:               volUUID,
 		Name:               name,
+		StorageID:          storageID,
+		StorageName:        storageName,
 		ProjectName:        proj,
 		VolumeID:           volID,
 		VolumeName:         volName,
@@ -331,6 +378,7 @@ func (m *Manager) CreateQuotaVolumeWithProgress(ctx context.Context, req CreateQ
 		MountPoint:         mountPoint,
 		FSType:             fsType,
 		Provisioning:       prov,
+		Backup:             req.Backup,
 		QuotaBytes:         req.SizeBytes,
 		Mounted:            true,
 		ImageExists:        true,
@@ -463,8 +511,9 @@ func (m *Manager) ResizeQuotaVolumeWithProgress(ctx context.Context, id string, 
 				onProgress("Checking ext4 filesystem (e2fsck)...", 40)
 			}
 			if out, err := exec.CommandContext(ctx, "e2fsck", "-f", "-y", rec.ImagePath).CombinedOutput(); err != nil {
-				_, _ = exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput()
-				restartDeps()
+				if _, merr := exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput(); merr == nil {
+					restartDeps()
+				}
 				return CMQuotaVolume{}, fmt.Errorf("e2fsck failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 			if onProgress != nil {
@@ -472,20 +521,21 @@ func (m *Manager) ResizeQuotaVolumeWithProgress(ctx context.Context, id string, 
 			}
 			sizeK := strconv.FormatUint(newSizeBytes/1024, 10) + "K"
 			if out, err := exec.CommandContext(ctx, "resize2fs", rec.ImagePath, sizeK).CombinedOutput(); err != nil {
-				_, _ = exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput()
-				restartDeps()
+				if _, merr := exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput(); merr == nil {
+					restartDeps()
+				}
 				return CMQuotaVolume{}, fmt.Errorf("ext4 resize2fs shrink failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 			if err := os.Truncate(rec.ImagePath, int64(newSizeBytes)); err != nil {
-				_, _ = exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput()
-				restartDeps()
+				if _, merr := exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput(); merr == nil {
+					restartDeps()
+				}
 				return CMQuotaVolume{}, fmt.Errorf("shrink ext4 image file: %w", err)
 			}
 			if onProgress != nil {
 				onProgress("Remounting disk & restarting containers...", 90)
 			}
 			if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput(); err != nil {
-				restartDeps()
 				return CMQuotaVolume{}, fmt.Errorf("remount after ext4 shrink failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 			restartDeps()
@@ -649,7 +699,7 @@ func (m *Manager) MountQuotaVolume(ctx context.Context, id, actor string) (CMQuo
 		if err := os.MkdirAll(rec.MountPoint, 0o755); err != nil {
 			return rec, fmt.Errorf("create mount point: %w", err)
 		}
-		if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput(); err != nil {
+		if out, err := mountLoopWithFallback(ctx, rec.ImagePath, rec.MountPoint); err != nil {
 			return rec, fmt.Errorf("mount quota volume failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -748,7 +798,7 @@ func (m *Manager) RelinkQuotaVolume(ctx context.Context, id, newImagePath, actor
 	if err := os.MkdirAll(rec.MountPoint, 0o755); err != nil {
 		return rec, fmt.Errorf("create mount point: %w", err)
 	}
-	if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", cleanPath, rec.MountPoint).CombinedOutput(); err != nil {
+	if out, err := mountLoopWithFallback(ctx, cleanPath, rec.MountPoint); err != nil {
 		return rec, fmt.Errorf("mount relinked disk failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
@@ -801,14 +851,17 @@ func (m *Manager) DeleteQuotaVolumeWithOpts(ctx context.Context, id string, keep
 	refreshQuotaVolumeStats(&rec)
 	if isMountPointActive(rec.MountPoint) {
 		if out, err := exec.CommandContext(ctx, "umount", rec.MountPoint).CombinedOutput(); err != nil {
-			if !rec.ImageExists {
-				if out2, err2 := exec.CommandContext(ctx, "umount", "-l", rec.MountPoint).CombinedOutput(); err2 != nil {
-					return fmt.Errorf("umount orphaned quota volume failed: %w (%s)", err2, strings.TrimSpace(string(out2)))
+			if out2, err2 := exec.CommandContext(ctx, "umount", "-l", rec.MountPoint).CombinedOutput(); err2 != nil {
+				if !rec.ImageExists || storage.IsFilesystemErrorIgnorableOnDelete(err) {
+					// Best effort when backing storage is crashed/unrecoverable.
+				} else {
+					return fmt.Errorf("umount quota volume failed: %w (%s; %s)", err, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
 				}
-			} else {
-				return fmt.Errorf("umount quota volume failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 		}
+	}
+	if rec.LoopDevice != "" {
+		_ = exec.CommandContext(ctx, "losetup", "-d", rec.LoopDevice).Run()
 	}
 	if !keepFile && rec.ImagePath != "" {
 		_ = os.Remove(rec.ImagePath)
@@ -996,7 +1049,7 @@ func (m *Manager) ImportQuotaVolume(ctx context.Context, req ImportQuotaVolumeRe
 			return CMQuotaVolume{}, fmt.Errorf("create mount point: %w", err)
 		}
 		if !isMountPointActive(mountPoint) {
-			if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", finalImgPath, mountPoint).CombinedOutput(); err != nil {
+			if out, err := mountLoopWithFallback(ctx, finalImgPath, mountPoint); err != nil {
 				return CMQuotaVolume{}, fmt.Errorf("mount imported disk failed: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
 		}
@@ -1047,8 +1100,10 @@ func (m *Manager) ValidateMoveQuotaVolume(ctx context.Context, id string, req Mo
 	if !rec.ImageExists {
 		return CMQuotaVolume{}, "", "", "", "", "", errors.New("disk image file is missing; cannot move")
 	}
-	if names := m.findRunningContainerNamesUsingPath(ctx, rec.MountPoint); len(names) > 0 {
-		return CMQuotaVolume{}, "", "", "", "", "", fmt.Errorf("stop containers using this quota volume before moving it (%s)", strings.Join(names, ", "))
+	if !req.AutoStopContainers {
+		if names := m.findRunningContainerNamesUsingPath(ctx, rec.MountPoint); len(names) > 0 {
+			return CMQuotaVolume{}, "", "", "", "", "", fmt.Errorf("stop containers using this quota volume before moving it (%s)", strings.Join(names, ", "))
+		}
 	}
 
 	newProj := sanitizeCMName(req.ProjectName)
@@ -1078,6 +1133,18 @@ func (m *Manager) ValidateMoveQuotaVolume(ctx context.Context, id string, req Mo
 				}
 			}
 		}
+	} else if sid := strings.TrimSpace(req.StorageID); sid != "" {
+		pool, serr := m.resolveCMStoragePool(ctx, sid, "volumes")
+		if serr != nil {
+			return CMQuotaVolume{}, "", "", "", "", "", serr
+		}
+		volUUID := rec.UUID
+		if volUUID == "" {
+			volUUID = newUUIDv4()
+		}
+		newVolID = pool.VolumeID
+		newVolName = pool.Name
+		newVDiskDir = filepath.Join(pool.Path, "volumes", volUUID)
 	} else if strings.TrimSpace(req.VolumeID) != "" && req.VolumeID != rec.VolumeID {
 		volMount, volName, volID, err := m.resolveStorageVolume(ctx, req.VolumeID)
 		if err != nil {
@@ -1096,10 +1163,27 @@ func (m *Manager) ValidateMoveQuotaVolume(ctx context.Context, id string, req Mo
 
 	newImgPath := filepath.Join(newVDiskDir, rec.Name+".img")
 	newMountPoint := filepath.Join(defaultVDiskMountDir, newProj, rec.Name)
+	if filepath.Clean(newImgPath) == filepath.Clean(rec.ImagePath) && newProj == rec.ProjectName {
+		return CMQuotaVolume{}, "", "", "", "", "", errors.New("select a different target storage pool, folder, or project")
+	}
 
 	if newImgPath != rec.ImagePath {
 		if _, err := os.Stat(newImgPath); err == nil {
 			return CMQuotaVolume{}, "", "", "", "", "", fmt.Errorf("target quota volume image %s already exists", newImgPath)
+		}
+		var st syscall.Statfs_t
+		if checkDir := existingAncestorDir(newVDiskDir); checkDir != "" && syscall.Statfs(checkDir, &st) == nil && st.Bsize > 0 {
+			freeBytes := st.Bavail * uint64(st.Bsize)
+			needBytes := rec.ActualPoolBytes
+			if needBytes == 0 {
+				if fi, ferr := os.Stat(rec.ImagePath); ferr == nil {
+					needBytes = uint64(fi.Size())
+				}
+			}
+			const safetyReserve = uint64(64 * 1024 * 1024)
+			if freeBytes < needBytes+safetyReserve {
+				return CMQuotaVolume{}, "", "", "", "", "", fmt.Errorf("insufficient free space at destination (%d MiB free, %d MiB required)", freeBytes/(1024*1024), (needBytes+safetyReserve)/(1024*1024))
+			}
 		}
 	}
 	return rec, newProj, newVolID, newVolName, newImgPath, newMountPoint, nil
@@ -1117,13 +1201,45 @@ func (m *Manager) MoveQuotaVolumeWithProgress(ctx context.Context, id string, re
 		return CMQuotaVolume{}, err
 	}
 	newVDiskDir := filepath.Dir(newImgPath)
+	oldMountPoint := rec.MountPoint
 
-	wasMounted := isMountPointActive(rec.MountPoint)
-	if (newImgPath != rec.ImagePath || newMountPoint != rec.MountPoint) && wasMounted {
+	var stoppedContainerIDs []string
+	var affectedProjects []CMProject
+	if req.AutoStopContainers && m.engine != nil {
+		stoppedContainerIDs = m.findContainersUsingPath(ctx, oldMountPoint)
+		if len(stoppedContainerIDs) > 0 && onProgress != nil {
+			onProgress("Stopping attached containers...", 2, 0, int64(rec.QuotaBytes), 0, 0)
+		}
+		for _, cid := range stoppedContainerIDs {
+			_ = m.engine.StopContainer(ctx, cid, 15)
+		}
+	}
+	if newMountPoint != oldMountPoint {
+		m.cmMu.RLock()
+		for _, p := range m.cmProjects {
+			if raw, rerr := os.ReadFile(p.ComposeFile); rerr == nil && strings.Contains(string(raw), oldMountPoint) {
+				affectedProjects = append(affectedProjects, *p)
+			}
+		}
+		m.cmMu.RUnlock()
+	}
+
+	restartStopped := func() {
+		if m.engine == nil || len(stoppedContainerIDs) == 0 {
+			return
+		}
+		for _, cid := range stoppedContainerIDs {
+			_ = m.engine.StartContainer(context.Background(), cid)
+		}
+	}
+
+	wasMounted := isMountPointActive(oldMountPoint)
+	if (newImgPath != rec.ImagePath || newMountPoint != oldMountPoint) && wasMounted {
 		if onProgress != nil {
 			onProgress("Unmounting virtual disk...", 5, 0, int64(rec.QuotaBytes), 0, 0)
 		}
-		if out, err := exec.CommandContext(ctx, "umount", rec.MountPoint).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "umount", oldMountPoint).CombinedOutput(); err != nil {
+			restartStopped()
 			return CMQuotaVolume{}, fmt.Errorf("umount quota volume failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -1131,8 +1247,9 @@ func (m *Manager) MoveQuotaVolumeWithProgress(ctx context.Context, id string, re
 	if newImgPath != rec.ImagePath {
 		if err := os.MkdirAll(newVDiskDir, 0o755); err != nil {
 			if wasMounted {
-				_, _ = exec.CommandContext(context.Background(), "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput()
+				_, _ = mountLoopWithFallback(context.Background(), rec.ImagePath, oldMountPoint)
 			}
+			restartStopped()
 			return CMQuotaVolume{}, fmt.Errorf("create destination directory: %w", err)
 		}
 		_ = storage.EnsureNOCOWDir(newVDiskDir)
@@ -1149,30 +1266,86 @@ func (m *Manager) MoveQuotaVolumeWithProgress(ctx context.Context, id string, re
 			}
 		}); err != nil {
 			if wasMounted {
-				_, _ = exec.CommandContext(context.Background(), "mount", "-o", "loop,discard", rec.ImagePath, rec.MountPoint).CombinedOutput()
+				_, _ = mountLoopWithFallback(context.Background(), rec.ImagePath, oldMountPoint)
 			}
+			restartStopped()
 			return CMQuotaVolume{}, fmt.Errorf("move quota volume image: %w", err)
 		}
 	}
 
-	if newMountPoint != rec.MountPoint {
-		if err := os.MkdirAll(newMountPoint, 0o755); err != nil {
-			return CMQuotaVolume{}, fmt.Errorf("create new mount point: %w", err)
+	rollbackMovedImage := func() {
+		if newImgPath != rec.ImagePath {
+			_ = os.MkdirAll(filepath.Dir(rec.ImagePath), 0o750)
+			_ = moveQuotaImageWithProgress(context.Background(), newImgPath, rec.ImagePath, nil)
 		}
-		_ = os.Remove(rec.MountPoint)
+		if newMountPoint != oldMountPoint {
+			_ = os.MkdirAll(oldMountPoint, 0o750)
+		}
+		if wasMounted {
+			_, _ = mountLoopWithFallback(context.Background(), rec.ImagePath, oldMountPoint)
+		}
+		restartStopped()
 	}
 
-	if (wasMounted || newImgPath != rec.ImagePath || newMountPoint != rec.MountPoint) && !rec.UserUnmounted {
+	if newMountPoint != oldMountPoint {
+		if err := os.MkdirAll(newMountPoint, 0o750); err != nil {
+			rollbackMovedImage()
+			return CMQuotaVolume{}, fmt.Errorf("create new mount point: %w", err)
+		}
+		_ = os.Remove(oldMountPoint)
+	}
+
+	if (wasMounted || newImgPath != rec.ImagePath || newMountPoint != oldMountPoint) && !rec.UserUnmounted {
 		if onProgress != nil {
 			onProgress("Mounting disk at target location...", 95, int64(rec.QuotaBytes), int64(rec.QuotaBytes), 0, 0)
 		}
-		if out, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", newImgPath, newMountPoint).CombinedOutput(); err != nil {
+		if out, err := mountLoopWithFallback(ctx, newImgPath, newMountPoint); err != nil {
+			rollbackMovedImage()
 			return CMQuotaVolume{}, fmt.Errorf("mount moved quota volume failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 
-	rec.ProjectID = ""
+	// Update compose.yaml / meta.json references if the mount point changed, then restart/redeploy containers.
+	if newMountPoint != oldMountPoint && len(affectedProjects) > 0 {
+		for _, ap := range affectedProjects {
+			if raw, rerr := os.ReadFile(ap.ComposeFile); rerr == nil {
+				updated := strings.ReplaceAll(string(raw), oldMountPoint, newMountPoint)
+				if updated != string(raw) {
+					_ = writeFileAtomic(ap.ComposeFile, []byte(updated), 0o644)
+				}
+			}
+			if meta, ok := readCMProjectMetaFile(ap.Path); ok {
+				for mi := range meta.Mounts {
+					if strings.HasPrefix(filepath.Clean(meta.Mounts[mi].Source), filepath.Clean(oldMountPoint)) {
+						meta.Mounts[mi].Source = strings.Replace(meta.Mounts[mi].Source, oldMountPoint, newMountPoint, 1)
+					}
+				}
+				if mraw, merr := json.MarshalIndent(meta, "", "  "); merr == nil {
+					_ = writeFileAtomic(filepath.Join(ap.Path, "meta.json"), append(mraw, '\n'), 0o644)
+				}
+			}
+			if m.engine != nil && len(stoppedContainerIDs) > 0 {
+				_ = m.engine.ComposeUp(ctx, composeProjectName(ap.Name), ap.ComposeFile, nil)
+			}
+		}
+	} else {
+		restartStopped()
+	}
+
 	rec.ProjectName = newProj
+	rec.ProjectID = ""
+	m.cmMu.RLock()
+	for _, p := range m.cmProjects {
+		if strings.EqualFold(p.Name, newProj) {
+			rec.ProjectID = p.ID
+			break
+		}
+	}
+	m.cmMu.RUnlock()
+	if sid := strings.TrimSpace(req.StorageID); sid != "" {
+		rec.StorageID = sid
+		rec.StorageName = newVolName
+	}
 	rec.VolumeID = newVolID
 	rec.VolumeName = newVolName
 	rec.ImagePath = newImgPath
@@ -1184,6 +1357,7 @@ func (m *Manager) MoveQuotaVolumeWithProgress(ctx context.Context, id string, re
 	m.cmVDisks[rec.ID] = &rec
 	m.cmMu.Unlock()
 	m.saveCMVDisksToVault()
+	m.InvalidateCMCaches()
 	m.appendCMLogScoped("INFO", actor, newProj, "", "Moved quota volume %s to project %s (%s)", rec.Name, newProj, rec.ImagePath)
 	return rec, nil
 }
@@ -1208,12 +1382,11 @@ func moveQuotaImageWithProgress(ctx context.Context, src, dst string, onProgress
 	}
 	defer func() { _ = in.Close() }()
 
-	tmpDst := dst + ".puqtmp"
-	_ = os.Remove(tmpDst)
-	out, err := os.OpenFile(tmpDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(dst+"."+randomCMID("tmp")+".puqtmp", os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
+	tmpDst := out.Name()
 
 	cleanupTmp := func() {
 		_ = out.Close()
@@ -1429,7 +1602,7 @@ func (m *Manager) ReconcileQuotaVolumes(ctx context.Context) {
 			continue
 		}
 		_ = os.MkdirAll(v.MountPoint, 0o755)
-		if _, err := exec.CommandContext(ctx, "mount", "-o", "loop,discard", v.ImagePath, v.MountPoint).CombinedOutput(); err == nil {
+		if _, err := mountLoopWithFallback(ctx, v.ImagePath, v.MountPoint); err == nil {
 			newlyMounted = append(newlyMounted, v)
 		}
 	}
@@ -1458,6 +1631,39 @@ func (m *Manager) UnmountAllQuotaVolumes(ctx context.Context) {
 			_, _ = exec.CommandContext(ctx, "umount", v.MountPoint).CombinedOutput()
 		}
 	}
+}
+
+func (m *Manager) hasPendingVDiskOpForPath(mountPath string) bool {
+	if m == nil {
+		return false
+	}
+	cleanTarget := filepath.Clean(strings.TrimSpace(mountPath))
+	if cleanTarget == "" {
+		return false
+	}
+	m.cmOpsMu.RLock()
+	defer m.cmOpsMu.RUnlock()
+	for _, st := range m.cmOps {
+		op := st.snapshot()
+		if op.Status != "queued" && op.Status != "running" {
+			continue
+		}
+		if op.Kind != "vdisk_create" && op.Kind != "vdisk_move" && op.Kind != "vdisk_import" {
+			continue
+		}
+		proj := sanitizeCMName(op.ProjectName)
+		if proj == "" {
+			proj = "shared"
+		}
+		disk := sanitizeCMName(op.Target)
+		if disk != "" {
+			expectedMP := filepath.Join(defaultVDiskMountDir, proj, disk)
+			if cleanTarget == expectedMP || strings.HasPrefix(cleanTarget, expectedMP+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EnsureProjectQuotaVolumesMounted ensures every quota volume referenced by a project is mounted before Compose starts.
@@ -1503,19 +1709,40 @@ func (m *Manager) EnsureProjectQuotaVolumesMounted(ctx context.Context, proj CMP
 	}
 
 	for _, p := range refPaths {
-		var matched *CMQuotaVolume
-		for i := range disks {
-			mp := filepath.Clean(disks[i].MountPoint)
-			if p == mp || strings.HasPrefix(p, mp+"/") {
-				matched = &disks[i]
-				break
+		findMatched := func() *CMQuotaVolume {
+			m.cmMu.RLock()
+			defer m.cmMu.RUnlock()
+			for _, d := range m.cmVDisks {
+				mp := filepath.Clean(d.MountPoint)
+				if p == mp || strings.HasPrefix(p, mp+"/") {
+					cp := *d
+					return &cp
+				}
 			}
+			return nil
+		}
+		matched := findMatched()
+		if matched == nil && m.hasPendingVDiskOpForPath(p) {
+			ticker := time.NewTicker(300 * time.Millisecond)
+			for matched == nil && m.hasPendingVDiskOpForPath(p) {
+				select {
+				case <-ctx.Done():
+					ticker.Stop()
+					return ctx.Err()
+				case <-ticker.C:
+					matched = findMatched()
+				}
+			}
+			ticker.Stop()
 		}
 		if matched == nil {
 			return fmt.Errorf("quota volume path %s is not registered; import or create the quota volume before starting", p)
 		}
 		if _, merr := m.MountQuotaVolume(ctx, matched.ID, "auto"); merr != nil {
 			return fmt.Errorf("cannot mount required quota volume %s (%s): %w", matched.Name, matched.MountPoint, merr)
+		}
+		if proj.AutoCreateDirs && strings.HasPrefix(p, filepath.Clean(matched.MountPoint)+"/") {
+			_ = os.MkdirAll(p, 0o755)
 		}
 	}
 	return nil
@@ -1572,6 +1799,9 @@ func (m *Manager) findContainersUsingPath(ctx context.Context, targetPrefix stri
 	var ids []string
 	cleanPrefix := filepath.Clean(targetPrefix)
 	for _, r := range rows {
+		if !strings.EqualFold(r.State, "running") {
+			continue
+		}
 		ins, err := m.engine.InspectContainer(ctx, r.ID)
 		if err != nil {
 			continue
@@ -1598,6 +1828,9 @@ func (m *Manager) findRunningContainerNamesUsingPath(ctx context.Context, target
 	var names []string
 	cleanPrefix := filepath.Clean(targetPrefix)
 	for _, r := range rows {
+		if !strings.EqualFold(r.State, "running") {
+			continue
+		}
 		ins, err := m.engine.InspectContainer(ctx, r.ID)
 		if err != nil {
 			continue
@@ -1656,7 +1889,31 @@ func refreshQuotaVolumeStatsWithVolumes(v *CMQuotaVolume, mountedPrefixes []stri
 		}
 	}
 
+	parentVolID := v.VolumeID
+	if parentVolID == "" {
+		parentVolID = storage.ExtractManagedVolumeID(v.ImagePath)
+	}
+	var parentState storage.VolumeMountState
+	hasParentManagedVol := parentVolID != ""
+	if hasParentManagedVol {
+		parentState = storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", parentVolID))
+	}
+
 	switch {
+	case hasParentManagedVol && !parentState.Mounted:
+		v.Status = "crashed"
+		v.StorageBroken = true
+		v.StatusMessage = "Backing storage pool/volume is crashed or unmounted"
+	case hasParentManagedVol && parentState.ReadOnly:
+		v.Status = "read_only"
+		v.ReadOnly = true
+		v.StorageBroken = true
+		v.StatusMessage = "Backing storage volume is mounted read-only (I/O error)"
+	case v.Mounted && storage.IsMountReadOnly(v.MountPoint):
+		v.Status = "read_only"
+		v.ReadOnly = true
+		v.StorageBroken = true
+		v.StatusMessage = "Quota volume is mounted read-only (I/O error)"
 	case !parentMounted && !v.Mounted:
 		v.Status = "volume_locked"
 		v.StatusMessage = "Parent storage volume is locked or unmounted"

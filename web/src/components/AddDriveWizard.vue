@@ -124,7 +124,7 @@ async function submitAddDrive() {
   stepErr.value = null
   loading.value = true
   try {
-    const res = await fetch(`/api/v1/storage/pools/${props.pool.id}/add-drive`, {
+    const res = await fetch(`/api/v1/storage/pools/${props.pool.id}/add-drive?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -134,7 +134,12 @@ async function submitAddDrive() {
     })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    emit('completed', `Added ${selectedDisks.value.length} drive(s) to ${props.pool.name}.`)
+    emit(
+      'completed',
+      res.status === 202
+        ? `Adding ${selectedDisks.value.length} drive(s) to ${props.pool.name} in Task Queue.`
+        : `Added ${selectedDisks.value.length} drive(s) to ${props.pool.name}.`,
+    )
   } catch (err) {
     stepErr.value = err instanceof Error ? err.message : 'Failed to add drives'
   } finally {

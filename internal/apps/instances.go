@@ -142,6 +142,9 @@ func (m *Manager) EnsureUserInstanceRunning(ctx context.Context, appID, username
 	if app.Status != "running" {
 		return RuntimePaths{}, errors.New("application is stopped; start it in App Center first")
 	}
+	if err := m.checkAppStorageOperational(ctx, app); err != nil {
+		return RuntimePaths{}, err
+	}
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return RuntimePaths{}, errors.New("username is required")

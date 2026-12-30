@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,22 +31,44 @@ type ErrorResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
-// NewUnixHTTPClient returns an HTTP client communicating over a Unix domain socket.
-func NewUnixHTTPClient(socketPath string, timeout time.Duration) *http.Client {
+var (
+	unixTransportMu sync.Mutex
+	unixTransports  = make(map[string]*http.Transport)
+)
+
+func sharedUnixTransport(socketPath string) *http.Transport {
+	clean := filepath.Clean(strings.TrimSpace(socketPath))
+	unixTransportMu.Lock()
+	defer unixTransportMu.Unlock()
+	if tr, ok := unixTransports[clean]; ok {
+		return tr
+	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socketPath)
+			return dialer.DialContext(ctx, "unix", clean)
 		},
-		MaxIdleConns:        16,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     60 * time.Second,
 		DisableCompression:  true,
 		TLSHandshakeTimeout: 5 * time.Second,
 	}
+	unixTransports[clean] = tr
+	return tr
+}
+
+// SharedUnixHTTPClient returns an HTTP client sharing a pooled Unix domain socket Transport per socketPath.
+func SharedUnixHTTPClient(socketPath string, timeout time.Duration) *http.Client {
 	return &http.Client{
-		Transport: tr,
+		Transport: sharedUnixTransport(socketPath),
 		Timeout:   timeout,
 	}
+}
+
+// NewUnixHTTPClient returns an HTTP client communicating over a Unix domain socket.
+func NewUnixHTTPClient(socketPath string, timeout time.Duration) *http.Client {
+	return SharedUnixHTTPClient(socketPath, timeout)
 }
 
 // ListenUnix binds a Unix domain socket at socketPath, clearing any stale socket file first.

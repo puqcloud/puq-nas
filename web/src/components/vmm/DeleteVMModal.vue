@@ -2,19 +2,19 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { AlertTriangle, Trash2, X } from 'lucide-vue-next'
-import PuqLoader from '../PuqLoader.vue'
-import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 
 const props = defineProps<{
   open: boolean
   vmUuid?: string
   vmName: string
   loading?: boolean
+  storageBroken?: boolean
+  storageError?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'cancel'): void
-  (e: 'confirm', opts: { purgeDisks: boolean; purgeBackups: boolean }): void
+  (e: 'confirm', opts: { purgeDisks: boolean; purgeBackups: boolean; force?: boolean }): void
 }>()
 
 const purgeDisks = ref(true)
@@ -41,8 +41,7 @@ watch(
       class="relative w-full max-w-md overflow-hidden rounded-2xl border p-5 shadow-2xl space-y-4 text-xs"
       style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);"
     >
-      <WindowLoaderOverlay :loading="Boolean(loading)" label="Deleting VM..." />
-      <div :inert="Boolean(loading)" class="space-y-4">
+      <div class="space-y-4">
       <div class="flex items-start justify-between gap-3">
         <div class="flex items-start gap-3">
           <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-400">
@@ -63,6 +62,20 @@ watch(
         >
           <X class="h-4 w-4" />
         </button>
+      </div>
+
+      <div
+        v-if="storageBroken"
+        class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs space-y-1 text-rose-300"
+      >
+        <div class="flex items-center gap-1.5 font-semibold text-rose-400">
+          <AlertTriangle class="h-4 w-4 shrink-0" />
+          <span>Backing Storage Crashed / Unavailable</span>
+        </div>
+        <p class="text-[11px] leading-relaxed" style="color: var(--puq-text-muted);">
+          {{ storageError || 'The storage volume hosting this VM is crashed or read-only.' }}
+          Force Delete will remove the VM configuration and best-effort clean up remaining files, bypassing protection and running locks.
+        </p>
       </div>
 
       <label
@@ -125,10 +138,9 @@ watch(
           type="button"
           :disabled="loading"
           class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-1.5 font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
-          @click="emit('confirm', { purgeDisks, purgeBackups })"
+          @click="emit('confirm', { purgeDisks, purgeBackups, force: Boolean(storageBroken) })"
         >
-          <PuqLoader v-if="loading" variant="spinner" size="xs" />
-          <span>Delete VM</span>
+          <span>{{ storageBroken ? 'Force Delete VM' : 'Delete VM' }}</span>
         </button>
       </div>
       </div>

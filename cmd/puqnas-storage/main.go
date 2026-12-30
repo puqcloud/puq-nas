@@ -85,9 +85,12 @@ func main() {
 	default:
 		srv = api.NewStorageCoreServer(rt)
 		srv.SetExternalMonitor(*externalMonitor)
+		if *gatewaySock != "" {
+			srv.SetEventForwarder(*gatewaySock)
+		}
 		srv.StartCoreBackgroundTasks()
 	}
-	if *gatewaySock != "" {
+	if *gatewaySock != "" && role != "core" {
 		srv.SetEventForwarder(*gatewaySock)
 	}
 

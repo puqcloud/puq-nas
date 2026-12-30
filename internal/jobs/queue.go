@@ -16,11 +16,23 @@ import (
 
 // Job lifecycle statuses tracked by the queue engine.
 const (
-	StatusQueued    = "queued"
-	StatusRunning   = "running"
-	StatusCompleted = "completed"
-	StatusFailed    = "failed"
-	StatusCancelled = "cancelled"
+	StatusQueued     = "queued"
+	StatusRunning    = "running"
+	StatusCancelling = "cancelling"
+	StatusCompleted  = "completed"
+	StatusFailed     = "failed"
+	StatusCancelled  = "cancelled"
+)
+
+// Job zones organize background tasks by subsystem.
+const (
+	ZoneContainers = "containers"
+	ZoneVMM        = "vmm"
+	ZoneApps       = "apps"
+	ZoneStorage    = "storage"
+	ZoneFiles      = "files"
+	ZoneBackup     = "backup"
+	ZoneSystem     = "system"
 )
 
 // Priority levels used to schedule queued background operations.
@@ -33,6 +45,11 @@ const (
 // Job describes one queued, active, or completed background task across PUQ-NAS services.
 type Job struct {
 	ID          string         `json:"id"`
+	Zone        string         `json:"zone,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Phase       string         `json:"phase,omitempty"`
+	Owner       string         `json:"owner,omitempty"`
+	OwnerUID    int            `json:"owner_uid,omitempty"`
 	Type        string         `json:"type"`
 	Service     string         `json:"service"`
 	Target      string         `json:"target"`
@@ -42,6 +59,7 @@ type Job struct {
 	SpeedBps    int64          `json:"speed_bps"`
 	EtaSec      int64          `json:"eta_sec"`
 	Cancellable bool           `json:"cancellable"`
+	Logs        []string       `json:"logs,omitempty"`
 	Payload     map[string]any `json:"payload,omitempty"`
 	Error       string         `json:"error,omitempty"`
 	CreatedAt   string         `json:"created_at"`
@@ -52,6 +70,10 @@ type Job struct {
 
 // EnqueueRequest captures parameters to enqueue a background job.
 type EnqueueRequest struct {
+	Zone        string         `json:"zone,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Owner       string         `json:"owner,omitempty"`
+	OwnerUID    int            `json:"owner_uid,omitempty"`
 	Type        string         `json:"type"`
 	Service     string         `json:"service,omitempty"`
 	Target      string         `json:"target,omitempty"`
@@ -84,6 +106,7 @@ type Queue struct {
 	mu            sync.Mutex
 	maxConcurrent int
 	maxHistory    int
+	zoneLimits    map[string]int
 	runner        RunnerFunc
 	onEvent       func(eventType string, payload any)
 
@@ -92,6 +115,7 @@ type Queue struct {
 	running       map[string]*jobEntry
 	activeTargets map[string]string
 	byID          map[string]*jobEntry
+	mirrored      map[string]Job
 	history       []Job
 
 	closed bool
@@ -108,11 +132,13 @@ func NewQueue(maxConcurrent int, runner RunnerFunc, onEvent func(eventType strin
 	q := &Queue{
 		maxConcurrent: maxConcurrent,
 		maxHistory:    200,
+		zoneLimits:    map[string]int{ZoneBackup: 2},
 		runner:        runner,
 		onEvent:       onEvent,
 		running:       make(map[string]*jobEntry),
 		activeTargets: make(map[string]string),
 		byID:          make(map[string]*jobEntry),
+		mirrored:      make(map[string]Job),
 		wakeCh:        make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 	}
@@ -176,6 +202,9 @@ func (q *Queue) Enqueue(req EnqueueRequest) (Job, bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	j := Job{
 		ID:          fmt.Sprintf("job-%06d", q.seq),
+		Zone:        strings.ToLower(strings.TrimSpace(req.Zone)),
+		Title:       strings.TrimSpace(req.Title),
+		Owner:       strings.TrimSpace(req.Owner),
 		Type:        reqType,
 		Service:     service,
 		Target:      target,
@@ -243,9 +272,15 @@ func (q *Queue) Cancel(id string) (Job, error) {
 			return snap, fmt.Errorf("%w: %s", ErrNotCancellable, id)
 		}
 		ent.cancelRequested = true
+		ent.job.Status = StatusCancelling
+		ent.job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		cancelFn := ent.cancel
 		snap := cloneJob(ent.job)
+		onEvent := q.onEvent
 		q.mu.Unlock()
+		if onEvent != nil {
+			onEvent("job.updated", snap)
+		}
 		if cancelFn != nil {
 			cancelFn()
 		}
@@ -257,28 +292,121 @@ func (q *Queue) Cancel(id string) (Job, error) {
 	return snap, nil
 }
 
+// SetZoneLimit configures the max concurrent running jobs for a specific zone (<=0 clears the limit).
+func (q *Queue) SetZoneLimit(zone string, limit int) {
+	z := strings.ToLower(strings.TrimSpace(zone))
+	if z == "" {
+		return
+	}
+	q.mu.Lock()
+	if limit <= 0 {
+		delete(q.zoneLimits, z)
+	} else {
+		q.zoneLimits[z] = limit
+	}
+	q.mu.Unlock()
+	q.signalWake()
+}
+
+// UpsertMirroredJob mirrors a subsystem background operation (VMM, Apps, CM) into the unified job feed.
+func (q *Queue) UpsertMirroredJob(j Job) Job {
+	j.ID = strings.TrimSpace(j.ID)
+	if j.ID == "" {
+		return Job{}
+	}
+	j.Zone = strings.ToLower(strings.TrimSpace(j.Zone))
+	if len(j.Logs) > 100 {
+		j.Logs = append([]string(nil), j.Logs[len(j.Logs)-100:]...)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if j.UpdatedAt == "" {
+		j.UpdatedAt = now
+	}
+	q.mu.Lock()
+	if existing, ok := q.mirrored[j.ID]; ok {
+		existingTerminal := existing.Status == StatusCompleted || existing.Status == StatusFailed || existing.Status == StatusCancelled
+		incomingActive := j.Status == StatusQueued || j.Status == StatusRunning || j.Status == StatusCancelling
+		if existingTerminal && incomingActive {
+			// Guard against out-of-order progress updates overwriting an already finished job,
+			// while still allowing a genuinely newer run that reuses the same ID (newer StartedAt).
+			if j.StartedAt == "" || existing.StartedAt == "" || j.StartedAt <= existing.StartedAt {
+				snap := cloneJob(existing)
+				q.mu.Unlock()
+				return snap
+			}
+		}
+	}
+	q.mirrored[j.ID] = cloneJob(j)
+	if len(q.mirrored) > q.maxHistory {
+		var oldestID, oldestTS string
+		for id, mj := range q.mirrored {
+			if mj.Status != StatusQueued && mj.Status != StatusRunning && mj.Status != StatusCancelling {
+				if oldestID == "" || mj.UpdatedAt < oldestTS {
+					oldestID = id
+					oldestTS = mj.UpdatedAt
+				}
+			}
+		}
+		if oldestID != "" {
+			delete(q.mirrored, oldestID)
+		}
+	}
+	snap := cloneJob(j)
+	onEvent := q.onEvent
+	q.mu.Unlock()
+	if onEvent != nil {
+		onEvent("job.updated", snap)
+	}
+	return snap
+}
+
 // List returns jobs ordered with running first, then queued, then recent finished history.
 func (q *Queue) List(statusFilter string) []Job {
+	return q.ListByZone(statusFilter, "", "", true)
+}
+
+// ListByZone returns jobs filtered by status, zone, and caller RBAC ownership.
+func (q *Queue) ListByZone(statusFilter, zoneFilter, ownerFilter string, isAdmin bool) []Job {
 	filter := strings.ToLower(strings.TrimSpace(statusFilter))
+	zf := strings.ToLower(strings.TrimSpace(zoneFilter))
+	of := strings.TrimSpace(ownerFilter)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	out := make([]Job, 0, len(q.running)+len(q.queued)+len(q.history))
+	match := func(j Job) bool {
+		if filter != "" && j.Status != filter {
+			return false
+		}
+		if zf != "" && !strings.EqualFold(j.Zone, zf) {
+			return false
+		}
+		if !isAdmin && of != "" && j.Owner != "" && !strings.EqualFold(j.Owner, of) {
+			return false
+		}
+		return true
+	}
+
+	out := make([]Job, 0, len(q.running)+len(q.queued)+len(q.mirrored)+len(q.history))
 	for _, ent := range q.running {
-		if filter == "" || ent.job.Status == filter {
+		if match(ent.job) {
 			out = append(out, cloneJob(ent.job))
+		}
+	}
+	for _, mj := range q.mirrored {
+		if match(mj) {
+			out = append(out, cloneJob(mj))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 
 	for _, ent := range q.queued {
-		if filter == "" || ent.job.Status == filter {
+		if match(ent.job) {
 			out = append(out, cloneJob(ent.job))
 		}
 	}
 	for i := len(q.history) - 1; i >= 0; i-- {
 		h := q.history[i]
-		if filter == "" || h.Status == filter {
+		if match(h) {
 			out = append(out, cloneJob(h))
 		}
 	}
@@ -289,9 +417,11 @@ func (q *Queue) List(statusFilter string) []Job {
 func (q *Queue) Get(id string) (Job, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	ent, ok := q.byID[id]
-	if ok {
+	if ent, ok := q.byID[id]; ok {
 		return cloneJob(ent.job), true
+	}
+	if mj, ok := q.mirrored[id]; ok {
+		return cloneJob(mj), true
 	}
 	for _, h := range q.history {
 		if h.ID == id {
@@ -299,6 +429,73 @@ func (q *Queue) Get(id string) (Job, bool) {
 		}
 	}
 	return Job{}, false
+}
+
+// RemoveMirroredJob deletes a mirrored job by ID.
+func (q *Queue) RemoveMirroredJob(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	q.mu.Lock()
+	_, ok := q.mirrored[id]
+	if ok {
+		delete(q.mirrored, id)
+	}
+	onEvent := q.onEvent
+	q.mu.Unlock()
+	if ok && onEvent != nil {
+		onEvent("job.deleted", map[string]string{"id": id})
+	}
+	return ok
+}
+
+// ClearFinished removes completed, failed, and cancelled jobs from history and mirrored tasks.
+func (q *Queue) ClearFinished(zoneFilter, ownerFilter string, isAdmin bool) int {
+	zf := strings.ToLower(strings.TrimSpace(zoneFilter))
+	of := strings.TrimSpace(ownerFilter)
+	isFinished := func(st string) bool {
+		return st == StatusCompleted || st == StatusFailed || st == StatusCancelled
+	}
+	match := func(j Job) bool {
+		if !isFinished(j.Status) {
+			return false
+		}
+		if zf != "" && zf != "all" && !strings.EqualFold(j.Zone, zf) {
+			return false
+		}
+		if !isAdmin && of != "" && j.Owner != "" && !strings.EqualFold(j.Owner, of) {
+			return false
+		}
+		return true
+	}
+
+	q.mu.Lock()
+	removed := 0
+	kept := make([]Job, 0, len(q.history))
+	for _, h := range q.history {
+		if match(h) {
+			removed++
+			if ent, ok := q.byID[h.ID]; ok && isFinished(ent.job.Status) {
+				delete(q.byID, h.ID)
+			}
+			continue
+		}
+		kept = append(kept, h)
+	}
+	q.history = kept
+	for id, mj := range q.mirrored {
+		if match(mj) {
+			delete(q.mirrored, id)
+			removed++
+		}
+	}
+	onEvent := q.onEvent
+	q.mu.Unlock()
+	if removed > 0 && onEvent != nil {
+		onEvent("jobs.changed", map[string]any{"cleared": removed, "zone": zf})
+	}
+	return removed
 }
 
 // Active returns all currently queued and running jobs.
@@ -401,10 +598,29 @@ func (q *Queue) dispatchReady() {
 	for len(q.running)+len(batch) < q.maxConcurrent {
 		pickedIdx := -1
 		for idx, ent := range q.queued {
-			if _, busy := q.activeTargets[ent.job.Target]; !busy {
-				pickedIdx = idx
-				break
+			if _, busy := q.activeTargets[ent.job.Target]; busy {
+				continue
 			}
+			if z := ent.job.Zone; z != "" {
+				if lim, hasLim := q.zoneLimits[z]; hasLim && lim > 0 {
+					zCount := 0
+					for _, r := range q.running {
+						if r.job.Zone == z {
+							zCount++
+						}
+					}
+					for _, b := range batch {
+						if b.job.Zone == z {
+							zCount++
+						}
+					}
+					if zCount >= lim {
+						continue
+					}
+				}
+			}
+			pickedIdx = idx
+			break
 		}
 		if pickedIdx < 0 {
 			break

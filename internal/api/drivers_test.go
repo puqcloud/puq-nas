@@ -74,6 +74,7 @@ func TestDriverManagerAPIRBACAndLicenseGate(t *testing.T) {
 
 	// Non-admin install -> 403
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/drivers/virtio-qemu-guest/install", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(opCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -83,6 +84,7 @@ func TestDriverManagerAPIRBACAndLicenseGate(t *testing.T) {
 
 	// Admin install before license acceptance -> 428 Precondition Required
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/drivers/virtio-qemu-guest/install", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -93,6 +95,7 @@ func TestDriverManagerAPIRBACAndLicenseGate(t *testing.T) {
 	// Admin accept license -> 200
 	acceptBody, _ := json.Marshal(map[string]string{"package_id": "virtio-qemu-guest"})
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/drivers/licenses/accept", bytes.NewReader(acceptBody))
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -102,6 +105,7 @@ func TestDriverManagerAPIRBACAndLicenseGate(t *testing.T) {
 
 	// Admin install after license acceptance -> 200
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/drivers/virtio-qemu-guest/install", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)

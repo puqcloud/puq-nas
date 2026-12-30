@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,8 @@ func (s *Server) registerContainerManagerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}", s.handleCMProjectGet)
 	s.mux.HandleFunc("PUT /api/v1/docker/projects/{id}", s.handleCMProjectUpdate)
 	s.mux.HandleFunc("DELETE /api/v1/docker/projects/{id}", s.handleCMProjectDelete)
+	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}/delete-preview", s.handleCMProjectDeletePreview)
+	s.mux.HandleFunc("POST /api/v1/docker/projects/{id}/relocate", s.handleCMProjectRelocate)
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}/export", s.handleCMProjectExport)
 	s.mux.HandleFunc("GET /api/v1/docker/projects/{id}/logs", s.handleCMProjectLogs)
 	s.mux.HandleFunc("POST /api/v1/docker/projects/{id}/{action}", s.handleCMProjectAction)
@@ -81,8 +84,42 @@ func (s *Server) registerContainerManagerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/docker/registries/{id}", s.handleCMRegistryDelete)
 
 	s.mux.HandleFunc("GET /api/v1/docker/networks", s.handleCMNetworksList)
+	s.mux.HandleFunc("GET /api/v1/docker/networks/interfaces", s.handleCMNetworkInterfaces)
 	s.mux.HandleFunc("POST /api/v1/docker/networks", s.handleCMNetworkCreate)
 	s.mux.HandleFunc("DELETE /api/v1/docker/networks/{id}", s.handleCMNetworkDelete)
+
+	s.mux.HandleFunc("GET /api/v1/docker/storages", s.handleCMStoragesList)
+	s.mux.HandleFunc("POST /api/v1/docker/storages", s.handleCMStorageAdd)
+	s.mux.HandleFunc("PUT /api/v1/docker/storages/{id}", s.handleCMStorageUpdate)
+	s.mux.HandleFunc("DELETE /api/v1/docker/storages/{id}", s.handleCMStorageDelete)
+	s.mux.HandleFunc("POST /api/v1/docker/storages/{id}/default", s.handleCMStorageSetDefault)
+	s.mux.HandleFunc("GET /api/v1/docker/storages/{id}/inspect", s.handleCMStorageInspect)
+	s.mux.HandleFunc("POST /api/v1/docker/storages/{id}/cleanup", s.handleCMStorageCleanup)
+
+	s.mux.HandleFunc("GET /api/v1/docker/backups", s.handleCMBackupsList)
+	s.mux.HandleFunc("GET /api/v1/docker/backups/inspect", s.handleCMBackupInspect)
+	s.mux.HandleFunc("POST /api/v1/docker/backups", s.handleCMBackupCreate)
+	s.mux.HandleFunc("PATCH /api/v1/docker/backups/meta", s.handleCMBackupMetaUpdate)
+	s.mux.HandleFunc("DELETE /api/v1/docker/backups", s.handleCMBackupDelete)
+	s.mux.HandleFunc("POST /api/v1/docker/backups/move", s.handleCMBackupMove)
+	s.mux.HandleFunc("POST /api/v1/docker/backups/restore", s.handleCMBackupRestore)
+
+	s.mux.HandleFunc("GET /api/v1/docker/backup-jobs", s.handleCMBackupJobsList)
+	s.mux.HandleFunc("POST /api/v1/docker/backup-jobs", s.handleCMBackupJobSave)
+	s.mux.HandleFunc("PUT /api/v1/docker/backup-jobs/{id}", s.handleCMBackupJobSave)
+	s.mux.HandleFunc("DELETE /api/v1/docker/backup-jobs/{id}", s.handleCMBackupJobDelete)
+	s.mux.HandleFunc("POST /api/v1/docker/backup-jobs/{id}/run", s.handleCMBackupJobRun)
+
+	s.mux.HandleFunc("POST /internal/v1/docker/storages/sync", s.handleInternalCMStorageSync)
+	s.mux.HandleFunc("DELETE /internal/v1/docker/storages/sync/{id}", s.handleInternalCMStorageUnsync)
+	s.mux.HandleFunc("POST /internal/v1/docker/restore-stream/begin", s.handleInternalCMRestoreBegin)
+	s.mux.HandleFunc("POST /internal/v1/docker/restore-stream/progress", s.handleInternalCMRestoreProgress)
+	s.mux.HandleFunc("POST /internal/v1/docker/restore-stream/finish", s.handleInternalCMRestoreFinish)
+	s.mux.HandleFunc("POST /internal/v1/docker/backup-stream/begin", s.handleInternalCMBackupBegin)
+	s.mux.HandleFunc("POST /internal/v1/docker/backup-stream/progress", s.handleInternalCMBackupProgress)
+	s.mux.HandleFunc("POST /internal/v1/docker/backup-stream/finish", s.handleInternalCMBackupFinish)
+	s.mux.HandleFunc("GET /internal/v1/apps/gc/scan", s.handleInternalAppsGCScan)
+	s.mux.HandleFunc("POST /internal/v1/apps/gc/clean", s.handleInternalAppsGCClean)
 
 	s.mux.HandleFunc("GET /api/v1/docker/logs", s.handleCMLogsList)
 	s.mux.HandleFunc("DELETE /api/v1/docker/logs", s.handleCMLogsClear)
@@ -118,6 +155,8 @@ func writeCMError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
 	if errors.Is(err, os.ErrNotExist) {
 		status = http.StatusNotFound
+	} else if errors.Is(err, ErrCMConflict) {
+		status = http.StatusConflict
 	} else if strings.Contains(strings.ToLower(err.Error()), "forbidden") {
 		status = http.StatusForbidden
 	}
@@ -165,6 +204,15 @@ func (s *Server) handleCMProjectCreate(w http.ResponseWriter, r *http.Request) {
 	var body CreateUserProjectRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil {
 		writeAppError(w, http.StatusBadRequest, "invalid project payload")
+		return
+	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartCreateProjectOperation(body, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 		return
 	}
 	detail, err := s.mgr.CreateUserProject(r.Context(), body, cmActor(r))
@@ -263,6 +311,15 @@ func (s *Server) handleCMProjectImport(w http.ResponseWriter, r *http.Request) {
 			writeCMError(w, err)
 			return
 		}
+	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartImportProjectOperation(req, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
 	}
 	detail, err := s.mgr.ImportUserProject(r.Context(), req, cmActor(r))
 	if err != nil {
@@ -410,10 +467,22 @@ func (s *Server) handleCMProjectDelete(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
-	delFiles := r.URL.Query().Get("delete_files") == "true" || r.URL.Query().Get("delete_files") == "1"
+	q := r.URL.Query()
+	delFiles := q.Get("delete_files") == "true" || q.Get("delete_files") == "1"
+	removeImages := q.Get("remove_images") == "true" || q.Get("remove_images") == "1"
+	async := q.Get("async") == "true" || q.Get("async") == "1"
 	var delVDisks []string
-	if raw := strings.TrimSpace(r.URL.Query().Get("delete_vdisks")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("delete_vdisks")); raw != "" {
 		delVDisks = strings.Split(raw, ",")
+	}
+	if async {
+		op, err := s.mgr.StartDeleteProjectOperation(r.PathValue("id"), delFiles, delVDisks, removeImages, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
 	}
 	if err := s.mgr.DeleteUserProject(r.Context(), r.PathValue("id"), delFiles, delVDisks, cmActor(r)); err != nil {
 		writeCMError(w, err)
@@ -862,6 +931,15 @@ func (s *Server) handleCMQuotaVolumeMount(w http.ResponseWriter, r *http.Request
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartMountQuotaVolumeOperation(r.PathValue("id"), cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	rec, err := s.mgr.MountQuotaVolume(r.Context(), r.PathValue("id"), cmActor(r))
 	if err != nil {
 		writeCMError(w, err)
@@ -872,6 +950,15 @@ func (s *Server) handleCMQuotaVolumeMount(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleCMQuotaVolumeUnmount(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartUnmountQuotaVolumeOperation(r.PathValue("id"), cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 		return
 	}
 	rec, err := s.mgr.UnmountQuotaVolume(r.Context(), r.PathValue("id"), cmActor(r))
@@ -893,6 +980,15 @@ func (s *Server) handleCMQuotaVolumeRelink(w http.ResponseWriter, r *http.Reques
 		writeAppError(w, http.StatusBadRequest, "image_path is required")
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartRelinkQuotaVolumeOperation(r.PathValue("id"), body.ImagePath, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	rec, err := s.mgr.RelinkQuotaVolume(r.Context(), r.PathValue("id"), body.ImagePath, cmActor(r))
 	if err != nil {
 		writeCMError(w, err)
@@ -906,6 +1002,15 @@ func (s *Server) handleCMQuotaVolumeDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	keepFile := r.URL.Query().Get("keep_file") == "true" || r.URL.Query().Get("keep_file") == "1"
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartDeleteQuotaVolumeOperation(r.PathValue("id"), keepFile, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	if err := s.mgr.DeleteQuotaVolumeWithOpts(r.Context(), r.PathValue("id"), keepFile, cmActor(r)); err != nil {
 		writeCMError(w, err)
 		return
@@ -989,6 +1094,15 @@ func (s *Server) handleCMImageImport(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, http.StatusBadRequest, "image tar archive body is required")
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartImportImageTarOperation(r.URL.Query().Get("name"), data, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	if err := s.mgr.ImportUserImageTar(r.Context(), data, cmActor(r)); err != nil {
 		writeCMError(w, err)
 		return
@@ -1022,6 +1136,15 @@ func (s *Server) handleCMImageDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartDeleteImageOperation(r.PathValue("id"), force, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	if err := s.mgr.RemoveUserImage(r.Context(), r.PathValue("id"), force, cmActor(r)); err != nil {
 		writeCMError(w, err)
 		return
@@ -1112,6 +1235,15 @@ func (s *Server) handleCMNetworkCreate(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, http.StatusBadRequest, "invalid network payload")
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartCreateNetworkOperation(body, cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	id, err := s.mgr.CreateUserNetwork(r.Context(), body, cmActor(r))
 	if err != nil {
 		writeCMError(w, err)
@@ -1124,11 +1256,354 @@ func (s *Server) handleCMNetworkDelete(w http.ResponseWriter, r *http.Request) {
 	if !requireContainerManagerOrAdmin(w, r) {
 		return
 	}
+	if r.URL.Query().Get("async") == "1" {
+		op, err := s.mgr.StartDeleteNetworkOperation(r.PathValue("id"), cmActor(r))
+		if err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return
+	}
 	if err := s.mgr.DeleteUserNetwork(r.Context(), r.PathValue("id"), cmActor(r)); err != nil {
 		writeCMError(w, err)
 		return
 	}
 	writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleCMNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	ifaces, err := s.mgr.ListCMHostNetworkInterfaces()
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"interfaces": ifaces})
+}
+
+func (s *Server) handleCMProjectDeletePreview(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	prev, err := s.mgr.GetProjectDeletePreview(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, prev)
+}
+
+func (s *Server) handleCMProjectRelocate(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body struct {
+		TargetStorageID string `json:"target_storage_id"`
+		IncludeVolumes  bool   `json:"include_volumes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid relocate payload")
+		return
+	}
+	op, err := s.mgr.StartRelocateProjectOperation(r.PathValue("id"), body.TargetStorageID, body.IncludeVolumes, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+}
+
+func (s *Server) handleCMStoragesList(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"storages": s.mgr.ListCMStoragePools(r.Context())})
+}
+
+func (s *Server) handleCMStorageAdd(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body CMStoragePoolRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid storage payload")
+		return
+	}
+	pool, err := s.mgr.AddCMStoragePool(r.Context(), body, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusCreated, pool)
+}
+
+func (s *Server) handleCMStorageUpdate(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body CMStoragePoolRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid storage payload")
+		return
+	}
+	pool, err := s.mgr.UpdateCMStoragePool(r.Context(), r.PathValue("id"), body, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, pool)
+}
+
+func (s *Server) handleCMStorageDelete(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+	if err := s.mgr.DeleteCMStoragePoolWithOptions(r.Context(), r.PathValue("id"), cmActor(r), force); err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleCMStorageSetDefault(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	if err := s.mgr.SetDefaultCMStoragePool(r.PathValue("id"), cmActor(r)); err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"default": r.PathValue("id")})
+}
+
+func (s *Server) handleCMStorageInspect(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	ins, err := s.mgr.InspectCMStoragePool(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, ins)
+}
+
+func (s *Server) handleCMStorageCleanup(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body struct {
+		Paths []string `json:"paths"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body)
+	op, err := s.mgr.StartStorageCleanupOperation(r.PathValue("id"), body.Paths, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+}
+
+func (s *Server) handleInternalCMStorageSync(w http.ResponseWriter, r *http.Request) {
+	var body CMStoragePoolRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	pool, err := s.mgr.UpsertCMStorageFromRemote(r.Context(), body)
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, pool)
+}
+
+func (s *Server) handleInternalCMStorageUnsync(w http.ResponseWriter, r *http.Request) {
+	if err := s.mgr.RemoveCMStorageFromRemote(r.Context(), r.PathValue("id")); err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleCMBackupsList(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	list := s.mgr.ListCMBackups(r.Context(), q.Get("project_id"), q.Get("storage_id"))
+	writeAppJSON(w, http.StatusOK, map[string]any{"backups": list})
+}
+
+func (s *Server) handleCMBackupInspect(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	uri := strings.TrimSpace(r.URL.Query().Get("backup_uri"))
+	if uri == "" {
+		writeAppError(w, http.StatusBadRequest, "backup_uri is required")
+		return
+	}
+	res, err := s.mgr.InspectCMBackup(r.Context(), uri)
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCMBackupCreate(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body CMBackupRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid backup payload")
+		return
+	}
+	op, err := s.mgr.StartBackupProjectOperation(body, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+}
+
+func (s *Server) handleCMBackupMetaUpdate(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body struct {
+		BackupURI string  `json:"backup_uri"`
+		Protected *bool   `json:"protected,omitempty"`
+		Notes     *string `json:"notes,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid backup meta payload")
+		return
+	}
+	if err := s.mgr.UpdateCMBackupMeta(r.Context(), body.BackupURI, body.Protected, body.Notes, cmActor(r)); err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"updated": true})
+}
+
+func (s *Server) handleCMBackupDelete(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	uri := strings.TrimSpace(r.URL.Query().Get("backup_uri"))
+	if uri == "" {
+		writeAppError(w, http.StatusBadRequest, "backup_uri is required")
+		return
+	}
+	if r.URL.Query().Get("sync") == "1" {
+		if err := s.mgr.DeleteCMBackup(r.Context(), uri, cmActor(r)); err != nil {
+			writeCMError(w, err)
+			return
+		}
+		writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		return
+	}
+	op, err := s.mgr.StartDeleteCMBackupOperation(r.Context(), uri, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"deleted": false, "async": true, "operation": op})
+}
+
+func (s *Server) handleCMBackupMove(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body struct {
+		BackupURI       string `json:"backup_uri"`
+		TargetStorageID string `json:"target_storage_id"`
+		DeleteSource    bool   `json:"delete_source"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid backup move payload")
+		return
+	}
+	op, err := s.mgr.StartMoveCMBackupOperation(r.Context(), body.BackupURI, body.TargetStorageID, body.DeleteSource, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+}
+
+func (s *Server) handleCMBackupRestore(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body CMRestoreRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid restore payload")
+		return
+	}
+	op, err := s.mgr.StartRestoreProjectOperation(body, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+}
+
+func (s *Server) handleCMBackupJobsList(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"jobs": s.mgr.ListCMBackupJobs()})
+}
+
+func (s *Server) handleCMBackupJobSave(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	var body CMBackupJob
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid backup job payload")
+		return
+	}
+	if id := strings.TrimSpace(r.PathValue("id")); id != "" {
+		body.ID = id
+	}
+	saved, err := s.mgr.SaveCMBackupJob(body, cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleCMBackupJobDelete(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	if err := s.mgr.DeleteCMBackupJob(r.PathValue("id"), cmActor(r)); err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleCMBackupJobRun(w http.ResponseWriter, r *http.Request) {
+	if !requireContainerManagerOrAdmin(w, r) {
+		return
+	}
+	op, err := s.mgr.StartRunCMBackupJobOperation(r.PathValue("id"), cmActor(r))
+	if err != nil {
+		writeCMError(w, err)
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 }
 
 func (s *Server) handleCMLogsList(w http.ResponseWriter, r *http.Request) {
@@ -1144,4 +1619,141 @@ func (s *Server) handleCMLogsClear(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mgr.ClearCMLogs(cmActor(r))
 	writeAppJSON(w, http.StatusOK, map[string]any{"cleared": true})
+}
+
+func (s *Server) handleInternalAppsGCScan(w http.ResponseWriter, r *http.Request) {
+	minAge := 0
+	if raw := r.URL.Query().Get("min_age_minutes"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			minAge = v
+		}
+	}
+	now := time.Now().UTC()
+	cutoff := now.Add(-time.Duration(minAge) * time.Minute)
+	pools := s.mgr.ListCMStoragePools(r.Context())
+
+	hasActiveOp := false
+	for _, op := range s.mgr.ListCMOperations() {
+		if op.Status == "running" || op.Status == "queued" {
+			hasActiveOp = true
+			break
+		}
+	}
+
+	type appsGCItem struct {
+		ID               string `json:"id"`
+		Path             string `json:"path"`
+		Subsystem        string `json:"subsystem"`
+		VolumeName       string `json:"volume_name,omitempty"`
+		Reason           string `json:"reason"`
+		SizeBytes        uint64 `json:"size_bytes"`
+		ModifiedAt       string `json:"modified_at,omitempty"`
+		AgeSeconds       int64  `json:"age_seconds"`
+		LockedByActiveOp bool   `json:"locked_by_active_op"`
+	}
+	items := []appsGCItem{}
+	for _, pool := range pools {
+		if pool.Type == "pbs" || pool.Path == "" || !pool.Online {
+			continue
+		}
+		_ = filepath.WalkDir(pool.Path, func(p string, d os.DirEntry, err error) error {
+			if err != nil || p == pool.Path {
+				return nil
+			}
+			name := d.Name()
+			isTemp := strings.HasSuffix(name, ".part") ||
+				strings.HasSuffix(name, ".tmp") ||
+				strings.Contains(name, ".puqtmp") ||
+				strings.HasPrefix(name, ".cm-relocate-") ||
+				strings.HasPrefix(name, ".cm-import-") ||
+				strings.HasPrefix(name, ".backup-tmp-")
+			if !isTemp {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || (minAge > 0 && info.ModTime().After(cutoff)) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			var sz uint64
+			if d.IsDir() {
+				sz = dirSizeBytes(p)
+			} else {
+				sz = uint64(info.Size())
+			}
+			items = append(items, appsGCItem{
+				ID:               name,
+				Path:             p,
+				Subsystem:        "containers",
+				VolumeName:       pool.Name,
+				Reason:           "Container Manager incomplete temporary artifact",
+				SizeBytes:        sz,
+				ModifiedAt:       info.ModTime().UTC().Format(time.RFC3339),
+				AgeSeconds:       int64(now.Sub(info.ModTime()).Seconds()),
+				LockedByActiveOp: hasActiveOp,
+			})
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		})
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleInternalAppsGCClean(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req)
+
+	for _, op := range s.mgr.ListCMOperations() {
+		if op.Status == "running" || op.Status == "queued" {
+			writeAppError(w, http.StatusConflict, "Container Manager operation is active")
+			return
+		}
+	}
+
+	pools := s.mgr.ListCMStoragePools(r.Context())
+	allowedRoots := make([]string, 0, len(pools))
+	for _, pool := range pools {
+		if pool.Type != "pbs" && pool.Path != "" {
+			allowedRoots = append(allowedRoots, filepath.Clean(pool.Path))
+		}
+	}
+	isTempPath := func(clean string) bool {
+		base := filepath.Base(clean)
+		if !strings.HasSuffix(base, ".part") && !strings.HasSuffix(base, ".tmp") && !strings.Contains(base, ".puqtmp") &&
+			!strings.HasPrefix(base, ".cm-relocate-") && !strings.HasPrefix(base, ".cm-import-") && !strings.HasPrefix(base, ".backup-tmp-") {
+			return false
+		}
+		for _, root := range allowedRoots {
+			if strings.HasPrefix(clean, root+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	removed := 0
+	var freed uint64
+	for _, raw := range req.Paths {
+		clean := filepath.Clean(strings.TrimSpace(raw))
+		if !isTempPath(clean) {
+			continue
+		}
+		sz := dirSizeBytes(clean)
+		if sz == 0 {
+			if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+				sz = uint64(info.Size())
+			}
+		}
+		if os.RemoveAll(clean) == nil {
+			removed++
+			freed += sz
+		}
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"removed_count": removed, "freed_bytes": freed})
 }

@@ -13,7 +13,7 @@ const successMsg = ref<string | null>(null)
 const errorMsg = ref<string | null>(null)
 const rebooting = ref(false)
 const powerOverlayMode = ref<'restarting' | 'reconnecting' | null>(null)
-const powerRemainingSec = ref(180)
+const powerRemainingSec = ref(600)
 const powerStatusNote = ref('')
 let powerCountdownTimer: number | null = null
 let powerHealthTimer: number | null = null
@@ -55,7 +55,7 @@ async function triggerReboot() {
 
   clearPowerTimers()
   powerOverlayMode.value = 'restarting'
-  powerRemainingSec.value = 180
+  powerRemainingSec.value = 600
   powerStatusNote.value = 'Rebooting into PUQ-NAS OS...'
 
   powerCountdownTimer = window.setInterval(() => {

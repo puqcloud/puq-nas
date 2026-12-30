@@ -278,7 +278,7 @@ func (m *Manager) handleImageUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
-	_, isAdmin, _ := callerIdentity(r)
+	user, isAdmin, _ := callerIdentity(r)
 	if !isAdmin {
 		writeError(w, http.StatusForbidden, "administrator access required")
 		return
@@ -301,6 +301,8 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 		req.RelPath = strings.TrimSpace(r.URL.Query().Get("rel_path"))
 	}
 
+	targetPath := ""
+	storageID := ""
 	if req.Path != "" {
 		cleanAbs, err := ValidateVMFolderPath(req.Path)
 		if err != nil {
@@ -315,6 +317,7 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 					dir := filepath.Clean(filepath.Join(ds.Path, sub))
 					if strings.HasPrefix(cleanAbs, dir+string(os.PathSeparator)) {
 						allowed = true
+						storageID = ds.ID
 						break
 					}
 				}
@@ -324,6 +327,7 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 						low := strings.ToLower(filepath.Base(cleanAbs))
 						if strings.HasSuffix(low, ".iso") || strings.HasSuffix(low, ".img") {
 							allowed = true
+							storageID = ds.ID
 						}
 					}
 				}
@@ -332,7 +336,6 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		// Refuse to delete any disk or ISO currently referenced by a VM.
 		var inUseBy string
 		for _, v := range m.vms {
 			if v == nil {
@@ -380,7 +383,26 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, fmt.Sprintf("cannot delete file: in use by %s", inUseBy))
 			return
 		}
-		if err := os.Remove(cleanAbs); err != nil && !os.IsNotExist(err) {
+		targetPath = cleanAbs
+	} else {
+		m.mu.RLock()
+		ds := m.datastores[req.StorageID]
+		m.mu.RUnlock()
+		if ds == nil || ds.Path == "" {
+			writeError(w, http.StatusNotFound, "datastore not found")
+			return
+		}
+		cleanRel := filepath.Clean(req.RelPath)
+		if !strings.HasPrefix(cleanRel, "isos/") && !strings.HasPrefix(cleanRel, "images/") {
+			writeError(w, http.StatusBadRequest, "invalid image relative path")
+			return
+		}
+		targetPath = filepath.Join(ds.Path, cleanRel)
+		storageID = ds.ID
+	}
+
+	if r.URL.Query().Get("sync") == "1" {
+		if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -388,24 +410,48 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m.mu.RLock()
-	ds := m.datastores[req.StorageID]
-	m.mu.RUnlock()
-	if ds == nil || ds.Path == "" {
-		writeError(w, http.StatusNotFound, "datastore not found")
+	op, err := m.StartDeleteImageOperation(targetPath, storageID, user)
+	if err != nil {
+		if errors.Is(err, ErrOperationConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cleanRel := filepath.Clean(req.RelPath)
-	if !strings.HasPrefix(cleanRel, "isos/") && !strings.HasPrefix(cleanRel, "images/") {
-		writeError(w, http.StatusBadRequest, "invalid image relative path")
-		return
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "deleting", "async": true, "operation": op})
+}
+
+// StartDeleteImageOperation enqueues an asynchronous deletion task for an ISO or unattached/orphan disk image.
+func (m *Manager) StartDeleteImageOperation(cleanAbs, storageID, actor string) (*VMOperation, error) {
+	cleanAbs = filepath.Clean(strings.TrimSpace(cleanAbs))
+	if cleanAbs == "" || cleanAbs == "." {
+		return nil, errors.New("image path is required")
 	}
-	target := filepath.Join(ds.Path, cleanRel)
-	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if storageID == "" {
+		m.mu.RLock()
+		if ds, _ := m.findDatastoreForAbsPathLocked(cleanAbs); ds != nil {
+			storageID = ds.ID
+		}
+		m.mu.RUnlock()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+	low := strings.ToLower(cleanAbs)
+	kind := "disk_delete"
+	targetType := "disk"
+	if strings.HasSuffix(low, ".iso") || strings.Contains(low, string(os.PathSeparator)+"isos"+string(os.PathSeparator)) {
+		kind = "iso_delete"
+		targetType = "image"
+	}
+	base := filepath.Base(cleanAbs)
+	title := fmt.Sprintf("Delete %s", base)
+	return m.enqueueTrackedOperation(kind, title, "delete", storageID, targetType, cleanAbs, "", "", "", actor, false, false, func(opID string, _ context.Context) (string, error) {
+		m.updateOperation(opID, fmt.Sprintf("Deleting %s", base), 30, -1, -1, -1, -1, cleanAbs)
+		if err := os.Remove(cleanAbs); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		m.appendLog("Warning", actor, "", fmt.Sprintf("Deleted storage object %s.", base))
+		return fmt.Sprintf("Deleted %s", base), nil
+	})
 }
 
 type qemuImgInfo struct {
@@ -686,9 +732,18 @@ func (m *Manager) executeMoveVMDisk(ctx context.Context, opID, vmUUID, diskID, t
 		return "", err
 	}
 	_ = storage.EnsureNOCOWDir(filepath.Dir(dstPath))
+	tmpDst := dstPath + ".converting.part"
+	m.markInFlightPath(tmpDst)
+	m.markInFlightPath(dstPath)
+	defer m.unmarkInFlightPath(tmpDst)
+	defer m.unmarkInFlightPath(dstPath)
 	m.updateOperation(opID, fmt.Sprintf("Converting/migrating to %s (%s)", targetDSName, outFmt), 5, -1, -1, -1, -1, fmt.Sprintf("%s -> %s", srcPath, dstPath))
-	if err := m.runQemuImgConvertWithProgress(ctx, opID, outFmt, srcPath, dstPath); err != nil {
-		_ = os.Remove(dstPath)
+	if err := m.runQemuImgConvertWithProgress(ctx, opID, outFmt, srcPath, tmpDst); err != nil {
+		_ = os.Remove(tmpDst)
+		return "", err
+	}
+	if err := os.Rename(tmpDst, dstPath); err != nil {
+		_ = os.Remove(tmpDst)
 		return "", err
 	}
 
@@ -753,6 +808,8 @@ func (m *Manager) executeLiveMoveVMDisk(
 		return "", err
 	}
 	_ = storage.EnsureNOCOWDir(filepath.Dir(dstPath))
+	m.markInFlightPath(dstPath)
+	defer m.unmarkInFlightPath(dstPath)
 
 	jobID := "mirror-" + diskID
 	mirrorArgs := map[string]any{
@@ -1038,8 +1095,17 @@ func (m *Manager) StartMoveStorageContent(req MoveStorageContentRequest, actor s
 				return "", err
 			}
 			_ = storage.EnsureNOCOWDir(dstDir)
-			if err := m.runQemuImgConvertWithProgress(opCtx, opID, dstFmt, srcPath, dstPath); err != nil {
-				_ = os.Remove(dstPath)
+			tmpDst := dstPath + ".converting.part"
+			m.markInFlightPath(tmpDst)
+			m.markInFlightPath(dstPath)
+			defer m.unmarkInFlightPath(tmpDst)
+			defer m.unmarkInFlightPath(dstPath)
+			if err := m.runQemuImgConvertWithProgress(opCtx, opID, dstFmt, srcPath, tmpDst); err != nil {
+				_ = os.Remove(tmpDst)
+				return "", err
+			}
+			if err := os.Rename(tmpDst, dstPath); err != nil {
+				_ = os.Remove(tmpDst)
 				return "", err
 			}
 			if req.DeleteSource && srcPath != dstPath {
@@ -1109,6 +1175,10 @@ func (m *Manager) StartMoveStorageContent(req MoveStorageContentRequest, actor s
 			}
 		}
 		if req.DeleteSource {
+			dstInfo, serr := os.Stat(dstPath)
+			if serr != nil || dstInfo.Size() != st.Size() {
+				return "", fmt.Errorf("refusing to remove source %s: destination verification failed", srcPath)
+			}
 			_ = os.Remove(srcPath)
 			if kind == "backup" {
 				_ = os.Remove(srcPath + ".notes")

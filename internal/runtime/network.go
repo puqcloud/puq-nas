@@ -39,10 +39,12 @@ var validBondModes = map[string]bool{
 
 // NetworkInterfaceConfig persists user settings for a physical, bond, or bridge interface.
 type NetworkInterfaceConfig struct {
-	Name              string   `json:"name"`
-	Kind              string   `json:"kind"` // physical | bond | bridge
-	BondMode          string   `json:"bond_mode,omitempty"`
-	Slaves            []string `json:"slaves,omitempty"`
+	Name               string   `json:"name"`
+	Kind               string   `json:"kind"` // physical | bond | bridge
+	BondMode           string   `json:"bond_mode,omitempty"`
+	BondXmitHashPolicy string   `json:"bond_xmit_hash_policy,omitempty"` // layer2 | layer2+3 | layer3+4
+	BondLACPRate       string   `json:"bond_lacp_rate,omitempty"`        // fast | slow
+	Slaves             []string `json:"slaves,omitempty"`
 	IPv4Mode          string   `json:"ipv4_mode"` // dhcp | manual
 	IPv4Address       string   `json:"ipv4_address,omitempty"`
 	IPv4Netmask       string   `json:"ipv4_netmask,omitempty"`
@@ -106,9 +108,13 @@ type LiveInterfaceInfo struct {
 	IPv6        []string               `json:"ipv6"`
 	Netmask     string                 `json:"netmask,omitempty"`
 	Gateway     string                 `json:"gateway,omitempty"`
-	IsDefaultGW bool                   `json:"is_default_gw"`
-	Configured  bool                   `json:"configured"`
-	Config      NetworkInterfaceConfig `json:"config"`
+	IsDefaultGW      bool                   `json:"is_default_gw"`
+	Configured       bool                   `json:"configured"`
+	BondHashPolicy   string                 `json:"bond_hash_policy,omitempty"`
+	BondLACPRate     string                 `json:"bond_lacp_rate,omitempty"`
+	LACPPartnerCount int                    `json:"lacp_partner_count,omitempty"`
+	DHCPLeaseActive  bool                   `json:"dhcp_lease_active,omitempty"`
+	Config           NetworkInterfaceConfig `json:"config"`
 }
 
 // NetworkOverview is returned by GET /api/v1/system/network.
@@ -302,6 +308,26 @@ func ValidateNetworkConfig(in NetworkConfig) (NetworkConfig, error) {
 			}
 			if !validBondModes[iface.BondMode] {
 				return cfg, fmt.Errorf("unsupported bond mode %q", iface.BondMode)
+			}
+			if iface.BondMode == "802.3ad" || iface.BondMode == "balance-xor" {
+				switch strings.TrimSpace(iface.BondXmitHashPolicy) {
+				case "", "layer2+3", "layer2", "layer3+4":
+					if iface.BondXmitHashPolicy == "" {
+						iface.BondXmitHashPolicy = "layer2+3"
+					}
+				default:
+					return cfg, fmt.Errorf("unsupported bond xmit_hash_policy %q", iface.BondXmitHashPolicy)
+				}
+			}
+			if iface.BondMode == "802.3ad" {
+				switch strings.TrimSpace(iface.BondLACPRate) {
+				case "", "fast", "slow":
+					if iface.BondLACPRate == "" {
+						iface.BondLACPRate = "fast"
+					}
+				default:
+					return cfg, fmt.Errorf("unsupported bond lacp_rate %q", iface.BondLACPRate)
+				}
 			}
 			if len(iface.Slaves) < 2 {
 				return cfg, fmt.Errorf("bond interface %q requires at least 2 member interfaces", iface.Name)
@@ -624,22 +650,40 @@ func collectLiveInterfaces(cfg NetworkConfig) ([]LiveInterfaceInfo, []system.Rou
 				c.SetDefaultGateway = false
 			}
 		}
+		var bondHashPolicy, bondLACPRate string
+		var lacpPartnerCount int
+		if kind == "bond" {
+			if raw := readSysNetFile(iface.Name, "bonding/xmit_hash_policy"); raw != "" {
+				bondHashPolicy = strings.Fields(raw)[0]
+			}
+			if raw := readSysNetFile(iface.Name, "bonding/lacp_rate"); raw != "" {
+				bondLACPRate = strings.Fields(raw)[0]
+			}
+			if raw := readSysNetFile(iface.Name, "bonding/ad_num_ports"); raw != "" {
+				lacpPartnerCount, _ = strconv.Atoi(strings.TrimSpace(raw))
+			}
+		}
+		_, dhcpErr := os.Stat(udhcpcPIDPath(iface.Name))
 		out = append(out, LiveInterfaceInfo{
-			Name:        iface.Name,
-			Index:       iface.Index,
-			MAC:         iface.HardwareAddr.String(),
-			State:       state,
-			MTU:         iface.MTU,
-			SpeedMbps:   speed,
-			Duplex:      duplex,
-			Kind:        kind,
-			IPv4:        v4s,
-			IPv6:        v6s,
-			Netmask:     primaryMask,
-			Gateway:     gwForNic,
-			IsDefaultGW: iface.Name == defDev,
-			Configured:  hasCfg,
-			Config:      c,
+			Name:             iface.Name,
+			Index:            iface.Index,
+			MAC:              iface.HardwareAddr.String(),
+			State:            state,
+			MTU:              iface.MTU,
+			SpeedMbps:        speed,
+			Duplex:           duplex,
+			Kind:             kind,
+			IPv4:             v4s,
+			IPv6:             v6s,
+			Netmask:          primaryMask,
+			Gateway:          gwForNic,
+			IsDefaultGW:      iface.Name == defDev,
+			Configured:       hasCfg,
+			BondHashPolicy:   bondHashPolicy,
+			BondLACPRate:     bondLACPRate,
+			LACPPartnerCount: lacpPartnerCount,
+			DHCPLeaseActive:  dhcpErr == nil,
+			Config:           c,
 		})
 	}
 
@@ -769,6 +813,7 @@ func (m *Manager) GetNetworkOverview() (NetworkOverview, error) {
 		if sec := int(time.Until(m.pendingNet.deadline).Seconds()); sec > 0 {
 			remainSec = sec
 		}
+		cfg = cloneNetworkConfig(m.pendingNet.nextCfg)
 	}
 	m.mu.Unlock()
 
@@ -1191,8 +1236,60 @@ func applyNetworkToOS(cfg NetworkConfig) error {
 	if os.Geteuid() == 0 {
 		enforcePrimaryDefaultGateway(cfg)
 		ensureConfiguredBridgesForwarding(cfg.Interfaces)
+		syncPolicyRoutingForOverlaps(cfg)
 	}
 	return nil
+}
+
+func syncPolicyRoutingForOverlaps(cfg NetworkConfig) {
+	for pref := 1000; pref < 1100; pref++ {
+		if exec.Command("ip", "rule", "del", "pref", strconv.Itoa(pref)).Run() != nil {
+			// Continue clearing any sparse prefs only if rules exist; break once none left in typical range.
+			if pref > 1016 {
+				break
+			}
+		}
+	}
+	type nicNet struct {
+		dev    string
+		ip     string
+		gw     string
+		subnet string
+	}
+	var active []nicNet
+	subnetCounts := make(map[string]int)
+	for _, iface := range cfg.Interfaces {
+		if iface.IPv4Mode != "manual" || strings.TrimSpace(iface.IPv4Address) == "" {
+			continue
+		}
+		ones := maskToCIDR(iface.IPv4Netmask)
+		_, ipNet, err := net.ParseCIDR(fmt.Sprintf("%s/%d", strings.TrimSpace(iface.IPv4Address), ones))
+		if err != nil {
+			continue
+		}
+		dev := iface.Name
+		if iface.VLANEnabled && iface.VLANID > 0 {
+			dev = fmt.Sprintf("%s.%d", iface.Name, iface.VLANID)
+		}
+		sub := ipNet.String()
+		subnetCounts[sub]++
+		active = append(active, nicNet{dev: dev, ip: strings.TrimSpace(iface.IPv4Address), gw: strings.TrimSpace(iface.IPv4Gateway), subnet: sub})
+	}
+	ruleIdx := 0
+	for _, n := range active {
+		if subnetCounts[n.subnet] < 2 {
+			continue
+		}
+		table := strconv.Itoa(100 + ruleIdx)
+		pref := strconv.Itoa(1000 + ruleIdx)
+		_ = exec.Command("ip", "route", "flush", "table", table).Run()
+		_ = exec.Command("ip", "route", "replace", n.subnet, "dev", n.dev, "src", n.ip, "table", table).Run()
+		if n.gw != "" {
+			_ = exec.Command("ip", "route", "replace", "default", "via", n.gw, "dev", n.dev, "table", table).Run()
+		}
+		_ = exec.Command("ip", "rule", "add", "from", n.ip+"/32", "table", table, "pref", pref).Run()
+		ruleIdx++
+	}
 }
 
 func writeNetworkPolicyEnv(cfg NetworkConfig) {
@@ -1332,8 +1429,24 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 	targetDev := iface.Name
 	switch iface.Kind {
 	case "bond":
+		bondArgs := []string{"type", "bond", "mode", iface.BondMode, "miimon", "100"}
+		if iface.BondMode == "802.3ad" || iface.BondMode == "balance-xor" {
+			hashPol := strings.TrimSpace(iface.BondXmitHashPolicy)
+			if hashPol == "" {
+				hashPol = "layer2+3"
+			}
+			bondArgs = append(bondArgs, "xmit_hash_policy", hashPol)
+		}
+		if iface.BondMode == "802.3ad" {
+			rate := strings.TrimSpace(iface.BondLACPRate)
+			if rate == "" {
+				rate = "fast"
+			}
+			bondArgs = append(bondArgs, "lacp_rate", rate)
+		}
 		if _, err := os.Stat(filepath.Join("/sys/class/net", iface.Name)); os.IsNotExist(err) {
-			if out, err := exec.Command("ip", "link", "add", iface.Name, "type", "bond", "mode", iface.BondMode, "miimon", "100").CombinedOutput(); err != nil {
+			addArgs := append([]string{"link", "add", iface.Name}, bondArgs...)
+			if out, err := exec.Command("ip", addArgs...).CombinedOutput(); err != nil {
 				return fmt.Errorf("create bond %s: %w (%s)", iface.Name, err, strings.TrimSpace(string(out)))
 			}
 		} else {
@@ -1344,7 +1457,8 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 				}
 			}
 			_ = exec.Command("ip", "link", "set", iface.Name, "down").Run()
-			_ = exec.Command("ip", "link", "set", iface.Name, "type", "bond", "mode", iface.BondMode, "miimon", "100").Run()
+			setArgs := append([]string{"link", "set", iface.Name}, bondArgs...)
+			_ = exec.Command("ip", setArgs...).Run()
 		}
 		_ = exec.Command("ip", "link", "set", iface.Name, "up").Run()
 		for _, slave := range iface.Slaves {
@@ -1426,9 +1540,23 @@ func applyInterfaceToOS(iface NetworkInterfaceConfig, defaultGWDev string, isEns
 		stopUDHCPC(addrDev)
 		ones := maskToCIDR(iface.IPv4Netmask)
 		cidr := fmt.Sprintf("%s/%d", strings.TrimSpace(iface.IPv4Address), ones)
-		_ = exec.Command("ip", "-4", "addr", "flush", "dev", addrDev).Run()
-		if out, err := exec.Command("ip", "-4", "addr", "add", cidr, "dev", addrDev).CombinedOutput(); err != nil {
+		// Use replace + selective del so re-applying unchanged IPv4 preserves active Docker NAT conntrack entries.
+		if out, err := exec.Command("ip", "-4", "addr", "replace", cidr, "dev", addrDev).CombinedOutput(); err != nil {
 			return fmt.Errorf("assign IPv4 %s on %s: %w (%s)", cidr, addrDev, err, strings.TrimSpace(string(out)))
+		}
+		if curOut, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", addrDev).Output(); err == nil {
+			for _, line := range strings.Split(string(curOut), "\n") {
+				fields := strings.Fields(line)
+				for i := 0; i+1 < len(fields); i++ {
+					if fields[i] == "inet" {
+						oldCIDR := fields[i+1]
+						if oldCIDR != cidr {
+							_ = exec.Command("ip", "-4", "addr", "del", oldCIDR, "dev", addrDev).Run()
+						}
+						break
+					}
+				}
+			}
 		}
 		_ = exec.Command("ip", "link", "set", addrDev, "up").Run()
 		if (iface.SetDefaultGateway || iface.Name == defaultGWDev) && strings.TrimSpace(iface.IPv4Gateway) != "" {
@@ -1487,8 +1615,9 @@ func buildUDHCPCArgs(iface, hostname string) []string {
 	return []string{
 		"-i", iface,
 		"-b",
-		"-t", "3",
+		"-t", "12",
 		"-T", "2",
+		"-A", "3",
 		"-O", "100",
 		"-O", "101",
 		"-x", "hostname:" + host,

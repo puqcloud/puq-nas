@@ -927,15 +927,8 @@ func isPassivePCIClass(classHex string) bool {
 	return prefix2 == "05" || prefix2 == "06" || prefix2 == "08" || prefix2 == "11"
 }
 
-func isPassiveSystemPCIDevice(vid, did, classHex, slot string) bool {
-	if isPassivePCIClass(classHex) {
-		return true
-	}
-	// Intel Xeon uncore / IMC / QPI registers typically reside on high PCI buses (0x3f, 0x7f, 0xff).
-	if vid == "8086" && (strings.Contains(slot, ":3f:") || strings.Contains(slot, ":7f:") || strings.Contains(slot, ":ff:")) {
-		return true
-	}
-	return false
+func isPassiveSystemPCIDevice(_, _, classHex, _ string) bool {
+	return isPassivePCIClass(classHex)
 }
 
 func classifyPCICategory(classHex string) string {

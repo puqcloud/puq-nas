@@ -12,6 +12,19 @@ import (
 func (s *Server) registerHardwarePowerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/system/hardware-power", s.handleSystemHardwarePower)
 	mux.HandleFunc("PUT /api/v1/system/hardware-power", s.handleSystemHardwarePower)
+	mux.HandleFunc("POST /api/v1/system/hardware-power/test-beep", s.handleSystemHardwarePowerTestBeep)
+}
+
+func (s *Server) handleSystemHardwarePowerTestBeep(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminSession(w, r); !ok {
+		return
+	}
+	supported, triggered, detail := runtime.TriggerHardwareBeep("admin_test")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"supported": supported,
+		"triggered": triggered,
+		"detail":    detail,
+	})
 }
 
 func (s *Server) handleSystemHardwarePower(w http.ResponseWriter, r *http.Request) {

@@ -3,7 +3,7 @@
   "id": "puq-port-probe",
   "name": "PUQ Port Probe",
   "version": "1.0.0",
-  "min_puqnas_version": "0.11.0-dev",
+  "min_puqnas_version": "1.0.0",
   "category": "Networking",
   "developer": "PUQ Software",
   "license": {

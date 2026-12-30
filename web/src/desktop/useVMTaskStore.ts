@@ -10,6 +10,7 @@ const state = reactive<{
   sseConnected: boolean
   lastCompletedSeq: number
   recentlyDeletedVMs: Record<string, number>
+  recentlyDeletedTargets: Record<string, number>
 }>({
   operations: [],
   datastoreNames: {},
@@ -17,6 +18,7 @@ const state = reactive<{
   sseConnected: false,
   lastCompletedSeq: 0,
   recentlyDeletedVMs: {},
+  recentlyDeletedTargets: {},
 })
 
 let datastoresLoadedAt = 0
@@ -61,7 +63,32 @@ export function markVMRecentlyDeleted(vmUuid: string) {
   }, 8000)
 }
 
+export function markTargetRecentlyDeleted(key: string) {
+  if (!key) return
+  state.recentlyDeletedTargets[key] = Date.now() + 10000
+  window.setTimeout(() => {
+    if ((state.recentlyDeletedTargets[key] || 0) <= Date.now()) {
+      delete state.recentlyDeletedTargets[key]
+    }
+  }, 10500)
+}
+
+export function isTargetRecentlyDeleted(key: string): boolean {
+  if (!key) return false
+  const exp = state.recentlyDeletedTargets[key]
+  if (!exp) return false
+  if (exp <= Date.now()) {
+    delete state.recentlyDeletedTargets[key]
+    return false
+  }
+  return true
+}
+
 export function formatVMOpLabel(op: VMOperation): string {
+  if (op.status === 'queued') {
+    const pos = op.queue_position ? `#${op.queue_position}` : ''
+    return `Queued ${pos}`.trim()
+  }
   const cleanPhase = (op.phase || op.title || 'Working').replace(/\s*\(\d+(?:\.\d+)?%\)\s*$/g, '').trim()
   const pct = Math.round(op.percent || 0)
   return `${cleanPhase} (${pct}%)`
@@ -120,6 +147,12 @@ function reconcileTransitions(ops: VMOperation[]) {
     if (op.status === 'completed') {
       if (op.kind === 'vm_delete' && op.vm_uuid) {
         markVMRecentlyDeleted(op.vm_uuid)
+      }
+      if (op.action === 'delete' && op.target_id) {
+        markTargetRecentlyDeleted(op.target_id)
+        if (op.vm_uuid) {
+          markTargetRecentlyDeleted(`${op.vm_uuid}:${op.target_id}`)
+        }
       }
       for (const cb of finishedListeners) {
         try {
@@ -221,10 +254,10 @@ export function useVMTaskStore() {
     if (!pollTimer) {
       pollTimer = window.setInterval(() => {
         state.sseConnected = sseConnected.value
-        if (activeCount.value > 0 || !sseConnected.value) {
+        if (!sseConnected.value) {
           void refreshOperations()
         }
-      }, 1500)
+      }, 3000)
     }
   }
 
@@ -450,6 +483,60 @@ export function useVMTaskStore() {
     )
   }
 
+  function runningOpForVMStorage(vmUuid: string): VMOperation | undefined {
+    if (!vmUuid) return undefined
+    return activeOperations.value.find(
+      (o) =>
+        o.vm_uuid === vmUuid &&
+        (o.kind === 'vm_move_storage' ||
+          o.kind === 'vm_delete' ||
+          o.kind === 'vm_backup' ||
+          o.kind === 'vm_clone' ||
+          o.kind === 'vm_restore')
+    )
+  }
+
+  function runningOpForDiskItem(d: {
+    vm_uuid?: string
+    raw_disk_id?: string
+    disk_id?: string
+    file_path: string
+    orphan?: boolean
+  }): VMOperation | undefined {
+    const rawId = d.raw_disk_id || d.disk_id?.replace(' (unused)', '') || ''
+    const direct = activeOperations.value.find((o) => {
+      if (o.target_type !== 'disk') return false
+      if (d.vm_uuid && o.vm_uuid === d.vm_uuid && rawId && o.target_id === rawId) return true
+      if (d.file_path && o.target_id === d.file_path) return true
+      return false
+    })
+    if (direct) return direct
+    if (!d.orphan && d.vm_uuid) {
+      return activeOperations.value.find(
+        (o) => o.vm_uuid === d.vm_uuid && o.kind === 'vm_move_storage' && o.action === 'move_storage_all'
+      )
+    }
+    return undefined
+  }
+
+  function runningOpForISOPath(fullPath: string): VMOperation | undefined {
+    if (!fullPath) return undefined
+    return activeOperations.value.find(
+      (o) =>
+        (o.target_type === 'iso' || o.target_type === 'image' || o.kind === 'storage_move' || o.kind === 'iso_delete') &&
+        o.target_id === fullPath
+    )
+  }
+
+  function runningOpForBackupPath(filePath: string): VMOperation | undefined {
+    if (!filePath) return undefined
+    return activeOperations.value.find(
+      (o) =>
+        (o.target_type === 'backup' || o.kind === 'storage_move' || o.kind === 'backup_delete') &&
+        o.target_id === filePath
+    )
+  }
+
   return {
     state,
     activeOperations,
@@ -457,12 +544,18 @@ export function useVMTaskStore() {
     runningOpsForVM,
     runningOpForTarget,
     runningOpsForStorage,
+    runningOpForVMStorage,
+    runningOpForDiskItem,
+    runningOpForISOPath,
+    runningOpForBackupPath,
     storageNameById,
     refreshDatastoreNames,
     refreshOperations,
     upsertOperation: upsertVMOperation,
     onOperationFinished: onVMOperationFinished,
     markVMRecentlyDeleted,
+    markTargetRecentlyDeleted,
+    isTargetRecentlyDeleted,
     formatVMOpLabel,
     startStream,
     stopStream,

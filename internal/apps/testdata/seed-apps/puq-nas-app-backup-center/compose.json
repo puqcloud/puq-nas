@@ -1,0 +1,30 @@
+{
+  "services": {
+    "app": {
+      "image": "puqcloud/puq-nas-app-backup-center:1.0.1",
+      "restart": "unless-stopped",
+      "labels": {
+        "io.puqnas.app.id": "puq-nas-app-backup-center",
+        "io.puqnas.app.role": "primary"
+      },
+      "networks": ["internal", "egress"],
+      "environment": {
+        "DEFAULT_MAX_CONCURRENT": "${DEFAULT_MAX_CONCURRENT:-2}"
+      },
+      "healthcheck": {
+        "test": ["CMD", "/puq-app", "-healthcheck"],
+        "interval": "15s",
+        "timeout": "5s",
+        "retries": 3
+      }
+    }
+  },
+  "networks": {
+    "internal": {
+      "internal": true
+    },
+    "egress": {
+      "internal": false
+    }
+  }
+}

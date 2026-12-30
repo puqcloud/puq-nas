@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/backupprovider"
 	"github.com/puqcloud/puq-nas/internal/events"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/storage"
@@ -57,6 +58,9 @@ type Gateway struct {
 	systemHTTP     *http.Client
 	coreHTTP       *http.Client
 	vmHTTP         *http.Client
+	appsHTTP       *http.Client
+	backupTokens   *backupprovider.TokenStore
+	backupProvider *backupprovider.Service
 	publicServer   *http.Server
 	internalServer *http.Server
 	cliServer      *http.Server
@@ -118,8 +122,17 @@ func NewGateway(cfg GatewayConfig) *Gateway {
 		systemHTTP:   svc.NewUnixHTTPClient(cfg.SystemSock, 3*time.Second),
 		coreHTTP:     svc.NewUnixHTTPClient(cfg.StorageSock, 5*time.Second),
 		vmHTTP:       svc.NewUnixHTTPClient(cfg.VMSock, 3*time.Second),
+		appsHTTP:     svc.NewUnixHTTPClient(cfg.AppsSock, 60*time.Second),
 		connGuard:    newSessionConnGuard(),
 	}
+	g.backupTokens = backupprovider.NewTokenStore(g.systemClient, "")
+	g.backupProvider = backupprovider.NewService(backupprovider.ServiceConfig{
+		SystemClient:  svc.NewUnixHTTPClient(cfg.SystemSock, 30*time.Second),
+		StorageClient: svc.NewUnixHTTPClient(cfg.StorageSock, 120*time.Second),
+		VMClient:      svc.NewUnixHTTPClient(cfg.VMSock, 300*time.Second),
+		AppsClient:    svc.NewUnixHTTPClient(cfg.AppsSock, 300*time.Second),
+		Tokens:        g.backupTokens,
+	})
 	if cfg.SupervisorSock != "" {
 		g.supervisor = supervisor.NewClient(cfg.SupervisorSock)
 	}
@@ -192,6 +205,7 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.Handle("/api/v1/apps/", g.withProxyIdentity(appsProxy))
 	mux.Handle("/api/v1/vms", g.withRequiredAppAccess(runtime.AppVirtualMachineManager, g.withProxyIdentity(vmProxy)))
 	mux.Handle("/api/v1/vms/", g.withRequiredAppAccess(runtime.AppVirtualMachineManager, g.withWebSocketSessionGuard(runtime.AppVirtualMachineManager, g.withProxyIdentity(vmProxy))))
+	mux.Handle("/api/v1/vmm/", g.withRequiredAppAccess(runtime.AppVirtualMachineManager, g.withProxyIdentity(vmProxy)))
 	mux.Handle("/api/v1/docker", g.withProxyIdentity(appsProxy))
 	mux.Handle("/api/v1/docker/", g.withWebSocketSessionGuard(runtime.AppContainerManager, g.withProxyIdentity(appsProxy)))
 	mux.Handle("/api/v1/desktop/tray", g.withProxyIdentity(appsProxy))
@@ -199,6 +213,9 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.HandleFunc("/app/", g.handlePublicAppProxy(appsProxy))
 
 	mux.HandleFunc("GET /api/v1/system/terminal", g.handleHostTerminalWS)
+	mux.Handle("/api/v1/backup-provider/", backupprovider.NewHandler(g.backupProvider, backupprovider.ModeRemoteHTTPS))
+	mux.Handle("/api/v1/system/backup-tokens", g.withProxyIdentity(http.HandlerFunc(g.handleBackupTokens)))
+	mux.Handle("/api/v1/system/backup-tokens/{id}", g.withProxyIdentity(http.HandlerFunc(g.handleBackupTokenDelete)))
 	mux.Handle("/api/v1/system/", g.withProxyIdentity(systemProxy))
 	mux.Handle("/api/v1/stage1/", g.withProxyIdentity(systemProxy))
 	mux.HandleFunc("POST /api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +237,7 @@ func (g *Gateway) buildPublicMux() *http.ServeMux {
 	mux.Handle("GET /api/v1/installer/preflight", g.withProxyIdentity(systemProxy))
 
 	if g.cfg.StaticFS != nil {
-		mux.Handle("/", http.FileServer(http.FS(g.cfg.StaticFS)))
+		mux.Handle("/", newWebUIStaticHandler(g.cfg.StaticFS))
 	}
 	return mux
 }
@@ -233,6 +250,8 @@ func routeStorageRequest(storageProxy, maintProxy, filesProxy *httputil.ReverseP
 			filesProxy.ServeHTTP(w, r)
 		case p == "/api/v1/storage/locations" ||
 			strings.HasPrefix(p, "/api/v1/storage/locations/") ||
+			p == "/api/v1/storage/gc" ||
+			strings.HasPrefix(p, "/api/v1/storage/gc/") ||
 			strings.HasPrefix(p, "/api/v1/storage/migrations/") ||
 			strings.HasPrefix(p, "/api/v1/storage/wipe/") ||
 			p == "/api/v1/storage/benchmarks" ||
@@ -396,6 +415,74 @@ func stripPublicPUQHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (g *Gateway) handleBackupTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-PUQ-Is-Admin") != "true" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin privileges required"})
+		return
+	}
+	if g.backupTokens == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "backup token store unavailable"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		tokens, err := g.backupTokens.ListTokens()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tokens":          tokens,
+			"tls_cert_sha256": g.backupTokens.ServerTLSSHA256(),
+		})
+	case http.MethodPost:
+		var req struct {
+			ClientName string `json:"client_name"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
+			return
+		}
+		info, plain, err := g.backupTokens.IssueToken(req.ClientName, r.Header.Get("X-PUQ-User"))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"info":            info,
+			"token":           plain,
+			"tls_cert_sha256": g.backupTokens.ServerTLSSHA256(),
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (g *Gateway) handleBackupTokenDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if r.Header.Get("X-PUQ-Is-Admin") != "true" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin privileges required"})
+		return
+	}
+	if g.backupTokens == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "backup token store unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "token id required"})
+		return
+	}
+	if err := g.backupTokens.RevokeToken(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": id})
+}
+
 func (g *Gateway) withProxyIdentity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS != nil {
@@ -419,7 +506,7 @@ func (g *Gateway) withProxyIdentity(next http.Handler) http.Handler {
 		}
 		var vs runtime.ValidatedSession
 		isPeerAuth := false
-		if tok := readSessionToken(r); tok != "" && g.systemClient != nil {
+		if tok := readSessionTokenForRequest(r); tok != "" && g.systemClient != nil {
 			vs = g.systemClient.ValidateSessionInfoWithIP(tok, clientIP)
 		} else if peerVS, ok := cliPeerSessionFromContext(r.Context()); ok {
 			vs = peerVS
@@ -634,7 +721,7 @@ func (g *Gateway) handlePublicAppProxy(appsProxy *httputil.ReverseProxy) http.Ha
 
 		snap := loadSecurityPublicSnapshot(runtime.DefaultSecurityPublicSnap)
 		clientIP := resolveClientIPWithTrust(r, snap.TrustedProxies)
-		tok := readSessionToken(r)
+		tok := readSessionTokenForRequest(r)
 		var vs runtime.ValidatedSession
 		if g.systemClient != nil && tok != "" {
 			vs = g.systemClient.ValidateSessionInfoWithIP(tok, clientIP)

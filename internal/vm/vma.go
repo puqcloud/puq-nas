@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ const (
 	vmaSectorSize      = 4096
 	vmaSectorsPerClust = 16
 	vmaMaxExtentBlocks = 59
+	vmaMaxExtentSectors = vmaMaxExtentBlocks * vmaSectorsPerClust
 	vmaMinHeaderSize   = 4096 + 256*32 // 12288 bytes
 )
 
@@ -315,15 +317,22 @@ func ExtractVMA(path, outDir string, onProgress func(pct float64)) (VMAInspectRe
 		}
 
 		blockCount := int(binary.BigEndian.Uint16(extHdr[6:8]))
-		if blockCount > vmaMaxExtentBlocks {
+		if blockCount > vmaMaxExtentSectors {
 			return res, fmt.Errorf("invalid VMAE block_count %d", blockCount)
 		}
 
-		for b := 0; b < blockCount; b++ {
+		clustersRead := 0
+		sectorsRead := 0
+		for b := 0; b < vmaMaxExtentBlocks; b++ {
 			info := binary.BigEndian.Uint64(extHdr[40+b*8 : 48+b*8])
+			if info == 0 {
+				continue
+			}
 			mask := uint16(info & 0xFFFF)
 			devID := int((info >> 24) & 0xFF)
 			clusterNum := uint64((info >> 32) & 0xFFFFFFFF)
+			clustersRead++
+			sectorsRead += bits.OnesCount16(mask)
 			f := devFiles[devID]
 			for s := 0; s < vmaSectorsPerClust; s++ {
 				if (mask & (1 << s)) == 0 {
@@ -340,6 +349,9 @@ func ExtractVMA(path, outDir string, onProgress func(pct float64)) (VMAInspectRe
 					writtenBytes += vmaSectorSize
 				}
 			}
+		}
+		if blockCount > 0 && blockCount != sectorsRead && blockCount != clustersRead {
+			return res, fmt.Errorf("VMAE block_count mismatch: header=%d sectors=%d clusters=%d", blockCount, sectorsRead, clustersRead)
 		}
 		if onProgress != nil && totalBytes > 0 {
 			pct := float64(writtenBytes) / float64(totalBytes) * 100.0
@@ -429,6 +441,7 @@ func WriteVMA(w io.Writer, configs map[string]string, devices []VMADeviceInfo) e
 	// Stream each device in sparse 64 KiB clusters grouped into 59-block VMAE extents
 	type clusterEntry struct {
 		info uint64
+		mask uint16
 		data []byte
 	}
 	var pending []clusterEntry
@@ -436,9 +449,13 @@ func WriteVMA(w io.Writer, configs map[string]string, devices []VMADeviceInfo) e
 		if len(pending) == 0 {
 			return nil
 		}
+		totalSectors := 0
+		for _, c := range pending {
+			totalSectors += bits.OnesCount16(c.mask)
+		}
 		ext := make([]byte, 512)
 		copy(ext[0:4], vmaExtentMagic)
-		binary.BigEndian.PutUint16(ext[6:8], uint16(len(pending)))
+		binary.BigEndian.PutUint16(ext[6:8], uint16(totalSectors))
 		copy(ext[8:24], uuidBytes[:])
 		for i, c := range pending {
 			binary.BigEndian.PutUint64(ext[40+i*8:48+i*8], c.info)
@@ -489,6 +506,7 @@ func WriteVMA(w io.Writer, configs map[string]string, devices []VMADeviceInfo) e
 				info := (clusterNum << 32) | (devID << 24) | uint64(mask)
 				pending = append(pending, clusterEntry{
 					info: info,
+					mask: mask,
 					data: append([]byte(nil), nonZero.Bytes()...),
 				})
 				if len(pending) == vmaMaxExtentBlocks {

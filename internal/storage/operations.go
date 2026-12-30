@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
 
@@ -345,6 +347,7 @@ func evaluatePoolHealthViewFull(
 		}
 
 		nonFailedMembers := 0
+		vanishedMembers := 0
 		for _, m := range arr.Members {
 			if strings.Contains(m, "(F)") {
 				partName := m
@@ -356,10 +359,38 @@ func evaluatePoolHealthViewFull(
 					degradedDrives = append(degradedDrives, diskDev)
 				}
 			} else if strings.TrimSpace(m) != "" {
+				partName := strings.TrimSpace(m)
+				if idx := strings.Index(partName, "["); idx > 0 {
+					partName = partName[:idx]
+				}
+				diskDev, _ := partitionDiskAndNumber(filepath.Join("/dev", partName))
+				if len(byDev) > 0 && diskDev != "" {
+					if _, present := byDev[diskDev]; !present {
+						vanishedMembers++
+						degradedDrives = append(degradedDrives, diskDev)
+						continue
+					}
+				}
 				nonFailedMembers++
 				if rebDisk, ok := isMDMemberRebuilding(arr.Name, m, layerSlots, missing > 0); ok {
 					rebuildingDrives = append(rebuildingDrives, rebDisk)
 				}
+			}
+		}
+		if vanishedMembers > 0 {
+			if online >= vanishedMembers {
+				online -= vanishedMembers
+			} else {
+				online = 0
+			}
+			missing += vanishedMembers
+			if arr.SyncStatus != "" && online == 0 {
+				crashed = true
+			}
+			if lTol == 0 && missing > 0 {
+				crashed = true
+			} else if lTol > 0 && missing > lTol && (mdLvl != "raid10" || online == 0) {
+				crashed = true
 			}
 		}
 
@@ -576,6 +607,8 @@ func (m *Manager) persistScrubResult(volID, poolID, timestamp, note string) {
 			if cfg.Volumes[i].ID == volID {
 				cfg.Volumes[i].LastScrubAt = timestamp
 				cfg.Volumes[i].LastScrubResult = note
+				cfg.Volumes[i].ScrubRecommended = false
+				cfg.Volumes[i].UncleanCacheDiscardAt = ""
 				changed = true
 			}
 		}
@@ -795,6 +828,19 @@ func (m *Manager) StartDefrag(volID string) (*ScrubStatus, error) {
 	m.defrags[volID] = st
 	m.mu.Unlock()
 	m.recordVolumeOp(volID, "defrag", "running", st.StartedAt, "", "Running Btrfs defragmentation", "", "")
+	jobs.MirrorJob(jobs.Job{
+		ID:        "storage-defrag-" + volID,
+		Zone:      jobs.ZoneStorage,
+		Title:     "Btrfs Defragmentation (" + vol.Name + ")",
+		Phase:     st.Note,
+		Type:      "storage_defrag",
+		Service:   "storage",
+		Target:    vol.Name,
+		Status:    jobs.StatusRunning,
+		Progress:  15,
+		CreatedAt: st.StartedAt,
+		StartedAt: st.StartedAt,
+	})
 
 	m.emitChange("defrag_started", "info", "File system defragmentation started on "+vol.Name, "Analyze...")
 
@@ -817,11 +863,30 @@ func (m *Manager) StartDefrag(volID string) (*ScrubStatus, error) {
 
 func (m *Manager) setDefragState(volID, state, note string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if cur, ok := m.defrags[volID]; ok {
 		cur.State = state
 		cur.Note = note
 	}
+	m.mu.Unlock()
+	jStatus := jobs.StatusRunning
+	pct := 50
+	if state == "completed" {
+		jStatus = jobs.StatusCompleted
+		pct = 100
+	} else if state == "failed" {
+		jStatus = jobs.StatusFailed
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:       "storage-defrag-" + volID,
+		Zone:     jobs.ZoneStorage,
+		Title:    "Btrfs Defragmentation (" + volID + ")",
+		Phase:    note,
+		Type:     "storage_defrag",
+		Service:  "storage",
+		Target:   volID,
+		Status:   jStatus,
+		Progress: pct,
+	})
 }
 
 // StartBalance triggers asynchronous online Btrfs block group balancing on a volume.
@@ -865,6 +930,19 @@ func (m *Manager) StartBalance(volID string) (*ScrubStatus, error) {
 	m.balances[volID] = st
 	m.mu.Unlock()
 	m.recordVolumeOp(volID, "balance", "running", st.StartedAt, "", "Balancing Btrfs block groups", "-dusage=50 -musage=50", "")
+	jobs.MirrorJob(jobs.Job{
+		ID:        "storage-balance-" + volID,
+		Zone:      jobs.ZoneStorage,
+		Title:     "Btrfs Balance (" + vol.Name + ")",
+		Phase:     st.Note,
+		Type:      "storage_balance",
+		Service:   "storage",
+		Target:    vol.Name,
+		Status:    jobs.StatusRunning,
+		Progress:  15,
+		CreatedAt: st.StartedAt,
+		StartedAt: st.StartedAt,
+	})
 
 	m.emitChange("balance_started", "info", "Btrfs balance started on "+vol.Name, "Balancing Btrfs block groups...")
 
@@ -887,11 +965,30 @@ func (m *Manager) StartBalance(volID string) (*ScrubStatus, error) {
 
 func (m *Manager) setBalanceState(volID, state, note string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if cur, ok := m.balances[volID]; ok {
 		cur.State = state
 		cur.Note = note
 	}
+	m.mu.Unlock()
+	jStatus := jobs.StatusRunning
+	pct := 50
+	if state == "completed" {
+		jStatus = jobs.StatusCompleted
+		pct = 100
+	} else if state == "failed" {
+		jStatus = jobs.StatusFailed
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:       "storage-balance-" + volID,
+		Zone:     jobs.ZoneStorage,
+		Title:    "Btrfs Balance (" + volID + ")",
+		Phase:    note,
+		Type:     "storage_balance",
+		Service:  "storage",
+		Target:   volID,
+		Status:   jStatus,
+		Progress: pct,
+	})
 }
 
 // UpdateVolumeRequest carries editable volume metadata, atime policy, commit interval, threshold alert, and online resize.
@@ -1180,8 +1277,98 @@ func (m *Manager) ApplyUPSCommitPolicy(onBattery bool) error {
 	return nil
 }
 
+func (m *Manager) isPoolCrashed(poolID string, cfg PoolsConfig) bool {
+	if poolID == "" {
+		return false
+	}
+	sysInfo := system.CollectSystemInfoCached(2 * time.Second)
+	_, hasSysBlock := os.Stat("/sys/block")
+	byDev := make(map[string]system.DiskInfo, len(sysInfo.Disks))
+	for _, d := range sysInfo.Disks {
+		if hasSysBlock == nil {
+			if _, err := os.Stat(filepath.Join("/sys/block", filepath.Base(d.DevPath))); err != nil {
+				continue
+			}
+		}
+		byDev[d.DevPath] = d
+	}
+	arrays := system.ReadLiveMDArrays()
+	if len(arrays) == 0 {
+		arrays = sysInfo.Arrays
+	}
+	for _, p := range cfg.Pools {
+		if p.ID == poolID {
+			st, _, _, _, _, _, _, _, _ := evaluatePoolHealthViewFull(p, arrays, byDev, nil, cfg.DeactivatedDisks)
+			return st == "crashed"
+		}
+	}
+	return false
+}
+
+func detachVolumeLoopAndExportMounts(vol VolumeRecord) {
+	if vol.MountPath == "" {
+		return
+	}
+	cleanVolMount := filepath.Clean(vol.MountPath)
+	if loops, err := filepath.Glob("/sys/block/loop*/loop/backing_file"); err == nil {
+		for _, bf := range loops {
+			raw, rerr := os.ReadFile(bf)
+			if rerr != nil {
+				continue
+			}
+			backing := filepath.Clean(strings.TrimSpace(string(raw)))
+			if !strings.HasPrefix(backing, cleanVolMount+"/") {
+				continue
+			}
+			loopName := filepath.Base(filepath.Dir(filepath.Dir(bf)))
+			loopDev := "/dev/" + loopName
+			if mountsRaw, merr := os.ReadFile("/proc/mounts"); merr == nil {
+				for _, line := range strings.Split(string(mountsRaw), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) >= 2 && filepath.Clean(fields[0]) == loopDev {
+						_ = runCmdTimeout(5*time.Second, "", nil, "umount", "-l", fields[1])
+					}
+				}
+			}
+			_ = runCmdTimeout(5*time.Second, "", nil, "losetup", "-d", loopDev)
+		}
+	}
+	if mountsRaw, merr := os.ReadFile("/proc/mounts"); merr == nil {
+		mapperDev := filepath.Join("/dev/mapper", vol.MapperName)
+		for _, line := range strings.Split(string(mountsRaw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			mp := filepath.Clean(fields[1])
+			if strings.HasPrefix(mp, "/export/") && (filepath.Clean(fields[0]) == mapperDev || strings.Contains(line, vol.ID)) {
+				_ = runCmdTimeout(5*time.Second, "", nil, "umount", "-l", mp)
+			}
+		}
+	}
+}
+
+func forceCloseVolumeMapper(vol VolumeRecord, noUdevEnv []string) error {
+	mapperPath := filepath.Join("/dev/mapper", vol.MapperName)
+	if _, err := os.Stat(mapperPath); err != nil {
+		return nil
+	}
+	if err := runCmdTimeout(10*time.Second, "", noUdevEnv, "cryptsetup", "close", vol.MapperName); err == nil {
+		return nil
+	}
+	if err := runCmdTimeout(10*time.Second, "", noUdevEnv, "dmsetup", "remove", "--force", "--retry", vol.MapperName); err == nil {
+		return nil
+	}
+	return fmt.Errorf("close LUKS2 volume %s", vol.MapperName)
+}
+
 // RemoveVolume unmounts Btrfs, closes LUKS2, removes the LVM LV, and deletes the volume record.
 func (m *Manager) RemoveVolume(volID string) error {
+	return m.RemoveVolumeWithOptions(volID, false)
+}
+
+// RemoveVolumeWithOptions unmounts Btrfs, closes LUKS2, removes the LVM LV, and deletes the volume record.
+func (m *Manager) RemoveVolumeWithOptions(volID string, force bool) error {
 	if _, ok := m.rt.MasterKey(); !ok {
 		return errors.New("system is locked in Stage 1")
 	}
@@ -1199,8 +1386,14 @@ func (m *Manager) RemoveVolume(volID string) error {
 	if idx < 0 {
 		return fmt.Errorf("volume %q not found", volID)
 	}
-	if assigned := m.AssignedRolesForVolume(volID); len(assigned) > 0 {
-		return formatAssignedRolesRemovalError("volume", cfg.Volumes[idx].Name, assigned)
+	vol := cfg.Volumes[idx]
+	if m.isPoolCrashed(vol.PoolID, cfg) {
+		force = true
+	}
+	if !force {
+		if assigned := m.AssignedRolesForVolume(volID); len(assigned) > 0 {
+			return formatAssignedRolesRemovalError("volume", vol.Name, assigned)
+		}
 	}
 	releaseLVM, err := m.beginLVMOp("", "Removing Volume")
 	if err != nil {
@@ -1210,14 +1403,18 @@ func (m *Manager) RemoveVolume(volID string) error {
 	m.setDeletingVolume(volID, true)
 	defer m.setDeletingVolume(volID, false)
 
-	vol := cfg.Volumes[idx]
 	noUdevEnv := append(os.Environ(), "DM_DISABLE_UDEV=1")
+	qCtx, qCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	_ = m.notifyVMEngine(qCtx, volID)
+	_ = m.notifyAppsEngine(qCtx, "quiesce", volID, true)
+	qCancel()
+	detachVolumeLoopAndExportMounts(vol)
 
 	if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
-		if err := unmountSubtreeMounts(vol.MountPath, false, false); err != nil {
+		if err := unmountSubtreeMounts(vol.MountPath, false, force); err != nil && !force {
 			return fmt.Errorf("volume %s (%s) has busy nested mount: %w", vol.Name, vol.MountPath, err)
 		}
-		if err := unmountSubtreeMounts(vol.MountPath, true, false); err != nil {
+		if err := unmountSubtreeMounts(vol.MountPath, true, force); err != nil && !force {
 			return fmt.Errorf("unmount volume %s: %w", vol.MountPath, err)
 		}
 	}
@@ -1225,7 +1422,6 @@ func (m *Manager) RemoveVolume(volID string) error {
 	for _, cache := range cfg.Caches {
 		if cache.VolumeID == volID {
 			if err := m.removeSSDCacheWithRecord(cache.ID, cache, cfg, nil); err != nil {
-				// Deleting the volume is destructive; discard a broken cache so cleanup can proceed.
 				_ = m.forceRemoveSSDCacheWithRecord(cache.ID, cache, cfg, nil)
 			}
 			cfg, err = m.loadConfig()
@@ -1248,20 +1444,17 @@ func (m *Manager) RemoveVolume(volID string) error {
 	}
 	_ = os.Remove(vol.MountPath)
 
-	mapperPath := filepath.Join("/dev/mapper", vol.MapperName)
-	if _, err := os.Stat(mapperPath); err == nil {
-		if err := runCmd("", noUdevEnv, "cryptsetup", "close", vol.MapperName); err != nil {
-			return fmt.Errorf("close LUKS2 volume %s: %w", vol.MapperName, err)
-		}
+	if err := forceCloseVolumeMapper(vol, noUdevEnv); err != nil && !force {
+		return err
 	}
 	vgName := filepath.Base(filepath.Dir(vol.LVPath))
 	lvName := vol.LVName
 	if lvName == "" {
 		lvName = filepath.Base(vol.LVPath)
 	}
-	if err := runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", vgName+"/"+lvName); err != nil {
+	if err := runCmdTimeout(15*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", vgName+"/"+lvName); err != nil {
 		if _, pathErr := os.Stat(vol.LVPath); pathErr == nil {
-			if err2 := runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", vol.LVPath); err2 != nil {
+			if err2 := runCmdTimeout(15*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", vol.LVPath); err2 != nil && !force {
 				return fmt.Errorf("remove LV %s: %w", vol.LVPath, err2)
 			}
 		}
@@ -1281,13 +1474,23 @@ func (m *Manager) RemoveVolume(volID string) error {
 	}); err != nil {
 		return err
 	}
+	m.DetachRolesForVolumes([]string{volID})
 	m.purgeSharedFoldersNotInVolumes(remainVols)
+	if force {
+		_ = m.ReconcileFileServices()
+	}
 	return nil
 }
 
 // RemovePool destroys a Storage Pool (optionally cascading removal of its encrypted volumes),
 // tearing down its LVM VG, MD layers, and data partitions >= 3.
 func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
+	return m.RemovePoolWithOptions(poolID, cascadeVolumes, false)
+}
+
+// RemovePoolWithOptions destroys a Storage Pool, supporting force removal when
+// the underlying pool is crashed or unrecoverable.
+func (m *Manager) RemovePoolWithOptions(poolID string, cascadeVolumes, force bool) error {
 	if _, ok := m.rt.MasterKey(); !ok {
 		return errors.New("system is locked in Stage 1")
 	}
@@ -1305,6 +1508,10 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 	if idx < 0 {
 		return fmt.Errorf("pool %q not found", poolID)
 	}
+	if !force && m.isPoolCrashed(poolID, cfg) {
+		force = true
+		cascadeVolumes = true
+	}
 
 	var childVols []VolumeRecord
 	var keepVols []VolumeRecord
@@ -1315,14 +1522,14 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 			keepVols = append(keepVols, v)
 		}
 	}
-	if len(childVols) > 0 && !cascadeVolumes {
+	if len(childVols) > 0 && !cascadeVolumes && !force {
 		return errors.New("pool still contains volumes; remove all volumes before removing the pool")
 	}
-	if len(childVols) > 0 {
-		childIDs := make([]string, 0, len(childVols))
-		for _, v := range childVols {
-			childIDs = append(childIDs, v.ID)
-		}
+	childIDs := make([]string, 0, len(childVols))
+	for _, v := range childVols {
+		childIDs = append(childIDs, v.ID)
+	}
+	if len(childVols) > 0 && !force {
 		if assigned := m.AssignedRolesForVolumes(childIDs); len(assigned) > 0 {
 			return formatAssignedRolesRemovalError("storage pool", cfg.Pools[idx].Name, assigned)
 		}
@@ -1337,11 +1544,16 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		defer m.setDeletingVolume(cv.ID, false)
 	}
 	for _, vol := range childVols {
-		if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted {
-			if err := unmountSubtreeMounts(vol.MountPath, false, false); err != nil {
+		qCtx, qCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_ = m.notifyVMEngine(qCtx, vol.ID)
+		_ = m.notifyAppsEngine(qCtx, "quiesce", vol.ID, true)
+		qCancel()
+		detachVolumeLoopAndExportMounts(vol)
+		if mounted, _, _, _ := inspectBtrfsMount(vol.MountPath); mounted || IsMountReadOnly(vol.MountPath) {
+			if err := unmountSubtreeMounts(vol.MountPath, false, force); err != nil && !force {
 				return fmt.Errorf("volume %s (%s) has busy nested mount: %w", vol.Name, vol.MountPath, err)
 			}
-			if err := unmountSubtreeMounts(vol.MountPath, true, false); err != nil {
+			if err := unmountSubtreeMounts(vol.MountPath, true, force); err != nil && !force {
 				return fmt.Errorf("unmount volume %s: %w", vol.Name, err)
 			}
 		}
@@ -1366,14 +1578,16 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 		}
 		poolCaches = append(poolCaches, cache)
 	}
-	for _, cache := range poolCaches {
-		if err := m.RemoveSSDCache(cache.ID); err != nil {
-			// Removing the pool is destructive; discard a broken cache first.
-			_ = m.ForceRemoveSSDCache(cache.ID)
-		}
-		cfg, err = m.loadConfig()
-		if err != nil {
-			return err
+	if !force {
+		for _, cache := range poolCaches {
+			if err := m.removeSSDCacheWithRecord(cache.ID, cache, cfg, nil); err != nil {
+				// Removing the pool is destructive; discard a broken cache first.
+				_ = m.forceRemoveSSDCacheWithRecord(cache.ID, cache, cfg, nil)
+			}
+			cfg, err = m.loadConfig()
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1381,33 +1595,42 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 	for _, vol := range childVols {
 		_ = os.Remove(vol.MountPath)
 
-		mapperPath := filepath.Join("/dev/mapper", vol.MapperName)
-		if _, err := os.Stat(mapperPath); err == nil {
-			if err := runCmd("", noUdevEnv, "cryptsetup", "close", vol.MapperName); err != nil {
-				return fmt.Errorf("close LUKS2 volume %s: %w", vol.MapperName, err)
-			}
+		if err := forceCloseVolumeMapper(vol, noUdevEnv); err != nil && !force {
+			return err
 		}
-		if _, err := os.Stat(vol.LVPath); err == nil {
-			if err := runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", vol.LVPath); err != nil {
-				return fmt.Errorf("remove LV %s: %w", vol.LVPath, err)
+		if !force {
+			if _, err := os.Stat(vol.LVPath); err == nil {
+				if err := runCmdTimeout(15*time.Second, "", noUdevEnv, "lvm", "lvremove", "-f", "-y", vol.LVPath); err != nil {
+					return fmt.Errorf("remove LV %s: %w", vol.LVPath, err)
+				}
 			}
 		}
 	}
 	cfg.Volumes = keepVols
 
 	pool := cfg.Pools[idx]
-	_, _ = runCmdOutput("lvm", "vgreduce", "--removemissing", "--force", pool.VGName)
-	_ = runCmd("", noUdevEnv, "lvm", "vgchange", "-an", pool.VGName)
-	_ = runCmd("", noUdevEnv, "lvm", "vgremove", "-ff", "-y", pool.VGName)
+	if force && pool.VGName != "" {
+		if dms, gerr := filepath.Glob(filepath.Join("/dev/mapper", strings.ReplaceAll(pool.VGName, "-", "--")+"-*")); gerr == nil {
+			for _, dm := range dms {
+				_ = runCmdTimeout(5*time.Second, "", noUdevEnv, "dmsetup", "remove", "--force", dm)
+			}
+		}
+	}
+	_, _ = runCmdOutputTimeout(10*time.Second, "lvm", "vgreduce", "--removemissing", "--force", pool.VGName)
+	_ = runCmdTimeout(10*time.Second, "", noUdevEnv, "lvm", "vgchange", "-an", pool.VGName)
+	_ = runCmdTimeout(15*time.Second, "", noUdevEnv, "lvm", "vgremove", "-ff", "-y", pool.VGName)
 
 	for _, cache := range poolCaches {
 		for _, part := range cache.Partitions {
-			_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
-			_ = runCmd("", nil, "wipefs", "-a", part)
+			if _, statErr := os.Stat(part); statErr != nil {
+				continue
+			}
+			_ = runCmdTimeout(5*time.Second, "", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
+			_ = runCmdTimeout(5*time.Second, "", nil, "wipefs", "-a", part)
 			disk, pNum := partitionDiskAndNumber(part)
 			if disk != "" && pNum >= 3 {
-				_ = runCmd("", nil, "sgdisk", "-d", strconv.Itoa(pNum), disk)
-				_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", pNum, pNum), disk)
+				_ = runCmdTimeout(5*time.Second, "", nil, "sgdisk", "-d", strconv.Itoa(pNum), disk)
+				_ = runCmdTimeout(5*time.Second, "", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", pNum, pNum), disk)
 			}
 		}
 	}
@@ -1423,24 +1646,27 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 	touchedDisks := make(map[string]bool)
 	for _, layer := range pool.Layers {
 		if layer.MDDev != "" {
-			_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", layer.MDDev)
-			_ = runCmd("", nil, "mdadm", "--stop", layer.MDDev)
+			_ = runCmdTimeout(5*time.Second, "", noUdevEnv, "lvm", "pvremove", "-ff", "-y", layer.MDDev)
+			_ = runCmdTimeout(10*time.Second, "", nil, "mdadm", "--stop", layer.MDDev)
 		}
 		for _, part := range layer.Partitions {
-			if layer.MDLevel == "basic" {
-				_ = runCmd("", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
+			if _, statErr := os.Stat(part); statErr != nil {
+				continue
 			}
-			_ = runCmd("", nil, "mdadm", "--zero-superblock", part)
+			if layer.MDLevel == "basic" {
+				_ = runCmdTimeout(5*time.Second, "", noUdevEnv, "lvm", "pvremove", "-ff", "-y", part)
+			}
+			_ = runCmdTimeout(5*time.Second, "", nil, "mdadm", "--zero-superblock", part)
 			disk, pNum := partitionDiskAndNumber(part)
 			if disk != "" && pNum >= 3 {
-				_ = runCmd("", nil, "sgdisk", "-d", strconv.Itoa(pNum), disk)
-				_ = runCmd("", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", pNum, pNum), disk)
+				_ = runCmdTimeout(5*time.Second, "", nil, "sgdisk", "-d", strconv.Itoa(pNum), disk)
+				_ = runCmdTimeout(5*time.Second, "", nil, "partx", "-d", "--nr", fmt.Sprintf("%d:%d", pNum, pNum), disk)
 				touchedDisks[disk] = true
 			}
 		}
 	}
 	for disk := range touchedDisks {
-		_ = runCmd("", nil, "partx", "-d", "--nr", "3:128", disk)
+		_ = runCmdTimeout(5*time.Second, "", nil, "partx", "-d", "--nr", "3:128", disk)
 	}
 
 	var remainVols []VolumeRecord
@@ -1506,7 +1732,11 @@ func (m *Manager) RemovePool(poolID string, cascadeVolumes bool) error {
 	}); err != nil {
 		return err
 	}
+	m.DetachRolesForVolumes(childIDs)
 	m.purgeSharedFoldersNotInVolumes(remainVols)
+	if force {
+		_ = m.ReconcileFileServices()
+	}
 	return nil
 }
 

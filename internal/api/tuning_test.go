@@ -92,6 +92,7 @@ func TestKernelTuningAPIRBACAndPayload(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/system/kernel-tuning/apply", nil)
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(operatorCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -111,6 +112,7 @@ func TestKernelTuningAPIRBACAndPayload(t *testing.T) {
 	// 5. Operator PUT -> 403 Forbidden
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/system/kernel-tuning", bytes.NewBufferString(`{"mode":"standard"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(operatorCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -121,6 +123,7 @@ func TestKernelTuningAPIRBACAndPayload(t *testing.T) {
 	// 6. Admin invalid mode PUT -> 400 Bad Request
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/system/kernel-tuning", bytes.NewBufferString(`{"mode":"turbo_invalid"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -131,6 +134,7 @@ func TestKernelTuningAPIRBACAndPayload(t *testing.T) {
 	// 6b. Admin invalid writeback_mode PUT -> 400 Bad Request
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/system/kernel-tuning", bytes.NewBufferString(`{"mode":"standard","writeback_mode":"invalid_wb"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)
@@ -141,6 +145,7 @@ func TestKernelTuningAPIRBACAndPayload(t *testing.T) {
 	// 7. Admin valid PUT -> 200 OK & persisted
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/system/kernel-tuning", bytes.NewBufferString(`{"mode":"standard","writeback_mode":"smooth","nic_optimization_enabled":false,"kvm_optimization_enabled":true}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://"+req.Host)
 	req.AddCookie(adminCookie)
 	rec = httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rec, req)

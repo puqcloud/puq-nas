@@ -159,7 +159,7 @@ async function submitChangeRAID() {
   stepErr.value = null
   loading.value = true
   try {
-    const res = await fetch(`/api/v1/storage/pools/${props.pool.id}/change-raid`, {
+    const res = await fetch(`/api/v1/storage/pools/${props.pool.id}/change-raid?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

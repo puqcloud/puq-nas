@@ -6,7 +6,6 @@ import {
   AlertTriangle, Eye, EyeOff, FolderInput, Activity, RefreshCw,
 } from 'lucide-vue-next'
 import PuqLoader from '../PuqLoader.vue'
-import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import VolumePickerModal from './VolumePickerModal.vue'
 import InlineErrorAlert from '../InlineErrorAlert.vue'
 
@@ -272,8 +271,7 @@ watch(projectName, (value) => {
 <template>
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!importing && !inspecting && emit('close')">
     <div class="relative w-full max-w-4xl max-h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-      <WindowLoaderOverlay :loading="importing || inspecting" :label="inspecting ? 'Inspecting project...' : 'Importing project...'" />
-      <div :inert="importing || inspecting" class="flex flex-col flex-1 min-h-0">
+      <div class="flex flex-col flex-1 min-h-0">
       <div class="flex items-center justify-between px-5 py-3.5 border-b" style="background-color: var(--puq-bg-titlebar); border-color: var(--puq-border-strong);">
         <div>
           <div class="font-semibold text-sm">Import Compose Project</div>
@@ -491,7 +489,7 @@ watch(projectName, (value) => {
           <button
             type="button"
             :disabled="!canImport"
-            class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white font-semibold cursor-pointer disabled:opacity-50"
             @click="importProject"
           >
             <PuqLoader variant="spinner" v-if="importing" class="w-3.5 h-3.5" />

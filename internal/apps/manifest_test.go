@@ -145,6 +145,7 @@ func TestValidateAllSDKExamples(t *testing.T) {
 		"puq-cloud-workspace",
 		"puq-notes-stack",
 		"puq-port-probe",
+		"puq-nas-app-backup-center",
 	}
 	for _, id := range examples {
 		dir := filepath.Join("testdata", "seed-apps", id)

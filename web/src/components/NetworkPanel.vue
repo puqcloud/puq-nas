@@ -83,6 +83,8 @@ const createVirtualModal = ref<{
   kind: 'bond' | 'bridge'
   name: string
   bond_mode: string
+  bond_xmit_hash_policy: string
+  bond_lacp_rate: string
   slaves: string[]
   vlan_filtering: boolean
   move_ip_from_slave: boolean
@@ -199,6 +201,43 @@ function slaveParentName(name: string): string {
   }
   return ''
 }
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.trim().split('.')
+  if (parts.length !== 4) return null
+  let out = 0
+  for (const p of parts) {
+    const n = Number(p)
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null
+    out = ((out << 8) | n) >>> 0
+  }
+  return out
+}
+
+const overlappingSubnets = computed<string[]>(() => {
+  const buckets = new Map<string, string[]>()
+  for (const nic of displayInterfaces.value) {
+    if (slaveParentName(nic.name)) continue
+    if (nic.config.ipv4_mode === 'none') continue
+    const ipStr = nic.config.ipv4_mode === 'manual' ? (nic.config.ipv4_address || '') : (nic.ipv4?.[0]?.split('/')[0] || '')
+    const maskStr = nic.config.ipv4_mode === 'manual' ? (nic.config.ipv4_netmask || '255.255.255.0') : (nic.netmask || '255.255.255.0')
+    const ipInt = ipv4ToInt(ipStr)
+    const maskInt = ipv4ToInt(maskStr)
+    if (ipInt === null || maskInt === null) continue
+    const netInt = (ipInt & maskInt) >>> 0
+    const key = `${(netInt >>> 24) & 255}.${(netInt >>> 16) & 255}.${(netInt >>> 8) & 255}.${netInt & 255}/${maskStr}`
+    const arr = buckets.get(key) || []
+    arr.push(nic.name)
+    buckets.set(key, arr)
+  }
+  const warnings: string[] = []
+  for (const [subnet, names] of buckets.entries()) {
+    if (names.length >= 2) {
+      warnings.push(`${subnet} (${names.join(', ')})`)
+    }
+  }
+  return warnings
+})
 
 function cloneConfig(c: NetworkConfig): NetworkConfig {
   return cloneNormalizedNetworkConfig(c)
@@ -497,6 +536,8 @@ function openCreateVirtual(kind: 'bond' | 'bridge') {
     kind,
     name: `${prefix}${num}`,
     bond_mode: '802.3ad',
+    bond_xmit_hash_policy: 'layer2+3',
+    bond_lacp_rate: 'fast',
     slaves: [],
     vlan_filtering: true,
     move_ip_from_slave: true,
@@ -562,6 +603,8 @@ function saveCreateVirtual() {
     name: newName,
     kind: vm.kind,
     bond_mode: vm.kind === 'bond' ? vm.bond_mode : undefined,
+    bond_xmit_hash_policy: vm.kind === 'bond' ? vm.bond_xmit_hash_policy : undefined,
+    bond_lacp_rate: vm.kind === 'bond' && vm.bond_mode === '802.3ad' ? vm.bond_lacp_rate : undefined,
     slaves: [...vm.slaves],
     vlan_filtering: vm.kind === 'bridge' ? vm.vlan_filtering : undefined,
     ipv4_mode: vm.ipv4_mode,
@@ -838,6 +881,15 @@ onBeforeUnmount(() => {
         <span class="text-[11px] text-slate-400">Interfaces listed in natural Linux kernel order</span>
       </div>
 
+      <div
+        v-if="overlappingSubnets.length"
+        class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+      >
+        Overlapping IPv4 subnet detected across multiple interfaces:
+        <span class="font-mono font-semibold">{{ overlappingSubnets.join('; ') }}</span>.
+        Source-based policy routing and strict ARP isolation are automatically applied.
+      </div>
+
       <div class="space-y-2">
         <div
           v-for="nic in displayInterfaces"
@@ -870,6 +922,11 @@ onBeforeUnmount(() => {
                 >
                   {{ nic.state === 'up' ? 'Connected' : ifaceStageStatus(nic.name) === 'new' ? 'Pending Apply' : 'Disconnected' }}
                   <span v-if="nic.config.slaves?.length" class="text-slate-400 font-normal ml-1">({{ nic.config.slaves.join(', ') }})</span>
+                  <span v-if="nic.kind === 'bond' && nic.config.bond_mode === '802.3ad'" class="text-slate-400 font-normal ml-1.5">
+                    · LACP {{ nic.bond_hash_policy || nic.config.bond_xmit_hash_policy || 'layer2+3' }}/{{ nic.bond_lacp_rate || nic.config.bond_lacp_rate || 'fast' }}
+                    <template v-if="typeof nic.lacp_partner_count === 'number'">({{ nic.lacp_partner_count }} active)</template>
+                  </span>
+                  <span v-if="nic.config.ipv4_mode === 'dhcp' && nic.dhcp_lease_active" class="text-sky-400 font-normal ml-1.5">· DHCP Lease</span>
                 </div>
               </div>
             </div>
@@ -1161,6 +1218,23 @@ onBeforeUnmount(() => {
               <option v-for="m in BOND_MODES" :key="m.id" :value="m.id">{{ m.label }}</option>
             </select>
           </label>
+          <div v-if="editIfaceModal.iface.kind === 'bond' && (editIfaceModal.iface.bond_mode === '802.3ad' || editIfaceModal.iface.bond_mode === 'balance-xor')" class="grid grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="text-slate-300">Transmit Hash Policy</span>
+              <select v-model="editIfaceModal.iface.bond_xmit_hash_policy" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <option value="layer2+3">layer2+3 (Recommended)</option>
+                <option value="layer2">layer2</option>
+                <option value="layer3+4">layer3+4</option>
+              </select>
+            </label>
+            <label v-if="editIfaceModal.iface.bond_mode === '802.3ad'" class="block space-y-1">
+              <span class="text-slate-300">LACP Rate</span>
+              <select v-model="editIfaceModal.iface.bond_lacp_rate" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <option value="fast">fast (1s)</option>
+                <option value="slow">slow (30s)</option>
+              </select>
+            </label>
+          </div>
           <label v-if="editIfaceModal.iface.kind === 'bridge'" class="flex items-center gap-2 cursor-pointer">
             <input v-model="editIfaceModal.iface.vlan_filtering" type="checkbox" class="accent-[#0077e6]" />
             <span>VLAN Aware (802.1Q bridge filtering)</span>
@@ -1213,6 +1287,23 @@ onBeforeUnmount(() => {
               <option v-for="m in BOND_MODES" :key="m.id" :value="m.id">{{ m.label }}</option>
             </select>
           </label>
+          <div v-if="createVirtualModal.kind === 'bond' && (createVirtualModal.bond_mode === '802.3ad' || createVirtualModal.bond_mode === 'balance-xor')" class="grid grid-cols-2 gap-3">
+            <label class="block space-y-1">
+              <span class="text-slate-300">Transmit Hash Policy</span>
+              <select v-model="createVirtualModal.bond_xmit_hash_policy" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <option value="layer2+3">layer2+3 (Recommended)</option>
+                <option value="layer2">layer2</option>
+                <option value="layer3+4">layer3+4</option>
+              </select>
+            </label>
+            <label v-if="createVirtualModal.bond_mode === '802.3ad'" class="block space-y-1">
+              <span class="text-slate-300">LACP Rate</span>
+              <select v-model="createVirtualModal.bond_lacp_rate" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <option value="fast">fast (1s)</option>
+                <option value="slow">slow (30s)</option>
+              </select>
+            </label>
+          </div>
           <div class="space-y-1.5">
             <div class="text-slate-300">Select Member Interfaces {{ createVirtualModal.kind === 'bond' ? '(min 2)' : '(optional for internal bridge)' }}</div>
             <div class="rounded-xl border border-slate-800 divide-y divide-slate-800 max-h-40 overflow-y-auto">

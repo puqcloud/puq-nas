@@ -290,7 +290,9 @@ func (m *Manager) CreateSharedFolder(req CreateSharedFolderRequest) (SharedFolde
 	if err := m.saveSharedFoldersConfig(cfg); err != nil {
 		return SharedFolderView{}, err
 	}
+	m.AppendStorageLog("INFO", "files", "Updated shared folder %q (%s)", rec.Name, rec.SubvolumePath)
 	m.invalidateUsageCache(subvolPath)
+	m.AppendStorageLog("INFO", "files", "Created shared folder %q on volume %s (%s)", rec.Name, vol.Name, rec.SubvolumePath)
 	return m.projectSharedFolderViews([]SharedFolderRecord{rec}, []VolumeView{vol})[0], nil
 }
 
@@ -404,6 +406,7 @@ func (m *Manager) UpdateSharedFolder(id string, req UpdateSharedFolderRequest) (
 	if err := m.saveSharedFoldersConfig(cfg); err != nil {
 		return SharedFolderView{}, err
 	}
+	m.AppendStorageLog("INFO", "files", "Updated shared folder %q (%s)", rec.Name, rec.SubvolumePath)
 	vols := []VolumeView{}
 	if vol.ID != "" {
 		vols = append(vols, vol)
@@ -440,7 +443,7 @@ func (m *Manager) DeleteSharedFolder(id string, confirm bool) error {
 		_ = os.Remove(expPath)
 	}
 	if target.SubvolumePath != "" {
-		if err := m.deleteSubvolumeDir(target.SubvolumePath); err != nil {
+		if err := m.deleteSubvolumeDir(target.SubvolumePath); err != nil && !IsFilesystemErrorIgnorableOnDelete(err) {
 			return fmt.Errorf("remove subvolume %s: %w", target.SubvolumePath, err)
 		}
 	}
@@ -449,6 +452,7 @@ func (m *Manager) DeleteSharedFolder(id string, confirm bool) error {
 		return err
 	}
 	m.invalidateUsageCache(target.SubvolumePath)
+	m.AppendStorageLog("INFO", "files", "Deleted shared folder %q (%s)", target.Name, target.SubvolumePath)
 	if m.rt != nil {
 		validIDs := make([]string, 0, len(cfg.Folders))
 		for _, f := range cfg.Folders {
@@ -501,6 +505,7 @@ func (m *Manager) purgeSharedFoldersNotInVolumes(volumes []VolumeRecord) {
 		}
 		if target.SubvolumePath != "" {
 			m.invalidateUsageCache(target.SubvolumePath)
+	m.AppendStorageLog("INFO", "files", "Deleted shared folder %q (%s)", target.Name, target.SubvolumePath)
 		}
 		if m.rt != nil {
 			_ = m.rt.PurgeSharedFolderPermissions(target.ID, validIDs)
@@ -1069,33 +1074,65 @@ func (m *Manager) ExportPermissionsReport() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ComputeFolderUserUsage scans root and returns total bytes, recycle bin bytes, and per-UID byte totals (cached 30s).
+// ComputeFolderUserUsage scans root and returns total bytes, recycle bin bytes, and per-UID byte totals (cached 30s, non-blocking after 800ms).
 func (m *Manager) ComputeFolderUserUsage(root string) (totalBytes uint64, recycleBytes uint64, byUID map[string]uint64) {
 	now := time.Now().UTC()
+	var staleEntry *cachedUserUsage
 	m.sfCacheMu.Lock()
 	if m.sfUsageCache == nil {
 		m.sfUsageCache = make(map[string]cachedUserUsage)
 	}
-	if cached, ok := m.sfUsageCache[root]; ok && now.Sub(cached.fetchedAt) < userUsageCacheTTL {
+	if cached, ok := m.sfUsageCache[root]; ok {
+		if now.Sub(cached.fetchedAt) < userUsageCacheTTL {
+			m.sfCacheMu.Unlock()
+			return cached.total, cached.recycle, cloneUIDUsageMap(cached.byUID)
+		}
+		cp := cached
+		staleEntry = &cp
+	}
+	if m.sfUsageInFlight == nil {
+		m.sfUsageInFlight = make(map[string]chan struct{})
+	}
+	ch, running := m.sfUsageInFlight[root]
+	if !running {
+		ch = make(chan struct{})
+		m.sfUsageInFlight[root] = ch
+		go func() {
+			total, recycle, usage := scanFolderUIDUsage(root)
+			m.sfCacheMu.Lock()
+			if m.sfUsageCache == nil {
+				m.sfUsageCache = make(map[string]cachedUserUsage)
+			}
+			m.sfUsageCache[root] = cachedUserUsage{
+				fetchedAt: time.Now().UTC(),
+				total:     total,
+				recycle:   recycle,
+				byUID:     cloneUIDUsageMap(usage),
+			}
+			delete(m.sfUsageInFlight, root)
+			close(ch)
+			m.sfCacheMu.Unlock()
+		}()
+	}
+	m.sfCacheMu.Unlock()
+
+	if staleEntry != nil {
+		return staleEntry.total, staleEntry.recycle, cloneUIDUsageMap(staleEntry.byUID)
+	}
+
+	timer := time.NewTimer(800 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		m.sfCacheMu.Lock()
+		if cached, ok := m.sfUsageCache[root]; ok {
+			m.sfCacheMu.Unlock()
+			return cached.total, cached.recycle, cloneUIDUsageMap(cached.byUID)
+		}
 		m.sfCacheMu.Unlock()
-		return cached.total, cached.recycle, cloneUIDUsageMap(cached.byUID)
+	case <-timer.C:
 	}
-	m.sfCacheMu.Unlock()
-
-	total, recycle, usage := scanFolderUIDUsage(root)
-
-	m.sfCacheMu.Lock()
-	if m.sfUsageCache == nil {
-		m.sfUsageCache = make(map[string]cachedUserUsage)
-	}
-	m.sfUsageCache[root] = cachedUserUsage{
-		fetchedAt: now,
-		total:     total,
-		recycle:   recycle,
-		byUID:     cloneUIDUsageMap(usage),
-	}
-	m.sfCacheMu.Unlock()
-	return total, recycle, usage
+	return 0, 0, map[string]uint64{}
 }
 
 func (m *Manager) invalidateUsageCache(root string) {
@@ -1158,7 +1195,40 @@ func (m *Manager) availableVolumeViews() ([]VolumeView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ov.Volumes, nil
+	if len(ov.Volumes) > 0 {
+		return ov.Volumes, nil
+	}
+	// During early boot cold-start, OverviewCached may return an empty slice while disk scanning is in progress;
+	// fall back to persisted volume records that are already mounted in /proc/mounts.
+	cfg, cerr := m.loadConfig()
+	if cerr != nil || len(cfg.Volumes) == 0 {
+		return ov.Volumes, nil
+	}
+	mountsRaw, _ := os.ReadFile("/proc/mounts")
+	mountsText := string(mountsRaw)
+	var fallback []VolumeView
+	for _, vol := range cfg.Volumes {
+		mntPath := filepath.Join("/mnt/volumes", vol.ID)
+		if !strings.Contains(mountsText, " "+mntPath+" ") {
+			continue
+		}
+		vv := VolumeView{
+			VolumeRecord:     vol,
+			Mounted:          true,
+			State:            "healthy",
+			PoolHealthStatus: "healthy",
+		}
+		var st syscall.Statfs_t
+		if serr := syscall.Statfs(mntPath, &st); serr == nil && st.Bsize > 0 {
+			vv.TotalBytes = st.Blocks * uint64(st.Bsize)
+			vv.FreeBytes = st.Bavail * uint64(st.Bsize)
+			if vv.TotalBytes >= vv.FreeBytes {
+				vv.UsedBytes = vv.TotalBytes - vv.FreeBytes
+			}
+		}
+		fallback = append(fallback, vv)
+	}
+	return fallback, nil
 }
 
 func (m *Manager) resolveTargetVolume(volumeID string) (VolumeView, error) {
@@ -1196,6 +1266,8 @@ func (m *Manager) projectSharedFolderViews(records []SharedFolderRecord, vols []
 				view.Status = "locked"
 			} else if v.PoolHealthStatus == "crashed" {
 				view.Status = "crashed"
+			} else if isMountReadOnly(v.MountPath) {
+				view.Status = "read_only"
 			} else if _, err := os.Stat(r.SubvolumePath); os.IsNotExist(err) {
 				view.Status = "missing"
 			} else {

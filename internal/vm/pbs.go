@@ -3,64 +3,59 @@
 package vm
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/pbsclient"
 	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
-const (
-	pbsRepoBaseURL = "http://download.proxmox.com/debian/pbs-client/dists/trixie/main/binary-amd64"
-	pbsPoolBaseURL = "http://download.proxmox.com/debian/pbs-client"
-)
-
 // PBSClientStatus reports whether the on-demand proxmox-backup-client is installed in @puq-system.
-type PBSClientStatus struct {
-	Installed   bool   `json:"installed"`
-	InstallPath string `json:"install_path,omitempty"`
-	Version     string `json:"version,omitempty"`
-}
+type PBSClientStatus = pbsclient.Status
 
 func (m *Manager) resolvePBSInstallDir(ctx context.Context) (string, error) {
-	ov, err := m.fetchStorageLocations(ctx)
+	if ov, err := m.fetchStorageLocations(ctx); err == nil {
+		for _, r := range ov.Roles {
+			if r.Role == storage.RoleSystemApps && r.FullPath != "" && r.Status == "configured" {
+				return filepath.Join(r.FullPath, "packages", "pbs-client"), nil
+			}
+		}
+	}
+	return pbsclient.ResolveFallbackInstallDir()
+}
+
+// GetPBSClientStatus checks if proxmox-backup-client is installed in @puq-system/packages/pbs-client and runnable.
+func (m *Manager) GetPBSClientStatus(ctx context.Context) PBSClientStatus {
+	if dir, err := m.resolvePBSInstallDir(ctx); err == nil {
+		if st := pbsclient.CheckStatus(ctx, dir); st.Installed {
+			return st
+		}
+	}
+	if bin := pbsclient.FindInstalledBinary(""); bin != "" {
+		return pbsclient.CheckStatus(ctx, filepath.Dir(bin))
+	}
+	return PBSClientStatus{}
+}
+
+// EnsurePBSClient returns the runnable proxmox-backup-client path, installing it on demand if missing.
+func (m *Manager) EnsurePBSClient(ctx context.Context) (string, error) {
+	dir, err := m.resolvePBSInstallDir(ctx)
 	if err != nil {
 		return "", err
 	}
-	for _, r := range ov.Roles {
-		if r.Role == storage.RoleSystemApps && r.FullPath != "" && r.Status == "configured" {
-			return filepath.Join(r.FullPath, "packages", "pbs-client"), nil
-		}
+	wasInstalled := pbsclient.CheckStatus(ctx, dir).Installed
+	bin, err := pbsclient.EnsureInstalled(ctx, dir)
+	if err == nil && !wasInstalled {
+		st := pbsclient.CheckStatus(ctx, dir)
+		m.appendLog("Information", "SYSTEM", "", fmt.Sprintf("Installed proxmox-backup-client %s into @puq-system.", st.Version))
 	}
-	return "", errors.New("System Applications (@puq-system) storage location is not configured; assign it in Control Panel -> Storage Locations")
-}
-
-// GetPBSClientStatus checks if proxmox-backup-client is installed in @puq-system/packages/pbs-client.
-func (m *Manager) GetPBSClientStatus(ctx context.Context) PBSClientStatus {
-	dir, err := m.resolvePBSInstallDir(ctx)
-	if err != nil {
-		return PBSClientStatus{}
-	}
-	bin := filepath.Join(dir, "proxmox-backup-client")
-	if _, serr := os.Stat(bin); serr != nil {
-		return PBSClientStatus{}
-	}
-	verOut, _ := exec.Command(bin, "version").CombinedOutput()
-	return PBSClientStatus{
-		Installed:   true,
-		InstallPath: bin,
-		Version:     strings.TrimSpace(string(verOut)),
-	}
+	return bin, err
 }
 
 // InstallPBSClient downloads and unpacks proxmox-backup-client on-demand into @puq-system (Variant B).
@@ -69,103 +64,12 @@ func (m *Manager) InstallPBSClient(ctx context.Context) (PBSClientStatus, error)
 	if err != nil {
 		return PBSClientStatus{}, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return PBSClientStatus{}, err
-	}
-
-	// Fetch Packages index
-	pkgIdxURL := pbsRepoBaseURL + "/Packages"
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, pkgIdxURL, nil)
+	st, err := pbsclient.Install(ctx, dir)
 	if err != nil {
 		return PBSClientStatus{}, err
 	}
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return PBSClientStatus{}, fmt.Errorf("fetch PBS Packages index: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode != http.StatusOK {
-		return PBSClientStatus{}, fmt.Errorf("PBS Packages index HTTP %d", res.StatusCode)
-	}
-
-	var debFilename, debSHA256, debVer string
-	sc := bufio.NewScanner(res.Body)
-	var curPkg, curFile, curSHA, curVer string
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" {
-			if curPkg == "proxmox-backup-client" {
-				debFilename, debSHA256, debVer = curFile, curSHA, curVer
-			}
-			curPkg, curFile, curSHA, curVer = "", "", "", ""
-			continue
-		}
-		if strings.HasPrefix(line, "Package: ") {
-			curPkg = strings.TrimSpace(strings.TrimPrefix(line, "Package: "))
-		} else if strings.HasPrefix(line, "Filename: ") {
-			curFile = strings.TrimSpace(strings.TrimPrefix(line, "Filename: "))
-		} else if strings.HasPrefix(line, "SHA256: ") {
-			curSHA = strings.TrimSpace(strings.TrimPrefix(line, "SHA256: "))
-		} else if strings.HasPrefix(line, "Version: ") {
-			curVer = strings.TrimSpace(strings.TrimPrefix(line, "Version: "))
-		}
-	}
-	if debFilename == "" || debSHA256 == "" {
-		return PBSClientStatus{}, errors.New("proxmox-backup-client package not found in Proxmox trixie repository")
-	}
-
-	tmpDeb := filepath.Join(dir, "pbs-client.deb")
-	debReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pbsPoolBaseURL+"/"+strings.TrimPrefix(debFilename, "./"), nil)
-	if err != nil {
-		return PBSClientStatus{}, err
-	}
-	debRes, err := http.DefaultClient.Do(debReq)
-	if err != nil {
-		return PBSClientStatus{}, err
-	}
-	defer func() { _ = debRes.Body.Close() }()
-
-	outF, err := os.OpenFile(tmpDeb, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return PBSClientStatus{}, err
-	}
-	h := sha256.New()
-	_, cerr := io.Copy(io.MultiWriter(outF, h), debRes.Body)
-	_ = outF.Close()
-	if cerr != nil {
-		_ = os.Remove(tmpDeb)
-		return PBSClientStatus{}, cerr
-	}
-	gotSHA := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(gotSHA, debSHA256) {
-		_ = os.Remove(tmpDeb)
-		return PBSClientStatus{}, fmt.Errorf("PBS deb SHA256 mismatch: got %s want %s", gotSHA, debSHA256)
-	}
-
-	// Extract deb via ar + tar inside dir/root
-	extractRoot := filepath.Join(dir, "root")
-	_ = os.RemoveAll(extractRoot)
-	_ = os.MkdirAll(extractRoot, 0o755)
-	if out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %q && ar x %q data.tar.zst data.tar.xz data.tar.gz 2>/dev/null || true; for f in data.tar.*; do [ -f \"$f\" ] && tar -xf \"$f\" -C %q; done; rm -f data.tar.*", dir, tmpDeb, extractRoot)).CombinedOutput(); err != nil {
-		_ = os.Remove(tmpDeb)
-		return PBSClientStatus{}, fmt.Errorf("extract pbs-client deb: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	_ = os.Remove(tmpDeb)
-
-	wrapper := fmt.Sprintf("#!/bin/sh\nexport LD_LIBRARY_PATH=\"%s/usr/lib/x86_64-linux-gnu:%s/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}\"\nexec \"%s/usr/bin/proxmox-backup-client\" \"$@\"\n", extractRoot, extractRoot, extractRoot)
-	wrapperPath := filepath.Join(dir, "proxmox-backup-client")
-	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o755); err != nil {
-		return PBSClientStatus{}, err
-	}
-
-	m.appendLog("Information", "SYSTEM", "", fmt.Sprintf("Installed proxmox-backup-client %s into @puq-system.", debVer))
-	return PBSClientStatus{
-		Installed:   true,
-		InstallPath: wrapperPath,
-		Version:     debVer,
-	}, nil
+	m.appendLog("Information", "SYSTEM", "", fmt.Sprintf("Installed proxmox-backup-client %s into @puq-system.", st.Version))
+	return st, nil
 }
 
 // AddPBSRepository saves a Proxmox Backup Server repository in vault.luks.

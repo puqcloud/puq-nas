@@ -4,6 +4,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -314,6 +315,35 @@ func (m *Manager) handleHotUnplug(oldDisk system.DiskInfo) {
 			latest.DeactivatedDisks[diskDeactivatedKey(oldDisk)] = "Disconnected from " + memberPool.Name
 			return nil
 		})
+		if latestCfg, lerr := m.loadConfig(); lerr == nil && m.isPoolCrashed(memberPool.ID, latestCfg) {
+			crashedPoolID := memberPool.ID
+			crashedPoolName := memberPool.Name
+			var affectedVols []VolumeRecord
+			for _, v := range latestCfg.Volumes {
+				if v.PoolID == crashedPoolID {
+					affectedVols = append(affectedVols, v)
+				}
+			}
+			go func(vols []VolumeRecord, pName string) {
+				for _, vol := range vols {
+					qCtx, qCancel := context.WithTimeout(context.Background(), 20*time.Second)
+					_ = m.notifyVMEngine(qCtx, vol.ID)
+					_ = m.notifyAppsEngine(qCtx, "quiesce", vol.ID, true)
+					qCancel()
+					detachVolumeLoopAndExportMounts(vol)
+					if vol.MountPath != "" {
+						_ = unmountSubtreeMounts(vol.MountPath, true, true)
+					}
+				}
+				m.InvalidateOverviewCache()
+				m.emitChange(
+					"pool_crashed",
+					"error",
+					fmt.Sprintf("Storage pool %s crashed", pName),
+					fmt.Sprintf("Storage pool %s exceeded fault tolerance and is unrecoverable. Dependent services on its volumes were stopped.", pName),
+				)
+			}(affectedVols, crashedPoolName)
+		}
 		m.emitChange(
 			"pool_disk_unplugged",
 			"error",
@@ -328,6 +358,20 @@ func (m *Manager) handleHotUnplug(oldDisk system.DiskInfo) {
 		markMissingCacheSubLVsError(*memberCache, oldDisk.DevPath)
 		shrinkSystemMDAfterUnplug("/dev/md0", p1)
 		shrinkSystemMDAfterUnplug("/dev/md1", p2)
+		if normalizeSSDCacheMode(memberCache.Mode) == "readonly" {
+			// Read-only (writethrough) cache has no dirty data; detach immediately so dead cache sectors never cause Btrfs EIO.
+			cacheID := memberCache.ID
+			m.emitChange(
+				"cache_disk_unplugged",
+				"warning",
+				fmt.Sprintf("Read-only SSD Cache drive %s disconnected", oldDisk.DevPath),
+				fmt.Sprintf("Drive %s was removed from read-only SSD Cache %s; detaching cache automatically to keep volume online.", oldDisk.DevPath, cacheID),
+			)
+			go func() {
+				_, _ = m.StartRemoveSSDCache(cacheID, true)
+			}()
+			return
+		}
 		_ = m.updateConfig(func(latest *PoolsConfig) error {
 			latest.DeactivatedDisks[diskDeactivatedKey(oldDisk)] = "Disconnected from SSD Cache (" + memberCache.ID + ")"
 			return nil

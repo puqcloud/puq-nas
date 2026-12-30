@@ -633,6 +633,7 @@ exec switch_root /newroot /sbin/init
             "usr/share/puqnas/seed-apps/puq-cloud-workspace/locales", "usr/share/puqnas/seed-apps/puq-cloud-workspace/assets",
             "usr/share/puqnas/seed-apps/puq-notes-stack/locales", "usr/share/puqnas/seed-apps/puq-notes-stack/assets",
             "usr/share/puqnas/seed-apps/puq-port-probe/locales", "usr/share/puqnas/seed-apps/puq-port-probe/assets",
+            "usr/share/puqnas/seed-apps/puq-nas-app-backup-center/locales", "usr/share/puqnas/seed-apps/puq-nas-app-backup-center/assets",
             "usr/share/puqnas/vm-boot", "usr/share/puqnas/ovmf", "usr/share/OVMF",
             "usr/share/qemu", "usr/share/seabios", "usr/share/ipxe", "usr/libexec/qemu",
             "etc", "etc/lvm", "etc/samba", "etc/security", "etc/sudoers.d", "etc/pam.d", "etc/puqnas/services.d", "etc/bash_completion.d", "export",
@@ -680,10 +681,10 @@ exec switch_root /newroot /sbin/init
         seed_bin_dst = os.path.join(root_dir, "usr/libexec/puqnas/puqnas-seed-app")
         shutil.copy2(puqnas_hello_app_bin, seed_bin_dst)
         os.chmod(seed_bin_dst, 0o755)
-        for seed_name in ("hello-puq-app", "puq-cloud-workspace", "puq-notes-stack", "puq-port-probe"):
+        for seed_name in ("hello-puq-app", "puq-cloud-workspace", "puq-notes-stack", "puq-port-probe", "puq-nas-app-backup-center"):
             seed_src_dir = os.path.join(repo_root, "internal", "apps", "testdata", "seed-apps", seed_name)
             seed_dst_dir = os.path.join(root_dir, "usr/share/puqnas/seed-apps", seed_name)
-            for rel_seed in ("puq-app.json", "compose.json", "locales/en.json", "assets/icon.svg", "assets/app-icon.svg", "assets/admin-icon.svg"):
+            for rel_seed in ("puq-app.json", "compose.json", "locales/en.json", "assets/icon.svg", "assets/app-icon.svg", "assets/admin-icon.svg", "assets/restore-icon.svg", "assets/tray-idle.svg", "assets/tray-running.svg", "assets/tray-warning.svg", "assets/tray-error.svg"):
                 src_f = os.path.join(seed_src_dir, rel_seed)
                 if os.path.isfile(src_f):
                     shutil.copy2(src_f, os.path.join(seed_dst_dir, rel_seed))
@@ -1337,30 +1338,44 @@ exec switch_root /newroot /sbin/init
         udhcpc_path = os.path.join(root_dir, "etc/udhcpc.script")
         with open(udhcpc_path, "w", encoding="utf-8") as f:
             f.write("""#!/bin/sh
+IP="/sbin/ip"
+[ -x "$IP" ] || IP="ip"
 [ -r /run/puqnas/net-policy.env ] && . /run/puqnas/net-policy.env
 case "$1" in
   deconfig)
-    ip addr flush dev "$interface"
+    "$IP" link set dev "$interface" up 2>/dev/null || true
     ;;
   bound|renew)
-    ip addr flush dev "$interface"
-    ip addr add "${ip}/${subnet}" dev "$interface"
+    PREFIX="${mask:-$subnet}"
+    "$IP" -4 addr replace "${ip}/${PREFIX}" dev "$interface"
+    for old_cidr in $("$IP" -4 -o addr show dev "$interface" 2>/dev/null | awk '{print $4}'); do
+      old_ip="${old_cidr%%/*}"
+      if [ "$old_ip" != "$ip" ] || { [ -n "${mask:-}" ] && [ "$old_cidr" != "${ip}/${mask}" ]; }; then
+        "$IP" -4 addr del "$old_cidr" dev "$interface" 2>/dev/null || true
+      fi
+    done
     if [ -n "$router" ]; then
       for r in $router; do
         if [ -z "${DEFAULT_GW_IFACE:-}" ] || [ "$interface" = "$DEFAULT_GW_IFACE" ]; then
-          ip route replace default via "$r" dev "$interface"
+          "$IP" route replace default via "$r" dev "$interface"
         else
-          ip route replace default via "$r" dev "$interface" metric 600 2>/dev/null || true
+          "$IP" route replace default via "$r" dev "$interface" metric 600 2>/dev/null || true
         fi
         break
       done
     fi
     if [ -n "$dns" ] && [ "${MANUAL_DNS:-0}" != "1" ]; then
       if [ -z "${DEFAULT_GW_IFACE:-}" ] || [ "$interface" = "$DEFAULT_GW_IFACE" ]; then
-        : > /etc/resolv.conf
+        TMP_RESOLV="/run/resolv.conf.${interface}.$$"
+        : > "$TMP_RESOLV"
         for d in $dns; do
-          echo "nameserver $d" >> /etc/resolv.conf
+          echo "nameserver $d" >> "$TMP_RESOLV"
         done
+        if [ "$(cat "$TMP_RESOLV" 2>/dev/null)" != "$(cat /etc/resolv.conf 2>/dev/null)" ]; then
+          mv -f "$TMP_RESOLV" /etc/resolv.conf
+        else
+          rm -f "$TMP_RESOLV"
+        fi
       fi
     fi
     if [ -n "${tzdbstr:-}" ]; then

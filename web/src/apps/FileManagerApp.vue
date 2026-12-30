@@ -361,6 +361,8 @@ function rootIcon(kind: string) {
       return Home
     case 'homes_root':
       return Users
+    case 'remote':
+      return Server
     case 'external':
       return Usb
     default:
@@ -1845,9 +1847,14 @@ onBeforeUnmount(() => {
                   :class="item.root ? 'text-sky-400' : 'text-amber-400'"
                 />
                 <span class="truncate">{{ item.name }}</span>
+                <span
+                  v-if="item.root?.kind === 'remote'"
+                  class="ml-auto shrink-0 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] font-semibold uppercase text-sky-300"
+                >NFS</span>
                 <Lock
                   v-if="item.root?.permission === 'read_only'"
-                  class="ml-auto h-3 w-3 shrink-0 text-amber-400"
+                  class="shrink-0 h-3 w-3 text-amber-400"
+                  :class="item.root?.kind === 'remote' ? '' : 'ml-auto'"
                   title="Read Only"
                 />
               </button>
@@ -2401,7 +2408,7 @@ onBeforeUnmount(() => {
       @click.self="!createFolderModal.busy && (createFolderModal.open = false)"
     >
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="createFolderModal.busy" label="Creating folder..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="createFolderModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Create Folder</h3>
@@ -2438,7 +2445,7 @@ onBeforeUnmount(() => {
       @click.self="!renameModal.busy && (renameModal.open = false)"
     >
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="renameModal.busy" label="Renaming..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="renameModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Rename</h3>
@@ -2473,7 +2480,7 @@ onBeforeUnmount(() => {
       @click.self="!destModal.busy && (destModal.open = false)"
     >
       <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="destModal.busy" label="Transferring..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="destModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">
@@ -2555,7 +2562,7 @@ onBeforeUnmount(() => {
       class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[1px]"
     >
       <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="conflictModal.busy" label="Resolving conflict..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="conflictModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">
@@ -2630,7 +2637,7 @@ onBeforeUnmount(() => {
       @click.self="!archiveModal.busy && (archiveModal.open = false)"
     >
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="archiveModal.busy" label="Starting archive..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="archiveModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Add to Archive</h3>
@@ -2674,7 +2681,7 @@ onBeforeUnmount(() => {
       @click.self="!extractModal.busy && (extractModal.open = false)"
     >
       <div class="relative w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <WindowLoaderOverlay :loading="extractModal.busy" label="Extracting archive..." />
+        <!-- WindowLoaderOverlay removed on mutation modal per Instant Close standard -->
         <div :inert="extractModal.busy">
         <div class="puq-wizard-header border-b border-slate-800 px-5 py-3.5">
           <h3 class="text-sm font-semibold text-slate-100">Extract Archive</h3>

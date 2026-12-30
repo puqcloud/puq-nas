@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/jobs"
 )
 
 const (
@@ -301,16 +303,38 @@ func (m *Manager) pumpVolumeBenchmarkQueue() {
 }
 
 func (m *Manager) updateVolumeBenchmarkJob(volID, current string, completed int) {
+	var snap *VolumeBenchmarkJob
 	m.volBenchmarkMu.Lock()
 	if job := m.volBenchmarkJobs[volID]; job != nil {
 		job.CurrentTest = current
 		job.CompletedTests = completed
+		cp := *job
+		snap = &cp
 	}
 	m.volBenchmarkMu.Unlock()
+	if snap != nil {
+		target := snap.VolumeName
+		if target == "" {
+			target = volID
+		}
+		jobs.MirrorJob(jobs.Job{
+			ID:        snap.ID,
+			Zone:      jobs.ZoneStorage,
+			Title:     fmt.Sprintf("Volume Benchmark (%s)", target),
+			Phase:     fmt.Sprintf("Running %s (%d/3)", current, completed+1),
+			Type:      "storage_volume_benchmark",
+			Service:   "storage",
+			Target:    target,
+			Status:    jobs.StatusRunning,
+			Progress:  (completed * 100) / 3,
+			StartedAt: snap.StartedAt,
+		})
+	}
 }
 
 func (m *Manager) failVolumeBenchmarkJob(volID string, err error) {
 	volName := volID
+	var snap *VolumeBenchmarkJob
 	m.volBenchmarkMu.Lock()
 	if job := m.volBenchmarkJobs[volID]; job != nil {
 		job.Status = benchmarkStatusFailed
@@ -320,8 +344,24 @@ func (m *Manager) failVolumeBenchmarkJob(volID string, err error) {
 		if job.VolumeName != "" {
 			volName = job.VolumeName
 		}
+		cp := *job
+		snap = &cp
 	}
 	m.volBenchmarkMu.Unlock()
+	if snap != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID:         snap.ID,
+			Zone:       jobs.ZoneStorage,
+			Title:      fmt.Sprintf("Volume Benchmark (%s)", volName),
+			Phase:      "Failed",
+			Type:       "storage_volume_benchmark",
+			Service:    "storage",
+			Target:     volName,
+			Status:     jobs.StatusFailed,
+			Error:      err.Error(),
+			FinishedAt: snap.FinishedAt,
+		})
+	}
 	m.emitChange("volume_benchmark_failed", "error", "Volume benchmark failed", fmt.Sprintf("%s: %s", volName, err.Error()))
 }
 
@@ -440,14 +480,31 @@ func (m *Manager) runVolumeBenchmark(volID string) {
 		m.failVolumeBenchmarkJob(volID, fmt.Errorf("save benchmark result: %w", err))
 		return
 	}
+	var doneSnap *VolumeBenchmarkJob
 	if job := m.volBenchmarkJobs[volID]; job != nil {
 		job.Status = benchmarkStatusCompleted
 		job.Results = results
 		job.FinishedAt = now
 		job.CurrentTest = ""
 		job.CompletedTests = 3
+		cp := *job
+		doneSnap = &cp
 	}
 	m.volBenchmarkMu.Unlock()
+	if doneSnap != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID:         doneSnap.ID,
+			Zone:       jobs.ZoneStorage,
+			Title:      fmt.Sprintf("Volume Benchmark (%s)", vol.Name),
+			Phase:      "Completed",
+			Type:       "storage_volume_benchmark",
+			Service:    "storage",
+			Target:     vol.Name,
+			Status:     jobs.StatusCompleted,
+			Progress:   100,
+			FinishedAt: now,
+		})
+	}
 	m.emitChange("volume_benchmark_completed", "info", "Volume benchmark completed",
 		fmt.Sprintf("%s: read, write and mixed tests finished (%d GiB).", vol.Name, sizeGiB))
 }

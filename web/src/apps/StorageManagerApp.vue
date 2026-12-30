@@ -18,6 +18,7 @@ import {
   HardDrive,
   History,
   KeyRound,
+  Layers,
   LayoutList,
   Lock,
   LogOut,
@@ -29,6 +30,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Table2,
+  Trash2,
   Unlock,
   Wrench,
   X,
@@ -42,6 +44,9 @@ import ChangeRAIDWizard from '../components/ChangeRAIDWizard.vue'
 import RepairWizard from '../components/RepairWizard.vue'
 import TimeGridModal from '../components/TimeGridModal.vue'
 import RemoveStorageModal, { type BlockingSystemRole, type RemoveStorageTarget } from '../components/RemoveStorageModal.vue'
+import BaseTaskMonitor from '../components/BaseTaskMonitor.vue'
+import PoolTopologyModal from '../components/PoolTopologyModal.vue'
+import { useTaskStore } from '../desktop/useTaskStore'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import DriveChassisGrid from '../components/DriveChassisGrid.vue'
@@ -311,6 +316,25 @@ async function loadLocationsOverview() {
     // Non-fatal: backend still enforces 409 Conflict on deletion.
   }
 }
+
+const isConfirmRemoveCrashed = computed(() => {
+  const target = confirmRemove.value
+  if (!target || !overview.value) return false
+  if (target.kind === 'pool') {
+    const p = overview.value.pools.find((x) => x.id === target.id)
+    return p?.health_status === 'crashed' || p?.state === 'critical'
+  }
+  const v = overview.value.volumes.find((x) => x.id === target.id)
+  if (!v) return false
+  if (v.state === 'critical' || v.pool_health_status === 'crashed' || Boolean(v.read_only)) return true
+  const parent = overview.value.pools.find((x) => x.id === v.pool_id)
+  return parent?.health_status === 'crashed' || parent?.state === 'critical'
+})
+
+const taskStore = useTaskStore('storage')
+const showTaskMonitor = ref(false)
+const topologyPool = ref<PoolView | null>(null)
+const activeStorageTaskCount = computed(() => taskStore.activeTasks.value.length)
 
 function openRemoveStorageModal(target: RemoveStorageTarget) {
   confirmRemove.value = target
@@ -638,13 +662,18 @@ async function runCacheAdvisorAnalysis() {
   m.analyzing = true
   m.error = ''
   try {
-    const res = await fetch('/api/v1/storage/cache/advisor/analyze', {
+    const res = await fetch('/api/v1/storage/cache/advisor/analyze?async=1', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ volume_id: m.volumeId, window_days: m.windowDays }),
     })
     const payload = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(payload?.error || 'Failed to run advisor analysis')
+    if (res.status === 202) {
+      actionMsg.value = 'SSD Cache Advisor analysis queued in Task Queue.'
+      cacheAdvisorModal.value = null
+      return
+    }
     m.report = payload as CacheAdvisorReport
     await loadCacheAdvisorStatus()
     m.report = payload as CacheAdvisorReport
@@ -1223,7 +1252,7 @@ async function submitCreateVolume() {
   await runModalMutation(
     'create-vol',
     async () => {
-      const res = await fetch('/api/v1/storage/volumes', {
+      const res = await fetch('/api/v1/storage/volumes?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1247,7 +1276,7 @@ async function expandPoolCapacity(pool: PoolView) {
   void runMutation(
     `expand-pool-${pool.id}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/pools/${encodeURIComponent(pool.id)}/expand`, {
+      const res = await fetch(`/api/v1/storage/pools/${encodeURIComponent(pool.id)}/expand?async=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ auto_expand_volume: poolVolumes(pool.id).length === 1 }),
@@ -1351,7 +1380,7 @@ async function submitPoolSettings() {
   await runModalMutation(
     `save-pool-${m.pool.id}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/pools/${m.pool.id}/settings`, {
+      const res = await fetch(`/api/v1/storage/pools/${m.pool.id}/settings?async=1`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1408,7 +1437,7 @@ async function submitVolumeSettings() {
   await runModalMutation(
     `save-vol-${m.volume.id}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/volumes/${m.volume.id}`, {
+      const res = await fetch(`/api/v1/storage/volumes/${m.volume.id}?async=1`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1434,7 +1463,7 @@ async function mountVolume(vol: VolumeView) {
   actionErr.value = null
   volumeActionErrors.value[vol.id] = ''
   try {
-    const res = await fetch(`/api/v1/storage/volumes/${encodeURIComponent(vol.id)}/mount`, {
+    const res = await fetch(`/api/v1/storage/volumes/${encodeURIComponent(vol.id)}/mount?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -1458,7 +1487,7 @@ async function expandVolumeMax(vol: VolumeView) {
   await runMutation(
     `expand-${vol.id}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/volumes/${vol.id}/expand`, {
+      const res = await fetch(`/api/v1/storage/volumes/${vol.id}/expand?async=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ use_max: true }),
@@ -1587,7 +1616,7 @@ async function executeDeactivateDisk() {
   await runModalMutation(
     `deact-${d.name}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/deactivate`, { method: 'POST' })
+      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/deactivate?async=1`, { method: 'POST' })
       const payload = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
       confirmDeactivateDisk.value = null
@@ -1602,7 +1631,7 @@ async function executeActivateDisk() {
   await runModalMutation(
     `act-${d.name}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/activate`, { method: 'POST' })
+      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/activate?async=1`, { method: 'POST' })
       const payload = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
       confirmActivateDisk.value = null
@@ -1617,7 +1646,7 @@ async function setUSBMode(d: StorageDiskView, mode: 'external' | 'internal') {
     await runModalMutation(
       `usb-mode-${d.name}`,
       async () => {
-        const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/usb-mode`, {
+        const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/usb-mode?async=1`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode }),
@@ -1633,7 +1662,7 @@ async function setUSBMode(d: StorageDiskView, mode: 'external' | 'internal') {
   await runMutation(
     `usb-mode-${d.name}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/usb-mode`, {
+      const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(d.name)}/usb-mode?async=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
@@ -1649,7 +1678,7 @@ async function mountExternalDrive(ext: ExternalDriveView) {
   await runMutation(
     `ext-mnt-${ext.name}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/external/${encodeURIComponent(ext.name)}/mount`, { method: 'POST' })
+      const res = await fetch(`/api/v1/storage/external/${encodeURIComponent(ext.name)}/mount?async=1`, { method: 'POST' })
       const payload = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
     },
@@ -1661,7 +1690,7 @@ async function ejectExternalDrive(ext: ExternalDriveView) {
   await runMutation(
     `ext-eject-${ext.name}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/external/${encodeURIComponent(ext.name)}/eject`, { method: 'POST' })
+      const res = await fetch(`/api/v1/storage/external/${encodeURIComponent(ext.name)}/eject?async=1`, { method: 'POST' })
       const payload = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
     },
@@ -1792,7 +1821,7 @@ async function createHotSpare() {
   await runMutation(
     'hotspare-create',
     async () => {
-      const res = await fetch('/api/v1/storage/hot-spares', {
+      const res = await fetch('/api/v1/storage/hot-spares?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1847,7 +1876,7 @@ async function removeHotSpare(diskDev: string) {
   await runMutation(
     'hotspare-remove',
     async () => {
-      const res = await fetch(`/api/v1/storage/hot-spares/${encodeURIComponent(name)}`, { method: 'DELETE' })
+      const res = await fetch(`/api/v1/storage/hot-spares/${encodeURIComponent(name)}?async=1`, { method: 'DELETE' })
       const payload = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
       if (hotSpareEditDisk.value === diskDev) cancelEditHotSpare()
@@ -2108,14 +2137,16 @@ async function createSSDCache() {
   m.loading = true
   ssdCacheErr.value = null
   try {
-    const res = await fetch('/api/v1/storage/cache', {
+    const res = await fetch('/api/v1/storage/cache?async=1', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ volume_id: m.volume.id, mode: m.mode, raid_type: m.raidType, disks: m.disks, size_gib: m.sizeGiB, confirm_risk: m.riskAck }),
     })
     const payload = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    actionMsg.value = `${m.mode === 'readwrite' ? 'Read-write' : 'Read-only'} SSD cache created for ${m.volume.name}.`
+    actionMsg.value = res.status === 202
+      ? `SSD cache creation queued in Task Queue for ${m.volume.name}.`
+      : `${m.mode === 'readwrite' ? 'Read-write' : 'Read-only'} SSD cache created for ${m.volume.name}.`
     ssdCacheModal.value = null
     await loadOverview(true)
     emit('refresh')
@@ -2217,7 +2248,7 @@ async function repairSSDCache() {
   m.loading = true
   ssdCacheErr.value = null
   try {
-    const res = await fetch(`/api/v1/storage/cache/${encodeURIComponent(m.cache.id)}/repair`, {
+    const res = await fetch(`/api/v1/storage/cache/${encodeURIComponent(m.cache.id)}/repair?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ disk_dev: m.diskDev }),
@@ -2244,7 +2275,7 @@ async function removeSSDCache() {
   m.loading = true
   ssdCacheErr.value = null
   try {
-    const res = await fetch(`/api/v1/storage/cache/${encodeURIComponent(m.cache.id)}`, {
+    const res = await fetch(`/api/v1/storage/cache/${encodeURIComponent(m.cache.id)}?async=1`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirm_password: m.password, force: m.force }),
@@ -2523,7 +2554,7 @@ async function executeSecureErase() {
             confirm_password: m.password,
             confirm_text: m.confirmText,
           }
-    const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(m.disk.name)}/secure-erase`, {
+    const res = await fetch(`/api/v1/storage/disks/${encodeURIComponent(m.disk.name)}/secure-erase?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -2550,7 +2581,7 @@ async function submitForeign(action: 'unlock' | 'adopt') {
   await runModalMutation(
     `foreign-${action}`,
     async () => {
-      const res = await fetch(`/api/v1/storage/foreign/${action}`, {
+      const res = await fetch(`/api/v1/storage/foreign/${action}?async=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ device: dev, passphrase: foreignPass.value }),
@@ -2571,7 +2602,7 @@ async function syncSystemDisk(diskDev: string) {
   await runMutation(
     `sync-${diskDev}`,
     async () => {
-      const res = await fetch('/api/v1/storage/system-raid/sync', {
+      const res = await fetch('/api/v1/storage/system-raid/sync?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ disk_dev: diskDev }),
@@ -2589,7 +2620,7 @@ async function executeInitDisk() {
   await runModalMutation(
     `sync-${d.dev_path}`,
     async () => {
-      const res = await fetch('/api/v1/storage/system-raid/sync', {
+      const res = await fetch('/api/v1/storage/system-raid/sync?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ disk_dev: d.dev_path }),
@@ -2606,7 +2637,7 @@ async function executeInitAll() {
   await runModalMutation(
     'sync-all',
     async () => {
-      const res = await fetch('/api/v1/storage/system-raid/sync', {
+      const res = await fetch('/api/v1/storage/system-raid/sync?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ all: true }),
@@ -2924,15 +2955,32 @@ onBeforeUnmount(() => {
             <span>Foreign &amp; Sync</span>
           </span>
           <span
-            v-if="(overview?.foreign_volumes.length ?? 0) + (overview?.unsynced_system_disks.length ?? 0) > 0"
+            v-if="(overview?.foreign_volumes?.length ?? 0) + (overview?.unsynced_system_disks?.length ?? 0) > 0"
             class="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-mono text-amber-300"
           >
-            {{ (overview?.foreign_volumes.length ?? 0) + (overview?.unsynced_system_disks.length ?? 0) }}
+            {{ (overview?.foreign_volumes?.length ?? 0) + (overview?.unsynced_system_disks?.length ?? 0) }}
           </span>
         </button>
       </nav>
 
       <div class="border-t border-slate-800/80 pt-2 space-y-1.5">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+          @click="emit('open-app', 'system-tasks', 'storage')"
+        >
+          <span class="flex items-center gap-2">
+            <PuqLoader v-if="activeStorageTaskCount > 0" variant="spinner" size="xs" />
+            <History v-else class="h-3.5 w-3.5 text-sky-400" />
+            <span>Task Queue</span>
+          </span>
+          <span
+            v-if="activeStorageTaskCount > 0"
+            class="rounded-full bg-[#0077e6] px-1.5 py-0.5 text-[10px] font-bold text-white"
+          >
+            {{ activeStorageTaskCount }}
+          </span>
+        </button>
         <div class="rounded-lg border border-slate-800 bg-slate-900/70 p-2 text-[10px] text-slate-400 space-y-0.5">
           <div class="font-semibold text-emerald-400 flex items-center gap-1">
             <ShieldCheck class="h-3 w-3" /> Mandatory LUKS2 + Btrfs
@@ -3100,6 +3148,30 @@ onBeforeUnmount(() => {
             >
               Repair System RAID
             </ActionButton>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-slate-800/70 cursor-pointer"
+              style="border-color: var(--puq-border-strong);"
+              @click="emit('open-app', 'control-panel', 'system-cleanup')"
+            >
+              <Trash2 class="h-3.5 w-3.5 text-amber-400" />
+              <span>Temp Cleanup</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-slate-800/70 cursor-pointer"
+              style="border-color: var(--puq-border-strong);"
+              @click="emit('open-app', 'system-tasks', 'storage')"
+            >
+              <Layers class="h-3.5 w-3.5 text-sky-400" />
+              <span>Task Queue</span>
+              <span
+                v-if="activeStorageTaskCount > 0"
+                class="rounded-full bg-[#0077e6] px-1.5 py-0.2 text-[10px] font-bold text-white"
+              >
+                {{ activeStorageTaskCount }}
+              </span>
+            </button>
             <ActionButton variant="primary" @click="openCreatePoolModal">
               <Plus class="h-3.5 w-3.5" /> Create Pool
             </ActionButton>
@@ -3434,6 +3506,15 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex items-center gap-3 ml-auto">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                title="View graphical RAID layer & drive slice layout"
+                @click.stop="topologyPool = pool"
+              >
+                <Layers class="h-3.5 w-3.5" />
+                <span>RAID Layout</span>
+              </button>
               <div class="text-right font-mono text-xs">
                 <span class="text-sky-300 font-semibold">{{ formatSize(poolAllocatedBytes(pool)) }} allocated</span>
                 <span class="text-slate-500"> | </span>
@@ -3898,6 +3979,22 @@ onBeforeUnmount(() => {
                     <div class="flex justify-between gap-4"><span class="text-slate-400">Total capacity:</span><span class="font-mono text-slate-200">{{ formatSize(vol.total_bytes || vol.size_bytes) }}</span></div>
                     <div class="flex justify-between gap-4"><span class="text-slate-400">Encryption:</span><span class="font-mono text-emerald-300">LUKS2 (/dev/mapper/{{ vol.mapper_name }})</span></div>
                     <div class="flex justify-between gap-4"><span class="text-slate-400">Last Scrub:</span><span class="font-mono text-slate-300">{{ vol.last_scrub_at ? formatTimestamp(vol.last_scrub_at) : 'Never' }}</span></div>
+                    <div
+                      v-if="vol.scrub_recommended"
+                      class="col-span-full flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                    >
+                      <span>
+                        Data Scrub recommended: SSD writeback cache was forcefully discarded{{ vol.unclean_cache_discard_at ? ` on ${formatTimestamp(vol.unclean_cache_discard_at)}` : '' }}.
+                      </span>
+                      <ActionButton
+                        size="xs"
+                        variant="secondary"
+                        :disabled="vol.scrub_state === 'running'"
+                        @click="triggerVolumeScrub(vol)"
+                      >
+                        Run Scrub
+                      </ActionButton>
+                    </div>
                     <div class="flex justify-between gap-4"><span class="text-slate-400">File Access Time:</span><span class="font-mono text-slate-200">{{ vol.atime_mode || 'noatime' }}</span></div>
                     <div class="flex justify-between gap-4"><span class="text-slate-400">Commit Interval:</span><span class="font-mono text-slate-200">{{ vol.commit_interval_sec || 30 }}s</span></div>
                     <div class="flex justify-between gap-4">
@@ -4662,9 +4759,13 @@ onBeforeUnmount(() => {
                 <td class="px-3 py-2.5 text-slate-300">{{ d.allocation_role }}</td>
                 <td
                   class="px-3 py-2.5 font-medium"
-                  :class="d.status === 'Deactivated' ? 'text-rose-500' : d.status === 'Initializing' ? 'text-[#0077e6]' : d.status === 'Not Initialized' ? 'text-amber-500' : 'text-emerald-500'"
+                  :class="d.status === 'Deactivated' ? 'text-rose-500' : d.status === 'Initializing' || d.active_job?.busy ? 'text-[#0077e6]' : d.status === 'Not Initialized' ? 'text-amber-500' : 'text-emerald-500'"
                 >
-                  {{ d.status }}
+                  <div v-if="d.active_job?.busy" class="inline-flex items-center gap-1.5">
+                    <PuqLoader variant="spinner" class="h-3 w-3 shrink-0" />
+                    <span>{{ d.active_job.label || d.active_job.operation }}</span>
+                  </div>
+                  <span v-else>{{ d.status }}</span>
                 </td>
                 <td class="px-3 py-2.5 font-mono text-slate-300">{{ d.temp_celsius > 0 ? `${d.temp_celsius} °C` : 'N/A' }}</td>
                 <td class="px-3 py-2.5 font-mono text-slate-300">{{ d.firmware || '2.5+' }}</td>
@@ -5079,10 +5180,26 @@ onBeforeUnmount(() => {
     <RemoveStorageModal
       :target="confirmRemove"
       :blocking-roles="confirmRemoveBlockingRoles"
+      :is-crashed="isConfirmRemoveCrashed"
       @close="confirmRemove = null"
       @removed="onRemoveCompleted"
       @open-storage-locations="emit('open-app', 'control-panel', 'storage-locations')"
     />
+
+    <!-- GRAPHICAL HYBRID RAID LAYOUT VISUALIZER -->
+    <PoolTopologyModal
+      :open="Boolean(topologyPool)"
+      :pool="topologyPool"
+      :disks="overview?.disks || []"
+      @close="topologyPool = null"
+    />
+
+    <!-- UNIFIED STORAGE TASK QUEUE -->
+    <div v-if="showTaskMonitor" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="showTaskMonitor = false">
+      <div class="w-full max-w-4xl">
+        <BaseTaskMonitor :open="showTaskMonitor" initial-zone="storage" @close="showTaskMonitor = false" />
+      </div>
+    </div>
 
     <!-- MODAL: SCRUB SCHEDULE & GLOBAL SETTINGS -->
     <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[1px] p-4" @click.self="busyAction !== 'save-settings' && (showSettingsModal = null)">

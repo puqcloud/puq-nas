@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  Archive,
   Box,
   ChevronDown,
   ChevronRight,
@@ -113,8 +114,9 @@ function formatEta(sec?: number): string {
 
 function taskIcon(kind: string) {
   if (kind === 'vdisk_trim') return Scissors
-  if (kind.startsWith('vdisk_')) return HardDrive
-  if (kind === 'compose') return FolderKanban
+  if (kind.startsWith('vdisk_') || kind.startsWith('storage_')) return HardDrive
+  if (kind === 'compose' || kind.startsWith('project_')) return FolderKanban
+  if (kind.startsWith('backup_') || kind.startsWith('restore_')) return Archive
   if (kind.startsWith('image_')) return Layers
   return Box
 }
@@ -148,7 +150,11 @@ const filteredTasks = computed(() => {
     case 'disks':
       return props.tasks.filter((t) => t.kind.startsWith('vdisk_'))
     case 'projects':
-      return props.tasks.filter((t) => t.kind === 'compose' || t.kind === 'container')
+      return props.tasks.filter((t) => t.kind === 'compose' || t.kind === 'container' || t.kind.startsWith('project_'))
+    case 'storage':
+      return props.tasks.filter((t) => t.kind.startsWith('storage_') || t.kind === 'project_relocate')
+    case 'backups':
+      return props.tasks.filter((t) => t.kind.startsWith('backup_') || t.kind.startsWith('restore_'))
     case 'images':
       return props.tasks.filter((t) => t.kind.startsWith('image_'))
     default:
@@ -186,12 +192,14 @@ const hasCompleted = computed(
             { id: 'all', label: 'All', count: tasks.length + imports.length },
             { id: 'active', label: 'Active', count: activeCount },
             { id: 'disks', label: 'Quota Disks', count: tasks.filter((t) => t.kind.startsWith('vdisk_')).length },
-            { id: 'projects', label: 'Projects', count: tasks.filter((t) => t.kind === 'compose' || t.kind === 'container').length },
+            { id: 'projects', label: 'Projects', count: tasks.filter((t) => t.kind === 'compose' || t.kind === 'container' || t.kind.startsWith('project_')).length },
+            { id: 'storage', label: 'Storage', count: tasks.filter((t) => t.kind.startsWith('storage_') || t.kind === 'project_relocate').length },
+            { id: 'backups', label: 'Backups', count: tasks.filter((t) => t.kind.startsWith('backup_') || t.kind.startsWith('restore_')).length },
             { id: 'images', label: 'Images', count: tasks.filter((t) => t.kind.startsWith('image_')).length + imports.length },
           ] as const)"
           :key="tab.id"
           type="button"
-          class="flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-medium transition cursor-pointer"
+          class="flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2.5 py-2 text-xs font-medium transition cursor-pointer"
           :class="activeTab === tab.id ? 'border-sky-500 text-sky-500' : 'border-transparent hover:opacity-80'"
           :style="activeTab === tab.id ? undefined : { color: 'var(--puq-text-muted)' }"
           @click="activeTab = tab.id"
@@ -209,7 +217,7 @@ const hasCompleted = computed(
       <button
         type="button"
         :disabled="refreshing"
-        class="rounded-md p-1.5 transition hover:opacity-80 cursor-pointer disabled:opacity-50"
+        class="shrink-0 ml-2 rounded-md p-1.5 transition hover:opacity-80 cursor-pointer disabled:opacity-50"
         style="color: var(--puq-text-muted);"
         title="Refresh tasks"
         @click="triggerRefresh"
@@ -239,7 +247,7 @@ const hasCompleted = computed(
     </div>
 
     <!-- Body -->
-    <div class="min-h-[240px] flex-1 space-y-2.5 overflow-y-auto p-4" style="background-color: var(--puq-bg-canvas);">
+    <div class="min-h-[240px] flex-1 space-y-2.5 overflow-y-auto p-4" style="background-color: var(--puq-bg-window);">
       <div
         v-if="filteredTasks.length === 0 && filteredImports.length === 0"
         class="flex flex-col items-center justify-center py-12 text-center"

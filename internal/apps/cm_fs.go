@@ -115,8 +115,26 @@ func (m *Manager) ListCMBrowseRoots(ctx context.Context, actor string, isAdmin b
 		}
 	}
 
+	if isAdmin {
+		for _, pool := range m.ListCMStoragePools(ctx) {
+			if pool.Type == "pbs" || !pool.Enabled || pool.Path == "" {
+				continue
+			}
+			roots = append(roots, CMBrowseRoot{
+				ID:         "pool:" + pool.ID,
+				Name:       fmt.Sprintf("%s (%s)", pool.Name, strings.ToUpper(pool.Type)),
+				VolumeID:   pool.VolumeID,
+				VolumeName: pool.Name,
+				MountPath:  pool.Path,
+				RealPath:   pool.Path,
+				Kind:       "cm_pool",
+				FreeBytes:  pool.FreeBytes,
+			})
+		}
+	}
+
 	sort.Slice(roots, func(i, j int) bool {
-		order := map[string]int{"docker_user": 0, "shared_folder": 1, "user_home": 2}
+		order := map[string]int{"cm_pool": 0, "docker_user": 1, "shared_folder": 2, "user_home": 3}
 		if order[roots[i].Kind] != order[roots[j].Kind] {
 			return order[roots[i].Kind] < order[roots[j].Kind]
 		}
@@ -227,6 +245,18 @@ func (m *Manager) ListCMBrowseDir(_ context.Context, actor string, isAdmin bool,
 	if err := m.authorizeCMPath(actor, isAdmin, clean, false); err != nil {
 		return nil, err
 	}
+	if _, statErr := os.Stat(clean); os.IsNotExist(statErr) {
+		if strings.HasSuffix(clean, "/@puq-docker-user") || strings.Contains(clean, "/@puq-docker-user/") {
+			_ = os.MkdirAll(clean, 0o755)
+		} else {
+			for _, pool := range m.ListCMStoragePools(context.Background()) {
+				if pool.Online && pool.Path != "" && (clean == filepath.Clean(pool.Path) || strings.HasPrefix(clean, filepath.Clean(pool.Path)+"/")) {
+					_ = os.MkdirAll(clean, 0o755)
+					break
+				}
+			}
+		}
+	}
 	entries, err := os.ReadDir(clean)
 	if err != nil {
 		return nil, err
@@ -279,7 +309,7 @@ func (m *Manager) CreateCMBrowseDir(_ context.Context, actor string, isAdmin boo
 	if _, err := ValidateUserProjectPath(target); err != nil {
 		return CMBrowseEntry{}, err
 	}
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	if err := os.MkdirAll(target, 0o750); err != nil {
 		return CMBrowseEntry{}, err
 	}
 	return CMBrowseEntry{

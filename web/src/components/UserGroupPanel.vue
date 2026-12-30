@@ -1288,7 +1288,17 @@ onBeforeUnmount(() => {
         <div class="p-5 space-y-3 max-h-[68vh] overflow-y-auto">
           <template v-if="userWizard.step === 1">
             <div class="grid gap-3 sm:grid-cols-2">
-              <label class="space-y-1"><span class="text-slate-300">Name <span class="text-rose-400">*</span></span><input v-model="userWizard.username" type="text" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5" /></label>
+              <label class="space-y-1">
+                <span class="text-slate-300">Name <span class="text-rose-400">*</span></span>
+                <input
+                  v-model="userWizard.username"
+                  type="text"
+                  placeholder="lowercase, e.g. alice"
+                  class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5"
+                  @blur="userWizard.username = userWizard.username.trim().toLowerCase()"
+                />
+                <span class="block text-[10px] text-slate-400">Lowercase POSIX username (a-z, 0-9, _, -)</span>
+              </label>
               <label class="space-y-1"><span class="text-slate-300">Email</span><input v-model="userWizard.email" type="email" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5" /></label>
             </div>
             <label class="block space-y-1"><span class="text-slate-300">Description</span><input v-model="userWizard.description" type="text" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5" /></label>

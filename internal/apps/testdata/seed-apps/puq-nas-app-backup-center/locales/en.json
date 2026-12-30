@@ -1,0 +1,5 @@
+{
+  "app.name": "Backup Center",
+  "app.restore_portal": "Backup Restore Portal",
+  "app.description": "Pull-based Btrfs incremental backup and granular recovery platform."
+}

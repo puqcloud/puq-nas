@@ -40,6 +40,7 @@ type NetRate struct {
 	Name       string  `json:"name"`
 	RxBytesSec float64 `json:"rx_bytes_sec"`
 	TxBytesSec float64 `json:"tx_bytes_sec"`
+	Virtual    bool    `json:"virtual,omitempty"`
 }
 
 // DiskIORate describes per-device live I/O throughput, IOPS, and utilization percentage.
@@ -64,6 +65,8 @@ type ProcessInfo struct {
 	CPUTimeSec float64 `json:"cpu_time_sec"`
 	RSSBytes   uint64  `json:"rss_bytes"`
 	Protected  bool    `json:"protected"`
+	Group      string  `json:"group,omitempty"`
+	GroupLabel string  `json:"group_label,omitempty"`
 }
 
 // NFSOperationRate describes delta rate for one NFS server operation.
@@ -322,12 +325,16 @@ func (s *TelemetrySampler) Sample() TelemetrySnapshot {
 				if cur.txBytes >= prev.txBytes {
 					txRate = float64(cur.txBytes-prev.txBytes) / elapsed
 				}
-				totalRxRate += rxRate
-				totalTxRate += txRate
+				isVirt := isVirtualTelemetryNetIface(name)
+				if !isVirt {
+					totalRxRate += rxRate
+					totalTxRate += txRate
+				}
 				snap.NetRates = append(snap.NetRates, NetRate{
 					Name:       name,
 					RxBytesSec: roundOneDecimal(rxRate),
 					TxBytesSec: roundOneDecimal(txRate),
+					Virtual:    isVirt,
 				})
 			}
 			snap.NetRxBytesSec = roundOneDecimal(totalRxRate)
@@ -1436,6 +1443,7 @@ func CollectProcesses() []ProcessInfo {
 			}
 		}
 
+		grp, grpLabel := classifyProcessGroup(pid, name, cmdLine)
 		list = append(list, ProcessInfo{
 			PID:        pid,
 			Name:       name,
@@ -1445,6 +1453,8 @@ func CollectProcesses() []ProcessInfo {
 			CPUTimeSec: roundOneDecimal(float64(utime+stime) / 100.0),
 			RSSBytes:   rssBytes,
 			Protected:  isProtectedProcess(pid, name, rssBytes),
+			Group:      grp,
+			GroupLabel: grpLabel,
 		})
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -1670,4 +1680,48 @@ func readNFSExports(path string) []NFSExport {
 		})
 	}
 	return out
+}
+
+func isVirtualTelemetryNetIface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "lo" || lower == "docker0" {
+		return true
+	}
+	for _, p := range []string{"docker", "br-", "veth", "tap", "vnet", "vmbr", "macvtap", "ipvtap", "virbr"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyProcessGroup(pid int, name, cmdLine string) (string, string) {
+	lowerName := strings.ToLower(name)
+	lowerCmd := strings.ToLower(cmdLine)
+	if strings.HasPrefix(lowerName, "qemu-system") || lowerName == "swtpm" || strings.Contains(lowerCmd, "qemu-system-") {
+		label := "Virtual Machines"
+		if idx := strings.Index(cmdLine, "guest="); idx >= 0 {
+			rest := cmdLine[idx+len("guest="):]
+			if end := strings.IndexAny(rest, ", \t"); end > 0 {
+				rest = rest[:end]
+			}
+			if rest != "" {
+				label = "VM: " + rest
+			}
+		}
+		return "vm", label
+	}
+	if rawCG, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup")); err == nil {
+		cg := string(rawCG)
+		if strings.Contains(cg, "/docker/") || strings.Contains(cg, "docker-") || strings.Contains(cg, "containerd") {
+			return "container", "Containers"
+		}
+	}
+	if strings.HasPrefix(lowerName, "docker") || strings.HasPrefix(lowerName, "containerd") {
+		return "container", "Containers"
+	}
+	if strings.HasPrefix(lowerName, "puq-") || strings.Contains(lowerCmd, "puq-") {
+		return "system", "PUQ-NAS Services"
+	}
+	return "system", "System & OS"
 }

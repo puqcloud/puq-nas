@@ -10,11 +10,14 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/jobs"
 )
 
 const (
@@ -367,10 +370,16 @@ func unmountSubtreeMounts(rootPath string, includeRoot bool, allowLazyFallback b
 		}
 	}
 	for _, mnt := range targets {
+		if allowLazyFallback {
+			if err := runCmdTimeout(3*time.Second, "", nil, "umount", mnt); err != nil {
+				_ = runCmdTimeout(5*time.Second, "", nil, "umount", "-l", mnt)
+			}
+			continue
+		}
 		unmounted := false
 		var lastErr error
 		for attempt := 0; attempt < 5; attempt++ {
-			if err := runCmd("", nil, "umount", mnt); err == nil {
+			if err := runCmdTimeout(5*time.Second, "", nil, "umount", mnt); err == nil {
 				unmounted = true
 				break
 			} else {
@@ -379,10 +388,6 @@ func unmountSubtreeMounts(rootPath string, includeRoot bool, allowLazyFallback b
 			time.Sleep(150 * time.Millisecond)
 		}
 		if !unmounted {
-			if allowLazyFallback {
-				_ = runCmd("", nil, "umount", "-l", mnt)
-				continue
-			}
 			return fmt.Errorf("unmount %s: %w", mnt, lastErr)
 		}
 	}
@@ -458,9 +463,13 @@ func roleDirUsageCached(path string) uint64 {
 		entry = &roleUsageCacheEntry{}
 		roleUsageCache.entries[path] = entry
 	}
-	if !entry.refreshing && (entry.updated.IsZero() || now.Sub(entry.updated) > 30*time.Second) {
+	cold := entry.updated.IsZero()
+	var doneCh chan struct{}
+	if !entry.refreshing && (cold || now.Sub(entry.updated) > 30*time.Second) {
 		entry.refreshing = true
-		go func() {
+		doneCh = make(chan struct{})
+		go func(ch chan struct{}) {
+			defer close(ch)
 			used, _, err := dirUsage(path)
 			roleUsageCache.mu.Lock()
 			if cur := roleUsageCache.entries[path]; cur != nil {
@@ -471,11 +480,163 @@ func roleDirUsageCached(path string) uint64 {
 				cur.refreshing = false
 			}
 			roleUsageCache.mu.Unlock()
-		}()
+		}(doneCh)
 	}
 	used := entry.bytes
 	roleUsageCache.mu.Unlock()
+
+	if cold && doneCh != nil {
+		select {
+		case <-doneCh:
+			roleUsageCache.mu.Lock()
+			if cur := roleUsageCache.entries[path]; cur != nil {
+				used = cur.bytes
+			}
+			roleUsageCache.mu.Unlock()
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
 	return used
+}
+
+func isMountReadOnly(mountPath string) bool {
+	if strings.TrimSpace(mountPath) == "" {
+		return false
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(mountPath, &st); err != nil {
+		return false
+	}
+	const stRdonly = 0x0001
+	return (st.Flags & stRdonly) != 0
+}
+
+func isVolumeCriticallyFull(totalBytes, freeBytes uint64) bool {
+	if totalBytes == 0 {
+		return false
+	}
+	return freeBytes == 0 || (freeBytes*100)/totalBytes < 5
+}
+
+// CheckVolumeWriteReserve rejects non-critical bulk writes when a volume drops below 5% free space.
+func (m *Manager) CheckVolumeWriteReserve(volID string, requiredBytes uint64) error {
+	ov, err := m.OverviewCached(context.Background())
+	if err != nil {
+		return nil
+	}
+	for _, v := range ov.Volumes {
+		if v.ID != volID {
+			continue
+		}
+		if !v.Mounted || v.TotalBytes == 0 {
+			return nil
+		}
+		minReserve := v.TotalBytes / 20 // 5% safety reserve
+		if v.TotalBytes > 0 && (v.FreeBytes*100)/v.TotalBytes < 10 {
+			m.MaybeTriggerLowSpaceGC()
+		}
+		if v.FreeBytes <= minReserve || v.FreeBytes < requiredBytes+minReserve {
+			return fmt.Errorf("ENOSPC_RESERVE_GUARD: volume %q is critically full (free %d B, 5%% reserve %d B)", v.Name, v.FreeBytes, minReserve)
+		}
+	}
+	return nil
+}
+
+// EmergencyCleanVolumeTemp removes stale temporary files and rotated logs from volMount to recover from ENOSPC.
+func EmergencyCleanVolumeTemp(volMount string) (uint64, error) {
+	cleanMount := filepath.Clean(strings.TrimSpace(volMount))
+	if cleanMount == "" || cleanMount == "/" {
+		return 0, errors.New("invalid volume mount path")
+	}
+	var freed uint64
+	// 1. Clean @puq-temp/*
+	tempRoot := filepath.Join(cleanMount, "@puq-temp")
+	if entries, err := os.ReadDir(tempRoot); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(tempRoot, e.Name())
+			sz := dirEntrySize(p)
+			if os.RemoveAll(p) == nil {
+				freed += sz
+			}
+		}
+	}
+	// 2. Clean *.part, .backup-tmp-*, .puq-bkp-* and old rotated *.gz logs under @system-logs
+	_ = filepath.WalkDir(cleanMount, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".backup-tmp-") || strings.HasPrefix(name, ".puq-bkp-") || strings.HasSuffix(name, ".part") {
+			sz := dirEntrySize(p)
+			if os.RemoveAll(p) == nil {
+				freed += sz
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() && strings.Contains(p, string(filepath.Separator)+"@system-logs"+string(filepath.Separator)) && strings.HasSuffix(name, ".gz") {
+			if info, ierr := d.Info(); ierr == nil {
+				sz := uint64(info.Size())
+				if os.Remove(p) == nil {
+					freed += sz
+				}
+			}
+		}
+		return nil
+	})
+	return freed, nil
+}
+
+func dirEntrySize(p string) uint64 {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return 0
+	}
+	if !info.IsDir() {
+		return uint64(info.Size())
+	}
+	var sum uint64
+	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return nil
+		}
+		if fi, ferr := d.Info(); ferr == nil {
+			sum += uint64(fi.Size())
+		}
+		return nil
+	})
+	return sum
+}
+
+// RecoverStorageLocationVolume frees temporary/log space on volID and optionally attempts remount,rw.
+func (m *Manager) RecoverStorageLocationVolume(volID string, remountRW bool) (uint64, error) {
+	ov, err := m.Overview()
+	if err != nil {
+		return 0, err
+	}
+	var target *VolumeView
+	for i := range ov.Volumes {
+		if ov.Volumes[i].ID == volID {
+			v := ov.Volumes[i]
+			target = &v
+			break
+		}
+	}
+	if target == nil {
+		return 0, fmt.Errorf("volume %q not found", volID)
+	}
+	freed, err := EmergencyCleanVolumeTemp(target.MountPath)
+	if err != nil {
+		return freed, err
+	}
+	if remountRW && target.MountPath != "" && isMountReadOnly(target.MountPath) {
+		if out, rerr := exec.Command("mount", "-o", "remount,rw", target.MountPath).CombinedOutput(); rerr != nil {
+			return freed, fmt.Errorf("cleaned %d bytes, but remount rw failed: %w (%s)", freed, rerr, strings.TrimSpace(string(out)))
+		}
+	}
+	return freed, nil
 }
 
 func cloneMigrationJob(job *LocationMigrationJob) *LocationMigrationJob {
@@ -613,6 +774,13 @@ func buildLocationOverviewFromStorage(cfg StorageLocationsConfig, ov StorageOver
 					rv.Status = "locked"
 				} else if v.PoolHealthStatus == "crashed" {
 					rv.Status = "crashed"
+				} else if isMountReadOnly(v.MountPath) || isVolumeCriticallyFull(v.TotalBytes, rv.FreeBytes) {
+					if isVolumeCriticallyFull(v.TotalBytes, rv.FreeBytes) {
+						rv.Status = "degraded_enospc"
+					} else {
+						rv.Status = "read_only"
+					}
+					rv.UsedBytes = roleDirUsageCached(rv.FullPath)
 				} else if spec.Role == RoleUserHome && !cfg.UserHomeEnabled {
 					rv.Status = "disabled"
 					rv.UsedBytes = roleDirUsageCached(rv.FullPath)
@@ -818,7 +986,33 @@ func (m *Manager) SystemLocationWarnings(volumes []VolumeView) []SystemLocationW
 				Status:     "crashed",
 				VolumeID:   vid,
 				VolumeName: v.Name,
-				Message:    fmt.Sprintf("%s (%s) is on crashed volume %q. Repair or recover the storage pool, or reassign in Storage Locations.", spec.Label, spec.Subvolume, v.Name),
+				Message:    fmt.Sprintf("%s (%s) is on crashed volume %q. Repair or force-remove the broken storage pool, or reassign in Storage Locations.", spec.Label, spec.Subvolume, v.Name),
+			})
+			continue
+		}
+		if isVolumeCriticallyFull(v.TotalBytes, v.FreeBytes) {
+			warnings = append(warnings, SystemLocationWarning{
+				Role:       spec.Role,
+				Label:      spec.Label,
+				Subvolume:  spec.Subvolume,
+				Severity:   "critical",
+				Status:     "degraded_enospc",
+				VolumeID:   vid,
+				VolumeName: v.Name,
+				Message:    fmt.Sprintf("%s (%s) volume %q is critically full (ENOSPC). Free space or run recovery in Storage Locations.", spec.Label, spec.Subvolume, v.Name),
+			})
+			continue
+		}
+		if isMountReadOnly(v.MountPath) {
+			warnings = append(warnings, SystemLocationWarning{
+				Role:       spec.Role,
+				Label:      spec.Label,
+				Subvolume:  spec.Subvolume,
+				Severity:   "critical",
+				Status:     "read_only",
+				VolumeID:   vid,
+				VolumeName: v.Name,
+				Message:    fmt.Sprintf("%s (%s) volume %q switched to read-only due to an I/O or filesystem error.", spec.Label, spec.Subvolume, v.Name),
 			})
 		}
 	}
@@ -1084,6 +1278,53 @@ func (m *Manager) notifyAppsEngine(ctx context.Context, action, volumeID string,
 	return fn(ctx, action, volumeID, detached)
 }
 
+// SetVMEngineNotifier registers a callback for quiescing VMs using a volume being force-removed.
+func (m *Manager) SetVMEngineNotifier(fn func(ctx context.Context, volumeID string) error) {
+	m.locMu.Lock()
+	m.vmEngineNotify = fn
+	m.locMu.Unlock()
+}
+
+func (m *Manager) notifyVMEngine(ctx context.Context, volumeID string) error {
+	m.locMu.Lock()
+	fn := m.vmEngineNotify
+	m.locMu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, volumeID)
+}
+
+// DetachRolesForVolumes clears any Storage Locations roles pointing to the given removed volume IDs.
+func (m *Manager) DetachRolesForVolumes(volIDs []string) {
+	if len(volIDs) == 0 || m.rt == nil {
+		return
+	}
+	target := make(map[string]bool, len(volIDs))
+	for _, id := range volIDs {
+		if id != "" {
+			target[id] = true
+		}
+	}
+	cfg, err := m.loadLocationsConfig()
+	if err != nil {
+		return
+	}
+	changed := false
+	for role, vid := range cfg.Roles {
+		if target[vid] {
+			delete(cfg.Roles, role)
+			if role == RoleUserHome {
+				cfg.UserHomeEnabled = false
+			}
+			changed = true
+		}
+	}
+	if changed {
+		_ = m.saveLocationsConfig(cfg)
+	}
+}
+
 // GetLocationMigration returns the active or recent migration job matching id.
 func (m *Manager) GetLocationMigration(id string) (*LocationMigrationJob, error) {
 	m.locMu.Lock()
@@ -1119,12 +1360,55 @@ func (m *Manager) CancelLocationMigration(id string) error {
 	return nil
 }
 
+func mirrorLocationMigrationToJobs(j *LocationMigrationJob) {
+	if j == nil {
+		return
+	}
+	status := jobs.StatusRunning
+	switch j.Status {
+	case migrationStatusCompleted:
+		status = jobs.StatusCompleted
+	case migrationStatusFailed:
+		status = jobs.StatusFailed
+	case migrationStatusCancelled:
+		status = jobs.StatusCancelled
+	}
+	target := j.TargetVolumeName
+	if target == "" {
+		target = j.TargetVolumeID
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:          j.ID,
+		Zone:        jobs.ZoneStorage,
+		Title:       fmt.Sprintf("Migrate %s (%s -> %s)", j.RoleLabel, j.SourceVolumeName, target),
+		Phase:       j.Phase,
+		Type:        "storage_location_migrate",
+		Service:     "storage",
+		Target:      j.RoleLabel,
+		Status:      status,
+		Progress:    int(j.Percent),
+		SpeedBps:    int64(j.SpeedBytesPerSec),
+		EtaSec:      j.ETASeconds,
+		Cancellable: j.CanCancel,
+		Logs:        append([]string(nil), j.Logs...),
+		Error:       j.Error,
+		CreatedAt:   j.StartedAt,
+		StartedAt:   j.StartedAt,
+		FinishedAt:  j.FinishedAt,
+	})
+}
+
 func (m *Manager) updateActiveMigration(jobID string, fn func(job *LocationMigrationJob)) {
+	var snap *LocationMigrationJob
 	m.locMu.Lock()
 	if m.activeMigration != nil && m.activeMigration.ID == jobID {
 		fn(m.activeMigration)
+		snap = cloneMigrationJob(m.activeMigration)
 	}
 	m.locMu.Unlock()
+	if snap != nil {
+		mirrorLocationMigrationToJobs(snap)
+	}
 }
 
 func (m *Manager) finalizeLocationMigration(jobID, status, phase, errMsg, cleanupWarn string) {
@@ -1155,6 +1439,7 @@ func (m *Manager) finalizeLocationMigration(jobID, status, phase, errMsg, cleanu
 	if snap == nil {
 		return
 	}
+	mirrorLocationMigrationToJobs(snap)
 	if cfg, err := m.loadLocationsConfig(); err == nil {
 		rec := LocationMigrationRecord{
 			ID:               snap.ID,
@@ -1589,7 +1874,7 @@ func ensureSystemLogsLayout(baseDir string) {
 	if strings.TrimSpace(baseDir) == "" {
 		return
 	}
-	for _, sub := range []string{"services", "system", "audit", "apps", "docker", "vms"} {
+	for _, sub := range []string{"services", "system", "storage", "audit", "apps", "docker", "vms"} {
 		_ = os.MkdirAll(filepath.Join(baseDir, sub), 0o750)
 	}
 	if _, err := os.Lstat("/var/log"); err == nil {

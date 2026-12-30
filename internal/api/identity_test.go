@@ -56,6 +56,7 @@ func TestIdentityHTTPFlowAndNonAdminRejection(t *testing.T) {
 		}
 		req := httptest.NewRequest(method, target, &buf)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://"+req.Host)
 		if tok != "" {
 			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tok})
 		}

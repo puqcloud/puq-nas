@@ -394,17 +394,6 @@ func (m *Manager) fetchRemoteIndex(ctx context.Context, indexURL string) (Remote
 	return idx, nil
 }
 
-func (m *Manager) allowInsecureCatalogURL(u *url.URL) bool {
-	m.catalogMu.RLock()
-	testOverride := m.officialCatalogURL != ""
-	m.catalogMu.RUnlock()
-	if !testOverride {
-		return false
-	}
-	h := strings.ToLower(u.Hostname())
-	return h == "127.0.0.1" || h == "localhost" || h == "::1"
-}
-
 func (m *Manager) catalogHTTPClient() *http.Client {
 	if m.catalogHTTP != nil {
 		return m.catalogHTTP

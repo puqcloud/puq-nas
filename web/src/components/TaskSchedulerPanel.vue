@@ -106,6 +106,7 @@ const MAINTENANCE_TYPES = [
   { id: 'os_update_check', label: 'Online OS Update Check' },
   { id: 'data_scrubbing', label: 'Btrfs Data Scrubbing (2-phase)' },
   { id: 'ssd_trim', label: 'SSD TRIM Maintenance (fstrim)' },
+  { id: 'system_gc', label: 'System Temp & Garbage Cleanup (GC)' },
   { id: 'btrfs_balance', label: 'Btrfs Balance (filtered)' },
   { id: 'volume_defrag', label: 'Btrfs Volume Defragmentation' },
 ]
@@ -172,7 +173,7 @@ const triggeredPreTaskOptions = computed(() =>
 const selectedRun = computed(() => resultsList.value.find((r) => r.run_id === selectedRunID.value) || resultsList.value[0] || null)
 
 const isMaintenanceType = (t: string) =>
-  ['log_rotation', 'app_image_prune', 'docker_image_prune', 'docker_volume_trim', 'app_auto_update', 'os_update_check', 'data_scrubbing', 'volume_defrag', 'btrfs_balance', 'ssd_trim'].includes(t)
+  ['log_rotation', 'app_image_prune', 'docker_image_prune', 'docker_volume_trim', 'app_auto_update', 'os_update_check', 'data_scrubbing', 'volume_defrag', 'btrfs_balance', 'ssd_trim', 'system_gc'].includes(t)
 
 function taskTypeLabel(t: string): string {
   switch (t) {
@@ -204,6 +205,8 @@ function taskTypeLabel(t: string): string {
       return 'Btrfs Balance'
     case 'ssd_trim':
       return 'SSD TRIM'
+    case 'system_gc':
+      return 'Temp & Garbage Cleanup'
     default:
       return t
   }

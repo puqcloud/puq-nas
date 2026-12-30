@@ -95,11 +95,11 @@ export const DESKTOP_APPS: DesktopAppDef[] = [
     title: 'File Task Monitor',
     subtitle: 'Uploads, downloads & background file jobs',
     accent: 'from-sky-500 to-cyan-600',
-    defaultWidth: 540,
-    defaultHeight: 430,
+    defaultWidth: 820,
+    defaultHeight: 540,
     inMainMenu: false,
-    minWidth: 400,
-    minHeight: 280,
+    minWidth: 680,
+    minHeight: 360,
     defaultPosition: 'top-right',
   },
   {
@@ -107,11 +107,11 @@ export const DESKTOP_APPS: DesktopAppDef[] = [
     title: 'Container Task Monitor',
     subtitle: 'Compose, virtual disk & image background tasks',
     accent: 'from-blue-500 to-cyan-600',
-    defaultWidth: 580,
-    defaultHeight: 460,
+    defaultWidth: 820,
+    defaultHeight: 540,
     inMainMenu: false,
-    minWidth: 420,
-    minHeight: 300,
+    minWidth: 680,
+    minHeight: 360,
     defaultPosition: 'top-right',
   },
   {
@@ -119,11 +119,23 @@ export const DESKTOP_APPS: DesktopAppDef[] = [
     title: 'VM Task Monitor',
     subtitle: 'Backups, restores, snapshots & background VM tasks',
     accent: 'from-indigo-500 to-blue-600',
-    defaultWidth: 580,
-    defaultHeight: 460,
+    defaultWidth: 820,
+    defaultHeight: 540,
     inMainMenu: false,
-    minWidth: 420,
-    minHeight: 300,
+    minWidth: 680,
+    minHeight: 360,
+    defaultPosition: 'top-right',
+  },
+  {
+    id: 'system-tasks',
+    title: 'Task Monitor',
+    subtitle: 'Storage, apps, backup & system background tasks',
+    accent: 'from-sky-500 to-blue-600',
+    defaultWidth: 820,
+    defaultHeight: 540,
+    inMainMenu: false,
+    minWidth: 680,
+    minHeight: 360,
     defaultPosition: 'top-right',
   },
   {
@@ -189,7 +201,7 @@ export function useWindowManager() {
     const innerH = typeof window !== 'undefined' ? window.innerHeight : 720
     const minW = def.minWidth ?? 520
     const minH = def.minHeight ?? 360
-    const maxW = Math.max(minW, innerW - 360)
+    const maxW = appId.endsWith('-tasks') ? Math.max(minW, innerW - 48) : Math.max(minW, innerW - 360)
     const maxH = Math.max(minH, innerH - 90)
     const w = Math.min(def.defaultWidth, maxW)
     const h = Math.min(def.defaultHeight, maxH)

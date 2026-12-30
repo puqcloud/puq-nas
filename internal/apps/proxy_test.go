@@ -59,7 +59,10 @@ func TestAppProxyErrorRendersJSONForAPIAndHTMLForBrowser(t *testing.T) {
 	if !strings.Contains(body, "<!doctype html>") || !strings.Contains(body, "Retry Now") {
 		t.Fatalf("expected styled HTML status page with Retry Now, got: %s", body)
 	}
-	if !strings.Contains(body, filepath.Base("app.sock")) {
-		t.Fatalf("expected socket diagnostic detail in HTML body, got: %s", body)
+	if !strings.Contains(body, "application backend unavailable (request_id=") {
+		t.Fatalf("expected sanitized request_id diagnostic detail in HTML body, got: %s", body)
+	}
+	if strings.Contains(body, "/tmp/") || strings.Contains(body, filepath.Base("app.sock")) {
+		t.Fatalf("unexpected internal filesystem path leaked in HTML body: %s", body)
 	}
 }

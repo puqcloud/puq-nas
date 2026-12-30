@@ -61,6 +61,7 @@ type SMBConfig struct {
 	OpportunisticLocking     bool   `json:"opportunistic_locking"`
 	EnableSMB2Leases         bool   `json:"enable_smb2_leases"`
 	EnableDurableHandles     bool   `json:"enable_durable_handles"`
+	EnableACLXattr           bool   `json:"enable_acl_xattr,omitempty"`
 	EnableNTLMv1             bool   `json:"enable_ntlmv1"`
 	EnableMacOSFruit         bool   `json:"enable_macos_fruit"`
 	DisableBtrfsFastClone    bool   `json:"disable_btrfs_fast_clone,omitempty"`
@@ -1141,6 +1142,10 @@ func buildSMBConfWithInterfaces(
 	sb.WriteString(fmt.Sprintf("   oplocks = %s\n", oplocks))
 	sb.WriteString(fmt.Sprintf("   smb2 leases = %s\n", leases))
 	sb.WriteString(fmt.Sprintf("   durable handles = %s\n", durable))
+	if cfg.EnableDurableHandles {
+		sb.WriteString("   kernel oplocks = no\n")
+		sb.WriteString("   posix locking = yes\n")
+	}
 	sb.WriteString("   access based share enum = yes\n")
 	sb.WriteString("   load printers = no\n")
 	sb.WriteString("   printing = bsd\n")
@@ -1170,9 +1175,9 @@ func buildSMBConfWithInterfaces(
 	sb.WriteString("   max log size = 0\n")
 	sb.WriteString("   logging = file\n")
 	if cfg.TransferLogEnabled {
-		sb.WriteString("   log level = 2\n")
+		sb.WriteString("   log level = 2 quota:0\n")
 	} else {
-		sb.WriteString("   log level = 1\n")
+		sb.WriteString("   log level = 1 quota:0\n")
 	}
 	if cfg.DisallowPreviousVersions {
 		sb.WriteString("   shadow:snapdir =\n")
@@ -1181,11 +1186,17 @@ func buildSMBConfWithInterfaces(
 	if !cfg.DisableBtrfsFastClone {
 		vfsMods = append(vfsMods, "btrfs")
 	}
+	if cfg.EnableACLXattr {
+		vfsMods = append(vfsMods, "acl_xattr")
+	}
 	if cfg.EnableMacOSFruit {
 		vfsMods = append(vfsMods, "catia", "fruit", "streams_xattr")
 	}
 	if len(vfsMods) > 0 {
 		sb.WriteString("   vfs objects = " + strings.Join(vfsMods, " ") + "\n")
+	}
+	if cfg.EnableACLXattr {
+		sb.WriteString("   acl_xattr:ignore system acls = yes\n")
 	}
 	if cfg.EnableMacOSFruit {
 		sb.WriteString("   fruit:metadata = stream\n")

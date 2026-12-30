@@ -5,6 +5,7 @@ import PuqLoader from '../PuqLoader.vue'
 import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import PuqOccupancyBar from '../ui/PuqOccupancyBar.vue'
 import { deduplicateVMName, formatNFSTypeLabel, parsePortableRef, type VMBridge, type VMConfig, type VMDatastore, type VMImage } from '../../desktop/vmmTypes'
+import { validateVMName } from '../../utils/vmName'
 import NasFilePickerModal from './NasFilePickerModal.vue'
 
 const props = defineProps<{
@@ -58,6 +59,7 @@ const storageID = ref('')
 
 // Step 3: General
 const vmName = ref('puq-vm-1')
+const vmNameError = computed(() => validateVMName(vmName.value))
 const sockets = ref(1)
 const cores = ref(2)
 const memoryVal = ref(2)
@@ -140,10 +142,28 @@ function resetWizardState() {
   ]
 }
 
+const poolID = ref('')
+const availablePools = ref<Array<{ id: string; name: string }>>([])
+
+async function loadAvailablePools() {
+  try {
+    const res = await fetch('/api/v1/vmm/pools', { credentials: 'include' })
+    if (res.ok) {
+      availablePools.value = ((await res.json()).pools || []) as Array<{ id: string; name: string }>
+    }
+  } catch {
+    // ignore
+  }
+}
+
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) resetWizardState()
+    if (isOpen) {
+      poolID.value = ''
+      resetWizardState()
+      void loadAvailablePools()
+    }
   },
 )
 const cpuCompat = ref(false)
@@ -379,6 +399,7 @@ async function submitCreate() {
       uuid: '',
       name: resolvedVMName.value,
       description: description.value.trim(),
+      pool_id: poolID.value || undefined,
       path_mode: 'datastore',
       storage_id: storageID.value,
       hardware: {
@@ -551,6 +572,13 @@ onBeforeUnmount(() => {
               <div class="text-[var(--puq-text-muted)] mt-0.5">Provides IDE controller and Intel E1000 NIC by default for legacy operating systems.</div>
             </div>
           </label>
+          <div v-if="availablePools.length > 0" class="pt-2">
+            <label class="block font-medium mb-1">Resource Pool (optional)</label>
+            <select v-model="poolID" class="w-full rounded-lg border px-2.5 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+              <option value="">Unassigned</option>
+              <option v-for="p in availablePools" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </div>
         </div>
 
         <!-- Step 2: Storage (configured VMM Storages only) -->
@@ -605,7 +633,8 @@ onBeforeUnmount(() => {
             <label class="font-medium">Name:</label>
             <div class="space-y-1">
               <input v-model="vmName" type="text" class="w-full rounded border border-[var(--puq-border)] bg-[var(--puq-bg-window)] px-2.5 py-1.5" />
-              <div v-if="resolvedVMName !== vmName.trim() && vmName.trim()" class="text-[10px] text-amber-400">
+              <div v-if="vmNameError" class="text-[10px] text-rose-400">{{ vmNameError }}</div>
+              <div v-else-if="resolvedVMName !== vmName.trim() && vmName.trim()" class="text-[10px] text-amber-400">
                 Name "{{ vmName.trim() }}" already exists; will be created as "{{ resolvedVMName }}".
               </div>
             </div>
@@ -851,11 +880,11 @@ onBeforeUnmount(() => {
       <!-- Footer -->
       <div class="flex items-center justify-end gap-2 px-5 py-3 border-t border-[var(--puq-border)] bg-[var(--puq-bg-muted)] text-xs">
         <button v-if="step > 1" type="button" class="px-4 py-1.5 rounded-full border border-[var(--puq-border)] bg-[var(--puq-bg-window)]" @click="step--">Back</button>
-        <button v-if="step < 8" type="button" :disabled="busy" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" @click="handleNextStep">
+        <button v-if="step < 8" type="button" :disabled="busy || (step === 3 && Boolean(vmNameError))" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" @click="handleNextStep">
           <PuqLoader v-if="busy" variant="spinner" size="xs" />
           <span>Next</span>
         </button>
-        <button v-else type="button" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" :disabled="busy" @click="submitCreate">
+        <button v-else type="button" class="inline-flex items-center gap-1.5 px-5 py-1.5 rounded-full bg-blue-600 text-white font-medium disabled:opacity-50" :disabled="busy || Boolean(vmNameError)" @click="submitCreate">
           <PuqLoader v-if="busy" variant="spinner" size="xs" />
           <span>{{ busy ? 'Creating...' : 'Done' }}</span>
         </button>

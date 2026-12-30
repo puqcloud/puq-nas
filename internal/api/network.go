@@ -5,10 +5,13 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 )
 
@@ -55,11 +58,27 @@ func (s *Server) handleSystemNetworkPut(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "empty network configuration rejected")
 		return
 	}
+	jobID := fmt.Sprintf("net-apply-%d", time.Now().UTC().UnixNano())
+	jobs.MirrorJob(jobs.Job{
+		ID: jobID, Zone: jobs.ZoneSystem, Title: "Apply Network Configuration",
+		Phase: "Applying interface & routing changes...", Type: "network_apply", Service: "network", Target: "host",
+		Status: jobs.StatusRunning, Progress: 30,
+	})
 	res, err := s.runtime.ApplyNetworkConfig(req.Config, req.RequireConfirm)
 	if err != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID: jobID, Zone: jobs.ZoneSystem, Title: "Apply Network Configuration",
+			Phase: "Failed", Type: "network_apply", Service: "network", Target: "host",
+			Status: jobs.StatusFailed, Error: err.Error(),
+		})
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	jobs.MirrorJob(jobs.Job{
+		ID: jobID, Zone: jobs.ZoneSystem, Title: "Apply Network Configuration",
+		Phase: "Applied", Type: "network_apply", Service: "network", Target: "host",
+		Status: jobs.StatusCompleted, Progress: 100,
+	})
 	s.events.Publish("system.network", res)
 	s.triggerFileServicesReconcile()
 	writeJSON(w, http.StatusOK, res)

@@ -61,7 +61,12 @@
       <div class="rounded-xl border p-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
         <div class="text-[11px]" style="color: var(--puq-text-muted);">Dirty Writeback Cache</div>
         <div class="mt-0.5 font-semibold text-sky-400 capitalize">{{ report.effective_writeback || 'balanced' }} ({{ formatMiB(report.dirty_bytes) }})</div>
-        <div class="text-[11px] font-mono" style="color: var(--puq-text-muted);">BG: {{ formatMiB(report.dirty_background_bytes) }} · {{ report.writeback_mode || 'adaptive' }}</div>
+        <div class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
+          BG: {{ formatMiB(report.dirty_background_bytes) }} · {{ report.writeback_source === 'adaptive' ? 'adaptive' : (report.writeback_mode || 'adaptive') }}
+          <span v-if="report.actual_dirty_bytes && report.actual_dirty_bytes !== report.dirty_bytes" class="text-amber-400">
+            (actual: {{ formatMiB(report.actual_dirty_bytes) }})
+          </span>
+        </div>
       </div>
       <div class="rounded-xl border p-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
         <div class="text-[11px]" style="color: var(--puq-text-muted);">Process File Limits</div>
@@ -324,8 +329,11 @@ interface KernelTuningReport {
   profile: string
   writeback_mode?: string
   effective_writeback?: string
+  writeback_source?: string
   dirty_background_bytes?: number
   dirty_bytes?: number
+  actual_dirty_background_bytes?: number
+  actual_dirty_bytes?: number
   max_nic_speed_mbps?: number
   nic_optimization_enabled: boolean
   kvm_optimization_enabled: boolean

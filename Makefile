@@ -2,8 +2,8 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.16.0
-BOOT_VERSION ?= 0.3.0
+VERSION ?= 0.17.0
+BOOT_VERSION ?= 0.3.1
 MIN_BOOT_VERSION ?= 0.1.0-dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -20,12 +20,13 @@ LDFLAGS := -s -w \
 	-X github.com/puqcloud/puq-nas/internal/version.Commit=$(COMMIT) \
 	-X github.com/puqcloud/puq-nas/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: help check test-go build-go build-web build-dev-bundle build-boot-usb build-boot-usb-full flash-usb deploy-proxmox build clean
+.PHONY: help check test-go test-web build-go build-web build-dev-bundle build-boot-usb build-boot-usb-full flash-usb deploy-proxmox build clean
 
 help:
 	@echo "PUQ-NAS build targets:"
 	@echo "  make check               - Run repository compliance checks (English-only, Clean-Room, GPLv3)"
 	@echo "  make test-go             - Run Go vet and unit tests"
+	@echo "  make test-web            - Run frontend Vitest unit tests"
 	@echo "  make build-web           - Typecheck, build Vue 3 SPA, and sync into internal/webui/dist"
 	@echo "  make build-go            - Build puqnasd, puqnas-installer, and puqnas-usb"
 	@echo "  make build-dev-bundle    - Build rootless dev .puqos OS bundle in dist/"
@@ -43,8 +44,13 @@ test-go:
 	go vet ./...
 	go test -race ./...
 
+test-web:
+	cd web && npm test
+
+test-prerelease: check test-go test-web
+
 build-web:
-	cd web && npm run typecheck && npm run build
+	cd web && npm run typecheck && VITE_APP_VERSION="$(VERSION)" npm run build
 	find internal/webui/dist -mindepth 1 ! -name '.gitkeep' -delete
 	cp -r web/dist/* internal/webui/dist/
 

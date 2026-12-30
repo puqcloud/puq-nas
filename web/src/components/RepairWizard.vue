@@ -139,7 +139,7 @@ async function submitRepair() {
   stepErr.value = null
   loading.value = true
   try {
-    const res = await fetch(`/api/v1/storage/pools/${encodeURIComponent(props.pool.id)}/repair`, {
+    const res = await fetch(`/api/v1/storage/pools/${encodeURIComponent(props.pool.id)}/repair?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ disks: selectedDisks.value }),

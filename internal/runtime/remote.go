@@ -263,6 +263,7 @@ func NewRemoteManager(md0Dir, systemSock string) *Manager {
 		masterKeyHook:           client.MasterKey,
 		vaultReadHook:           client.ReadVaultFile,
 		vaultWriteHook:          client.WriteVaultFile,
+		vaultWriteBatchHook:     client.WriteVaultFiles,
 		validateSessionHook:     client.ValidateSession,
 		validateSessionInfoHook: client.ValidateSessionInfo,
 		verifyPasswordHook:      client.VerifyPassword,

@@ -43,12 +43,12 @@ import VMMMetricsCharts from './VMMMetricsCharts.vue'
 import NasFilePickerModal from './NasFilePickerModal.vue'
 import PuqLoader from '../PuqLoader.vue'
 import PuqConfirmModal from '../PuqConfirmModal.vue'
-import WindowLoaderOverlay from '../WindowLoaderOverlay.vue'
 import DeleteVMModal from './DeleteVMModal.vue'
 import { deduplicateVMName, formatStorageName, parsePortableRef } from '../../desktop/vmmTypes'
 import { useVMDetailWindows } from '../../desktop/useVMDetailWindows'
 import { useVMTaskStore } from '../../desktop/useVMTaskStore'
-import { pushSuccess } from '../../desktop/useToastStore'
+import { pushSuccess, pushToast } from '../../desktop/useToastStore'
+import { validateVMName } from '../../utils/vmName'
 import type {
   VMBackupRecord,
   VMBridge,
@@ -58,6 +58,7 @@ import type {
   VMHostDevice,
   VMImage,
   VMNIC,
+  VMOperation,
   VMSettings,
   VMSnapshotRecord,
   VMStatusView,
@@ -158,12 +159,84 @@ function hwOp(targetType: string, targetId: string) {
 }
 
 const activeBackupOps = computed(() =>
-  vmTaskStore.activeOperations.value.filter((o) => o.kind === 'vm_backup' && o.vm_uuid === props.vmUuid),
+  vmTaskStore.activeOperations.value.filter(
+    (o) =>
+      o.kind === 'vm_backup' &&
+      o.vm_uuid === props.vmUuid &&
+      !backups.value.some((b) => backupMatchesOp(b, o)),
+  ),
 )
 
-const activeSnapshotOps = computed(() =>
-  vmTaskStore.activeOperations.value.filter((o) => o.kind === 'vm_snapshot' && o.vm_uuid === props.vmUuid),
+const optimisticFinishedBackups = ref<Record<string, { op: VMOperation; expiresAt: number }>>({})
+
+function backupMatchesOp(b: VMBackupRecord, op: VMOperation): boolean {
+  if (!b || !op) return false
+  if (op.target_id && (b.file_name === op.target_id || b.file_path === op.target_id || b.file_path.endsWith('/' + op.target_id))) {
+    return true
+  }
+  if (op.kind === 'vm_backup' && op.vm_uuid && b.vm_uuid === op.vm_uuid) {
+    const dstId = op.target_storage_id || op.storage_id
+    if (!dstId || b.storage_id === dstId) {
+      const bTs = Date.parse(b.created_at || '')
+      const opTs = Date.parse(op.started_at || '')
+      if (!Number.isNaN(bTs) && !Number.isNaN(opTs) && Math.abs(bTs - opTs) <= 15000) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+const visibleBackups = computed(() =>
+  backups.value.filter((b) => !vmTaskStore.isTargetRecentlyDeleted(b.file_path)),
 )
+
+const visibleOptimisticBackups = computed(() => {
+  const now = Date.now()
+  return Object.values(optimisticFinishedBackups.value)
+    .filter((entry) => entry.expiresAt > now && !visibleBackups.value.some((b) => backupMatchesOp(b, entry.op)))
+    .map((entry) => entry.op)
+})
+
+vmTaskStore.onOperationFinished((op) => {
+  if (op.vm_uuid === props.vmUuid && op.kind === 'vm_backup' && op.status === 'completed') {
+    optimisticFinishedBackups.value[op.id] = { op, expiresAt: Date.now() + 8000 }
+    window.setTimeout(() => {
+      delete optimisticFinishedBackups.value[op.id]
+    }, 8200)
+  }
+})
+
+const activeSnapshotOps = computed(() =>
+  vmTaskStore.activeOperations.value.filter(
+    (o) =>
+      (o.kind === 'vm_snapshot' || o.kind === 'vm_rollback') &&
+      o.vm_uuid === props.vmUuid &&
+      !(o.kind === 'vm_snapshot' && snapshots.value.some((s) => s.name === o.target_id || s.id === o.target_id)),
+  ),
+)
+
+const canResetStuckLock = computed(
+  () => props.isAdmin && Boolean(activeLock.value) && vmActiveTasks.value.length === 0,
+)
+
+async function resetStuckLock() {
+  await withBusy('reset-vm-lock', async () => {
+    try {
+      const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/reset-lock`, {
+        method: 'POST',
+        credentials: 'include',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'Failed to reset lock')
+      await Promise.all([loadAll(true), vmTaskStore.refreshOperations()])
+      emit('updated')
+      pushSuccess('VM lock cleared.', draft.value?.name || 'Virtual Machine')
+    } catch (err) {
+      errMsg.value = err instanceof Error ? err.message : 'Failed to reset lock'
+    }
+  })
+}
 
 const HW_ROW_BASE =
   'cursor-pointer transition-colors duration-150 hover:bg-[#0077e6]/[0.09] hover:shadow-[inset_3px_0_0_0_#0077e6]'
@@ -581,6 +654,11 @@ const isRunning = computed(() => {
   return s === 'running' || s === 'paused' || s === 'starting' || s === 'shutting_down'
 })
 
+const isPaused = computed(() => {
+  const s = vmView.value?.power_state || vmView.value?.status
+  return s === 'paused'
+})
+
 const activeLock = computed(() => vmView.value?.active_lock || vmView.value?.config?.lock || draft.value?.lock || '')
 
 const isVMLockedForEdit = computed(() =>
@@ -603,7 +681,12 @@ const lockStatusBannerText = computed(() => {
 
 function storageDisplayName(storageId?: string, fallback = 'custom'): string {
   if (!storageId) return fallback
-  return formatStorageName(datastores.value, storageId, fallback)
+  const resolved = formatStorageName(datastores.value, storageId, fallback)
+  if (resolved !== storageId) return resolved
+  const storeName = vmTaskStore.storageNameById(storageId)
+  if (storeName && storeName !== storageId) return storeName
+  if (storageId === 'ds-default') return 'Default VM Storage'
+  return resolved
 }
 
 const imageDatastores = computed(() =>
@@ -614,8 +697,12 @@ const imageDatastores = computed(() =>
 
 const backupDatastores = computed(() =>
   datastores.value.filter(
-    (d) => d.enabled !== false && d.type !== 'pbs' && (!d.content_types?.length || d.content_types.includes('backup'))
+    (d) => d.enabled !== false && (d.type === 'pbs' || !d.content_types?.length || d.content_types.includes('backup'))
   )
+)
+
+const selectedBackupDatastore = computed(
+  () => backupDatastores.value.find((d) => d.id === backupForm.value.storage_id) || null
 )
 
 const isoImages = computed(() => images.value.filter((i) => i.kind === 'iso'))
@@ -773,7 +860,7 @@ async function saveDraft(nextCfg?: VMConfig, note?: string, section?: string): P
   }
 }
 
-async function powerAction(action: 'start' | 'shutdown' | 'stop' | 'reboot' | 'pause' | 'resume') {
+async function runPowerActionRequest(action: 'start' | 'shutdown' | 'stop' | 'reboot' | 'pause' | 'resume') {
   errMsg.value = ''
   await withBusy(`power-${action}`, async () => {
     try {
@@ -792,17 +879,133 @@ async function powerAction(action: 'start' | 'shutdown' | 'stop' | 'reboot' | 'p
   })
 }
 
+async function powerAction(action: 'start' | 'shutdown' | 'stop' | 'reboot' | 'pause' | 'resume') {
+  if (action === 'start' || action === 'resume') {
+    await runPowerActionRequest(action)
+    return
+  }
+  const vmName = draft.value?.name || 'Virtual Machine'
+  const labelMap: Record<'shutdown' | 'stop' | 'reboot' | 'pause', { title: string; confirm: string; msg: string; variant: 'danger' | 'warning' }> = {
+    shutdown: {
+      title: `Shutdown "${vmName}"`,
+      confirm: 'Shutdown',
+      msg: `Send ACPI shutdown signal to "${vmName}"?`,
+      variant: 'warning',
+    },
+    stop: {
+      title: `Force Stop "${vmName}"`,
+      confirm: 'Force Stop',
+      msg: `Force power off "${vmName}" immediately? Unsaved guest data may be lost.`,
+      variant: 'danger',
+    },
+    reboot: {
+      title: `Reboot "${vmName}"`,
+      confirm: 'Reboot',
+      msg: `Restart "${vmName}"? Active guest sessions will be interrupted.`,
+      variant: 'warning',
+    },
+    pause: {
+      title: `Pause "${vmName}"`,
+      confirm: 'Pause',
+      msg: `Pause execution of "${vmName}"?`,
+      variant: 'warning',
+    },
+  }
+  const meta = labelMap[action]
+  confirmAction.value = {
+    title: meta.title,
+    message: meta.msg,
+    confirmLabel: meta.confirm,
+    variant: meta.variant,
+    run: async () => {
+      await runPowerActionRequest(action)
+    },
+  }
+}
+
+const cloneMode = ref<'full' | 'linked'>('full')
+const vmPools = ref<Array<{ id: string; name: string }>>([])
+const ciSnippets = ref<Array<{ id: string; name: string; kind: string; content: string }>>([])
+const selectedSnippetId = ref('')
+
+async function loadPoolsAndSnippets() {
+  try {
+    const [pr, sr] = await Promise.all([
+      fetch('/api/v1/vmm/pools', { credentials: 'include' }),
+      fetch('/api/v1/vms/cloudinit/snippets', { credentials: 'include' }),
+    ])
+    if (pr.ok) vmPools.value = (await pr.json()).pools || []
+    if (sr.ok) ciSnippets.value = (await sr.json()).snippets || []
+  } catch {
+    // ignore
+  }
+}
+
+function applySelectedSnippet() {
+  const sn = ciSnippets.value.find((s) => s.id === selectedSnippetId.value)
+  if (!sn || !draft.value?.hardware.cloud_init) return
+  ciCustomMode.value = true
+  draft.value.hardware.cloud_init.custom_user_data = sn.content
+  selectedSnippetId.value = ''
+}
+
+async function convertVMToTemplate() {
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/template`, { method: 'POST', credentials: 'include' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to convert VM to template')
+    pushSuccess('Converted to Template', 'VM is now a read-only template for linked clones.')
+    await loadAll(true)
+    emit('updated')
+  } catch (e: unknown) {
+    errMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function flattenLinkedVM() {
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/flatten`, { method: 'POST', credentials: 'include' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to flatten linked disks')
+    if (data.operation) vmTaskStore.upsertOperation(data.operation)
+    pushSuccess('Flattening Disks', 'Converting linked qcow2 overlays to standalone disks.')
+  } catch (e: unknown) {
+    errMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function assignVMPool(poolId: string) {
+  try {
+    const targetPool = poolId || 'none'
+    const res = await fetch(`/api/v1/vmm/pools/${encodeURIComponent(targetPool)}/members`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vm_uuid: props.vmUuid, detach: !poolId }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to update pool membership')
+    await loadAll(true)
+    emit('updated')
+  } catch (e: unknown) {
+    errMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
 function openCloneModal() {
   cloneName.value = `${draft.value?.name || 'vm'}-clone`
   cloneTargetStorage.value = draft.value?.storage_id || imageDatastores.value[0]?.id || ''
+  cloneMode.value = draft.value?.template ? 'linked' : 'full'
   cloneDiskFormat.value = 'same'
   cloneRegenerateMacs.value = true
   cloneStartAfter.value = false
   cloneModalOpen.value = true
 }
 
+const cloneNameError = computed(() => (cloneName.value.trim() ? validateVMName(cloneName.value) : 'VM name is required.'))
+
 async function submitCloneVM() {
-  if (!cloneName.value.trim() || isBusy('clone-vm')) return
+  if (!cloneName.value.trim() || cloneNameError.value || isBusy('clone-vm')) return
   await withBusy('clone-vm', async () => {
     try {
       const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/clone`, {
@@ -812,6 +1015,7 @@ async function submitCloneVM() {
         body: JSON.stringify({
           name: cloneName.value.trim(),
           target_storage_id: cloneTargetStorage.value,
+          mode: cloneMode.value,
           disk_format: cloneDiskFormat.value,
           regenerate_macs: cloneRegenerateMacs.value,
           start_after: cloneStartAfter.value,
@@ -845,29 +1049,36 @@ function openDeleteVMModal() {
 }
 
 async function executeDeleteVM(opts: { purgeDisks: boolean; purgeBackups: boolean }) {
-  await withBusy('delete-vm', async () => {
-    try {
-      const vmName = draft.value?.name || 'Virtual Machine'
-      const res = await fetch(
-        `/api/v1/vms/${encodeURIComponent(props.vmUuid)}?purge=${opts.purgeDisks ? 'true' : 'false'}&purge_backups=${opts.purgeBackups ? 'true' : 'false'}`,
-        {
-          method: 'DELETE',
-          credentials: 'include',
-        },
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.error || 'Delete failed')
-      deleteVMModalOpen.value = false
-      pushSuccess(
-        opts.purgeDisks ? `Deleted "${vmName}" and its disks.` : `Deleted "${vmName}" (disks preserved in storage).`,
-        'Virtual Machine Manager',
-      )
+  const vmName = draft.value?.name || 'Virtual Machine'
+  deleteVMModalOpen.value = false
+  try {
+    const res = await fetch(
+      `/api/v1/vms/${encodeURIComponent(props.vmUuid)}?purge=${opts.purgeDisks ? 'true' : 'false'}&purge_backups=${opts.purgeBackups ? 'true' : 'false'}&async=1`,
+      {
+        method: 'DELETE',
+        credentials: 'include',
+      },
+    )
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Delete failed')
+    if (data.operation) {
+      vmTaskStore.upsertOperation(data.operation)
+      void vmTaskStore.refreshOperations()
       emit('updated')
       emit('close')
-    } catch (err) {
-      errMsg.value = err instanceof Error ? err.message : 'Delete failed'
+      return
     }
-  })
+    pushSuccess(
+      opts.purgeDisks ? `Deleted "${vmName}" and its disks.` : `Deleted "${vmName}" (disks preserved in storage).`,
+      'Virtual Machine Manager',
+    )
+    emit('updated')
+    emit('close')
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Delete failed'
+    errMsg.value = msg
+    pushToast({ title: 'Virtual Machine Manager', message: msg, kind: 'warning' })
+  }
 }
 
 async function runConfirmModal() {
@@ -1079,15 +1290,19 @@ async function confirmDeleteUnused() {
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || 'Delete unused disk failed')
-      if (data.operation) vmTaskStore.upsertOperation(data.operation)
-      if (draft.value?.hardware?.unused_disks) {
-        draft.value.hardware.unused_disks = draft.value.hardware.unused_disks.filter((u) => u.id !== uid)
+      if (data.operation) {
+        vmTaskStore.upsertOperation(data.operation)
+        void vmTaskStore.refreshOperations()
+      } else {
+        vmTaskStore.markTargetRecentlyDeleted(`${props.vmUuid}:${uid}`)
+        if (draft.value?.hardware?.unused_disks) {
+          draft.value.hardware.unused_disks = draft.value.hardware.unused_disks.filter((u) => u.id !== uid)
+        }
+        void loadAll(true)
       }
       deleteUnusedTarget.value = null
-      pushSuccess(`Permanently deleted ${uid} from storage.`, draft.value?.name || 'Virtual Machine')
+      pushSuccess(`Deleting ${uid} from storage...`, draft.value?.name || 'Virtual Machine')
       emit('updated')
-      void loadAll(true)
-      void vmTaskStore.refreshOperations()
     } catch (err) {
       errMsg.value = err instanceof Error ? err.message : 'Delete unused disk failed'
     }
@@ -1339,6 +1554,16 @@ async function onPickedCDISO(path: string) {
       errMsg.value = err instanceof Error ? err.message : 'Failed to import ISO into VM Storage'
     }
   })
+}
+
+async function quickEjectCD(slot: string) {
+  if (!draft.value) return
+  const next = JSON.parse(JSON.stringify(draft.value)) as VMConfig
+  if (!next.hardware.cdroms) return
+  const idx = next.hardware.cdroms.findIndex((c) => c.slot === slot)
+  if (idx < 0 || !next.hardware.cdroms[idx].iso_path) return
+  next.hardware.cdroms[idx] = { ...next.hardware.cdroms[idx], storage_id: '', iso_path: '' }
+  await saveDraft(next, `Ejected ISO from CD/DVD drive (${slot}).`)
 }
 
 async function saveCDModal() {
@@ -1735,9 +1960,12 @@ async function createSnapshot() {
 
 function rollbackSnapshot(snap: VMSnapshotRecord) {
   const vmName = draft.value?.name || 'Virtual Machine'
+  const stopNote = isRunning.value && !snap.include_ram
+    ? ' The running VM will be stopped before rolling back this disk-only snapshot.'
+    : ''
   confirmAction.value = {
     title: `Rollback to Snapshot "${snap.name}"`,
-    message: `Rollback "${vmName}" to snapshot "${snap.name}"? Current unsaved disk changes will be lost.`,
+    message: `Rollback "${vmName}" to snapshot "${snap.name}"? Current unsaved disk changes will be lost.${stopNote}`,
     confirmLabel: 'Rollback',
     variant: 'warning',
     run: async () => {
@@ -1903,9 +2131,15 @@ function deleteBackup(b: VMBackupRecord) {
           })
           const data = await res.json().catch(() => ({}))
           if (!res.ok) throw new Error(data.error || 'Delete backup failed')
-          backups.value = backups.value.filter((item) => item.file_path !== b.file_path)
-          pushSuccess(`Deleted backup ${b.file_name}.`, draft.value?.name || 'Virtual Machine')
-          void loadAll(true)
+          if (data.operation) {
+            vmTaskStore.upsertOperation(data.operation)
+            void vmTaskStore.refreshOperations()
+          } else {
+            vmTaskStore.markTargetRecentlyDeleted(b.file_path)
+            backups.value = backups.value.filter((item) => item.file_path !== b.file_path)
+            void loadAll(true)
+          }
+          pushSuccess(`Deleting backup ${b.file_name}...`, draft.value?.name || 'Virtual Machine')
         } catch (err) {
           errMsg.value = err instanceof Error ? err.message : 'Delete backup failed'
         }
@@ -1914,11 +2148,20 @@ function deleteBackup(b: VMBackupRecord) {
   }
 }
 
+const restoreTargetVM = computed(() =>
+  restoreForm.value.target_vm_uuid
+    ? allVMs.value.find((v) => v.config.uuid === restoreForm.value.target_vm_uuid) || (vmView.value?.config.uuid === restoreForm.value.target_vm_uuid ? vmView.value : null)
+    : null,
+)
+const restoreTargetMustStop = computed(() =>
+  Boolean(restoreTargetVM.value && restoreTargetVM.value.status !== 'stopped'),
+)
+
 function openRestoreModal(b: VMBackupRecord) {
   restoreTarget.value = b
   restoreForm.value = {
-    target_vm_uuid: '',
-    storage_id: imageDatastores.value[0]?.id || '',
+    target_vm_uuid: props.vmUuid,
+    storage_id: draft.value?.storage_id || b.storage_id || imageDatastores.value[0]?.id || '',
     start_after: false,
   }
 }
@@ -2068,9 +2311,150 @@ watch(
 
 let unsubOpFinished: (() => void) | null = null
 
+interface QGASummaryView {
+  configured?: boolean
+  vm_running?: boolean
+  connected?: boolean
+  version?: string
+  hostname?: string
+  timezone?: string
+  os_info?: { pretty_name?: string; 'pretty-name'?: string; name?: string; kernel_release?: string; 'kernel-release'?: string }
+  filesystems?: { name?: string; mountpoint: string; type: string; 'total-bytes'?: number; 'used-bytes'?: number }[]
+  users?: { user: string; domain?: string }[]
+}
+const qgaSummary = ref<QGASummaryView | null>(null)
+const qgaLoading = ref(false)
+const qgaModal = ref<'password' | 'exec' | 'file' | null>(null)
+const qgaBusy = ref(false)
+const qgaPasswordForm = ref({ username: 'root', password: '', crypted: false })
+const qgaExecForm = ref({ path: '/bin/sh', argsText: '-c "uname -a"', timeoutSec: 15 })
+const qgaExecOutput = ref<{ exited?: boolean; exit_code?: number; stdout?: string; stderr?: string; timed_out?: boolean } | null>(null)
+const qgaFileForm = ref({ path: '/etc/os-release', maxBytes: 65536 })
+const qgaFileOutput = ref<{ content?: string; bytes?: number; truncated?: boolean } | null>(null)
+
+async function loadQGAInfo() {
+  if (!props.vmUuid) return
+  qgaLoading.value = true
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/info`, { credentials: 'include' })
+    if (res.ok) {
+      qgaSummary.value = await res.json()
+    }
+  } catch {
+    // ignore
+  } finally {
+    qgaLoading.value = false
+  }
+}
+
+async function runQGASyncTime() {
+  qgaBusy.value = true
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/sync-time`, { method: 'POST', credentials: 'include' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to sync guest time')
+    pushSuccess('Guest Clock Synced', 'Host UTC time applied via QEMU Guest Agent.')
+  } catch (e: unknown) {
+    pushToast({ kind: 'warning', title: 'QGA Sync Time', message: e instanceof Error ? e.message : String(e) })
+  } finally {
+    qgaBusy.value = false
+  }
+}
+
+async function runQGAFSTrim() {
+  qgaBusy.value = true
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/fstrim`, { method: 'POST', credentials: 'include' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to run fstrim')
+    pushSuccess('Guest TRIM Completed', 'Discarded unused blocks on guest filesystems.')
+  } catch (e: unknown) {
+    pushToast({ kind: 'warning', title: 'QGA TRIM', message: e instanceof Error ? e.message : String(e) })
+  } finally {
+    qgaBusy.value = false
+  }
+}
+
+async function submitQGASetPassword() {
+  qgaBusy.value = true
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/set-password`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(qgaPasswordForm.value),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to set guest user password')
+    pushSuccess('Guest Password Updated', `Updated password for ${qgaPasswordForm.value.username}.`)
+    qgaPasswordForm.value.password = ''
+    qgaModal.value = null
+  } catch (e: unknown) {
+    pushToast({ kind: 'warning', title: 'QGA Set Password', message: e instanceof Error ? e.message : String(e) })
+  } finally {
+    qgaBusy.value = false
+  }
+}
+
+function parseShellArgs(raw: string): string[] {
+  const out: string[] = []
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw)) !== null) {
+    out.push(m[1] ?? m[2] ?? m[3] ?? '')
+  }
+  return out
+}
+
+async function submitQGAExec() {
+  qgaBusy.value = true
+  qgaExecOutput.value = null
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/exec`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: qgaExecForm.value.path,
+        args: parseShellArgs(qgaExecForm.value.argsText),
+        timeout_sec: qgaExecForm.value.timeoutSec || 15,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to execute guest command')
+    qgaExecOutput.value = data
+  } catch (e: unknown) {
+    pushToast({ kind: 'warning', title: 'QGA Exec', message: e instanceof Error ? e.message : String(e) })
+  } finally {
+    qgaBusy.value = false
+  }
+}
+
+async function submitQGAReadFile() {
+  qgaBusy.value = true
+  qgaFileOutput.value = null
+  try {
+    const res = await fetch(`/api/v1/vms/${encodeURIComponent(props.vmUuid)}/qga/file-read`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: qgaFileForm.value.path, max_bytes: qgaFileForm.value.maxBytes }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || 'Failed to read guest file')
+    qgaFileOutput.value = data
+  } catch (e: unknown) {
+    pushToast({ kind: 'warning', title: 'QGA Read File', message: e instanceof Error ? e.message : String(e) })
+  } finally {
+    qgaBusy.value = false
+  }
+}
+
 onMounted(() => {
   vmTaskStore.startStream()
   void loadAll()
+  void loadQGAInfo()
+  void loadPoolsAndSnippets()
   void loadUsersAndGroups()
   pollTimer = window.setInterval(() => void loadAll(true), 3000)
   unsubOpFinished = vmTaskStore.onOperationFinished((op) => {
@@ -2174,6 +2558,16 @@ onBeforeUnmount(() => {
           <span>Stop</span>
         </button>
         <button
+          v-if="isPaused"
+          type="button"
+          :disabled="isBusy('power-resume') || isVMLockedForEdit"
+          class="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-white font-medium disabled:opacity-55 cursor-pointer"
+          @click="powerAction('resume')"
+        >
+          <PuqLoader v-if="isBusy('power-resume')" variant="spinner" size="xs" />
+          <span>Resume</span>
+        </button>
+        <button
           v-if="isRunning"
           type="button"
           :disabled="isBusy('power-reboot') || isVMLockedForEdit"
@@ -2220,9 +2614,20 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="lockStatusBannerText" class="border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-amber-300 flex items-center gap-2">
-      <PuqLoader variant="spinner" size="xs" />
-      <span>{{ lockStatusBannerText }}</span>
+    <div v-if="canResetStuckLock && lockStatusBannerText" class="border-b border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-amber-300 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <PuqLoader variant="spinner" size="xs" />
+        <span>{{ lockStatusBannerText }}</span>
+      </div>
+      <button
+        v-if="canResetStuckLock"
+        type="button"
+        :disabled="isBusy('reset-vm-lock')"
+        class="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-50 cursor-pointer"
+        @click="resetStuckLock"
+      >
+        Reset Status / Unlock
+      </button>
     </div>
 
     <div v-if="errMsg" class="border-b border-rose-500/30 bg-rose-500/15 px-3 py-1.5 text-rose-300 flex justify-between">
@@ -2299,9 +2704,72 @@ onBeforeUnmount(() => {
                 <span style="color: var(--puq-text-muted);">IP Address(es)</span>
                 <span class="font-mono">{{ vmView.guest_ips?.length ? vmView.guest_ips.join(', ') : '—' }}</span>
               </div>
-              <div class="flex justify-between">
+              <div class="flex justify-between items-center">
                 <span style="color: var(--puq-text-muted);">QEMU Guest Agent</span>
-                <span class="font-mono">{{ vmView.guest_agent_state || 'not_running' }}</span>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                  :class="qgaSummary?.connected
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : vmView.guest_agent_state === 'not_configured' || !draft.options.guest_agent?.enabled
+                      ? 'bg-slate-500/20 text-slate-400'
+                      : 'bg-amber-500/20 text-amber-400'"
+                >
+                  {{
+                    qgaSummary?.connected
+                      ? `Connected${qgaSummary.version ? ` · v${qgaSummary.version}` : ''}`
+                      : !draft.options.guest_agent?.enabled
+                        ? 'Not Configured'
+                        : 'Offline'
+                  }}
+                </span>
+              </div>
+              <div class="rounded-lg border p-2.5 space-y-2 text-[11px]" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+                <div v-if="qgaSummary?.connected" class="space-y-1">
+                  <div v-if="qgaSummary.os_info?.['pretty-name'] || qgaSummary.os_info?.pretty_name" class="flex justify-between gap-2">
+                    <span style="color: var(--puq-text-muted);">Guest OS</span>
+                    <span class="font-medium truncate">{{ qgaSummary.os_info['pretty-name'] || qgaSummary.os_info.pretty_name }}</span>
+                  </div>
+                  <div v-if="qgaSummary.hostname" class="flex justify-between gap-2">
+                    <span style="color: var(--puq-text-muted);">Hostname</span>
+                    <span class="font-mono">{{ qgaSummary.hostname }}<span v-if="qgaSummary.timezone"> · {{ qgaSummary.timezone }}</span></span>
+                  </div>
+                  <div v-if="qgaSummary.users?.length" class="flex justify-between gap-2">
+                    <span style="color: var(--puq-text-muted);">Active Users</span>
+                    <span class="font-mono">{{ qgaSummary.users.map((u) => u.user).join(', ') }}</span>
+                  </div>
+                  <div v-if="qgaSummary.filesystems?.length" class="pt-1 space-y-1">
+                    <div class="font-medium" style="color: var(--puq-text-muted);">Guest Filesystems</div>
+                    <div v-for="fs in qgaSummary.filesystems.slice(0, 4)" :key="fs.mountpoint" class="flex justify-between font-mono text-[10px]">
+                      <span>{{ fs.mountpoint }} ({{ fs.type }})</span>
+                      <span v-if="fs['total-bytes']">{{ formatBytes(fs['used-bytes'] || 0) }} / {{ formatBytes(fs['total-bytes']) }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div v-else style="color: var(--puq-text-muted);">
+                  {{ !draft.options.guest_agent?.enabled
+                    ? 'Enable QEMU Guest Agent in Options to unlock guest telemetry, fs-freeze, and commands.'
+                    : 'Linux: install & start qemu-guest-agent · Windows: mount virtio-win.iso from VMM → ISO and install qemu-ga.' }}
+                </div>
+                <div class="flex flex-wrap gap-1.5 pt-1">
+                  <button type="button" class="rounded border px-2 py-0.5 text-[10px] hover:opacity-85 cursor-pointer" style="border-color: var(--puq-border);" @click="loadQGAInfo">
+                    {{ qgaLoading ? 'Checking...' : 'Refresh QGA' }}
+                  </button>
+                  <button type="button" :disabled="!qgaSummary?.connected || qgaBusy" class="rounded border px-2 py-0.5 text-[10px] disabled:opacity-45 cursor-pointer" style="border-color: var(--puq-border);" @click="runQGASyncTime">
+                    Sync Time
+                  </button>
+                  <button type="button" :disabled="!qgaSummary?.connected || qgaBusy" class="rounded border px-2 py-0.5 text-[10px] disabled:opacity-45 cursor-pointer" style="border-color: var(--puq-border);" @click="runQGAFSTrim">
+                    Run TRIM
+                  </button>
+                  <button v-if="isAdmin" type="button" :disabled="!qgaSummary?.connected" class="rounded border px-2 py-0.5 text-[10px] disabled:opacity-45 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaModal = 'password'">
+                    Set Password
+                  </button>
+                  <button v-if="isAdmin" type="button" :disabled="!qgaSummary?.connected" class="rounded border px-2 py-0.5 text-[10px] disabled:opacity-45 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaExecOutput = null; qgaModal = 'exec'">
+                    Run Command
+                  </button>
+                  <button v-if="isAdmin" type="button" :disabled="!qgaSummary?.connected" class="rounded border px-2 py-0.5 text-[10px] disabled:opacity-45 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaFileOutput = null; qgaModal = 'file'">
+                    Read File
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -2321,6 +2789,33 @@ onBeforeUnmount(() => {
                     @click="openMoveStorageModal"
                   >
                     Move
+                  </button>
+                </div>
+              </div>
+              <div class="flex justify-between items-center gap-2">
+                <span style="color: var(--puq-text-muted);">Resource Pool</span>
+                <select
+                  :value="draft.pool_id || ''"
+                  :disabled="!isAdmin"
+                  class="rounded border px-2 py-0.5 text-[11px]"
+                  style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);"
+                  @change="assignVMPool(($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">Unassigned</option>
+                  <option v-for="p in vmPools" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </div>
+              <div class="flex justify-between items-center gap-2">
+                <span style="color: var(--puq-text-muted);">Lifecycle</span>
+                <div class="flex items-center gap-1.5">
+                  <span v-if="draft.template" class="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-400">TEMPLATE</span>
+                  <span v-if="draft.template_parent_uuid" class="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-400">LINKED CLONE</span>
+                  <span v-if="draft.options.protection" class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400">PROTECTED</span>
+                  <button v-if="isAdmin && !draft.template && !isRunning" type="button" class="rounded border px-1.5 py-0.5 text-[10px] hover:opacity-85 cursor-pointer" style="border-color: var(--puq-border);" @click="convertVMToTemplate">
+                    Convert to Template
+                  </button>
+                  <button v-if="isAdmin && draft.template_parent_uuid && !isRunning" type="button" class="rounded border px-1.5 py-0.5 text-[10px] hover:opacity-85 cursor-pointer" style="border-color: var(--puq-border);" @click="flattenLinkedVM">
+                    Flatten
                   </button>
                 </div>
               </div>
@@ -2669,6 +3164,15 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="flex items-center gap-1">
+                <button
+                  v-if="cd.iso_path"
+                  type="button"
+                  :disabled="Boolean(hwOp('cdrom', cd.slot))"
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-40 cursor-pointer"
+                  @click="quickEjectCD(cd.slot)"
+                >
+                  Eject ISO
+                </button>
                 <button type="button" :disabled="Boolean(hwOp('cdrom', cd.slot))" class="rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 cursor-pointer" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);" @click="openEditCD(cd.slot)">Edit / Swap ISO</button>
                 <button type="button" :disabled="isRunning || Boolean(hwOp('cdrom', cd.slot))" class="rounded-lg border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-400 disabled:opacity-40 cursor-pointer" @click="removeHardwareDevice('cdrom', cd.slot)">Remove</button>
               </div>
@@ -3157,10 +3661,19 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="space-y-2 border-t pt-3" style="border-color: var(--puq-border);">
-                <label class="flex items-center gap-2 cursor-pointer">
-                  <input v-model="ciCustomMode" type="checkbox" />
-                  <span>Override with custom <span class="font-mono">user-data</span> YAML</span>
-                </label>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input v-model="ciCustomMode" type="checkbox" />
+                    <span>Override with custom <span class="font-mono">user-data</span> YAML</span>
+                  </label>
+                  <div v-if="ciSnippets.length > 0" class="flex items-center gap-1.5">
+                    <select v-model="selectedSnippetId" class="rounded border px-2 py-1 text-[11px]" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+                      <option value="">Insert Snippet...</option>
+                      <option v-for="sn in ciSnippets" :key="sn.id" :value="sn.id">{{ sn.name }}</option>
+                    </select>
+                    <button type="button" :disabled="!selectedSnippetId" class="rounded border px-2 py-1 text-[11px] disabled:opacity-40 cursor-pointer" style="border-color: var(--puq-border);" @click="applySelectedSnippet">Apply</button>
+                  </div>
+                </div>
                 <textarea
                   v-if="ciCustomMode"
                   v-model="draft.hardware.cloud_init.custom_user_data"
@@ -3329,31 +3842,45 @@ onBeforeUnmount(() => {
               <tbody class="divide-y" style="border-color: var(--puq-border);">
                 <tr v-for="op in activeBackupOps" :key="op.id" class="bg-sky-500/[0.06]">
                   <td class="px-3 py-2 font-mono text-[11px]">
-                    <div class="flex items-center gap-1.5 font-semibold text-sky-300">
+                    <div class="truncate max-w-[260px]" :title="op.target_id || op.title">{{ op.target_id || op.title }}</div>
+                    <div class="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-400">
                       <PuqLoader variant="spinner" size="xs" />
-                      <span>{{ op.target_id || op.title }}</span>
-                    </div>
-                    <div class="mt-1 flex items-center gap-2">
-                      <div class="h-1 flex-1 overflow-hidden rounded-full" style="background-color: var(--puq-bg-muted);">
-                        <div class="h-full bg-[#0077e6] transition-all" :style="{ width: `${Math.min(100, op.percent || 0)}%` }" />
-                      </div>
-                      <span class="text-[10px] text-sky-400">{{ op.phase }} ({{ Math.round(op.percent || 0) }}%)</span>
+                      <span>{{ vmTaskStore.formatVMOpLabel(op) }}</span>
                     </div>
                   </td>
                   <td class="px-3 py-2 font-mono text-[11px]">{{ op.started_at }}</td>
-                  <td class="px-3 py-2">{{ storageDisplayName(op.storage_id, 'auto') }}</td>
-                  <td class="px-3 py-2 font-mono">—</td>
-                  <td class="px-3 py-2 text-sky-400">{{ op.status.toUpperCase() }}</td>
+                  <td class="px-3 py-2">{{ storageDisplayName(op.target_storage_id || op.storage_id, 'auto') }}</td>
+                  <td class="px-3 py-2 font-mono">{{ op.bytes_total ? formatBytes(op.bytes_total) : '—' }}</td>
+                  <td class="px-3 py-2">{{ op.vm_name || draft?.name || '—' }}</td>
                   <td class="px-3 py-2 text-center">—</td>
                   <td class="px-3 py-2 text-right">
                     <button v-if="op.can_cancel" type="button" class="rounded border border-rose-500/40 px-2 py-0.5 text-[10px] text-rose-400 cursor-pointer" @click="vmTaskStore.cancelOperation(op.id)">Cancel</button>
                   </td>
                 </tr>
-                <tr v-if="backups.length === 0 && activeBackupOps.length === 0">
+                <tr v-for="op in visibleOptimisticBackups" :key="`done-${op.id}`">
+                  <td class="px-3 py-2 font-mono text-[11px]">{{ op.target_id || op.title }}</td>
+                  <td class="px-3 py-2 font-mono text-[11px]">{{ op.finished_at || op.started_at }}</td>
+                  <td class="px-3 py-2">{{ storageDisplayName(op.target_storage_id || op.storage_id, 'auto') }}</td>
+                  <td class="px-3 py-2 font-mono">{{ op.bytes_total ? formatBytes(op.bytes_total) : '—' }}</td>
+                  <td class="px-3 py-2">{{ op.vm_name || draft?.name || '—' }}</td>
+                  <td class="px-3 py-2 text-center">—</td>
+                  <td class="px-3 py-2 text-right text-[11px]" style="color: var(--puq-text-muted);">Syncing...</td>
+                </tr>
+                <tr v-if="visibleBackups.length === 0 && activeBackupOps.length === 0 && visibleOptimisticBackups.length === 0">
                   <td colspan="7" class="px-3 py-6 text-center" style="color: var(--puq-text-muted);">No backups found for "{{ draft?.name || 'this VM' }}".</td>
                 </tr>
-                <tr v-for="b in backups" :key="b.file_path">
-                  <td class="px-3 py-2 font-mono text-[11px]">{{ b.file_name }}</td>
+                <tr v-for="b in visibleBackups" :key="b.file_path">
+                  <td class="px-3 py-2 font-mono text-[11px]">
+                    <div>{{ b.file_name }}</div>
+                    <div
+                      v-if="vmTaskStore.runningOpForBackupPath(b.file_path)"
+                      class="mt-0.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+                      :class="vmTaskStore.runningOpForBackupPath(b.file_path)?.action === 'delete' ? 'bg-rose-500/15 text-rose-400' : 'bg-sky-500/15 text-sky-400'"
+                    >
+                      <PuqLoader variant="spinner" size="xs" />
+                      <span>{{ vmTaskStore.formatVMOpLabel(vmTaskStore.runningOpForBackupPath(b.file_path)!) }}</span>
+                    </div>
+                  </td>
                   <td class="px-3 py-2 font-mono text-[11px]">{{ b.created_at }}</td>
                   <td class="px-3 py-2">{{ b.storage_name || b.storage_id || 'local' }}</td>
                   <td class="px-3 py-2 font-mono">{{ formatBytes(b.size_bytes) }}</td>
@@ -3380,7 +3907,7 @@ onBeforeUnmount(() => {
                     </button>
                     <button
                       type="button"
-                      :disabled="b.protected || isBusy(`del-bkp-${b.file_path}`)"
+                      :disabled="b.protected || isBusy(`del-bkp-${b.file_path}`) || Boolean(vmTaskStore.runningOpForBackupPath(b.file_path))"
                       :title="b.protected ? 'Remove protection lock before deleting' : 'Delete backup'"
                       class="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-400 disabled:opacity-35 cursor-pointer"
                       @click="deleteBackup(b)"
@@ -3514,7 +4041,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Add / Edit Hard Disk -->
     <div v-if="diskModalOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!(saving || isBusy('save-disk')) && (diskModalOpen = false)">
       <div class="relative w-full max-w-xl overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="saving || isBusy('save-disk')" label="Saving disk..." />
         <div :inert="saving || isBusy('save-disk')" class="space-y-3">
         <div class="font-semibold text-sm">{{ diskModalMode === 'add' ? 'Add: Hard Disk' : `Edit: Hard Disk (${diskForm.id})` }}</div>
         <div class="flex gap-1 border-b pb-2" style="border-color: var(--puq-border);">
@@ -3638,7 +4164,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Detach Disk (moves to Unused Disks, keeps file) -->
     <div v-if="detachDiskTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy(`detach-${detachDiskTarget.id}`) && (detachDiskTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy(`detach-${detachDiskTarget.id}`)" label="Detaching disk..." />
         <div :inert="isBusy(`detach-${detachDiskTarget.id}`)" class="space-y-3">
         <div class="font-semibold text-sm">Detach Disk {{ detachDiskTarget.id }}</div>
         <p style="color: var(--puq-text-muted);">
@@ -3658,7 +4183,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Attach Unused Disk -->
     <div v-if="attachUnusedTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy(`attach-${attachUnusedTarget.id}`) && (attachUnusedTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy(`attach-${attachUnusedTarget.id}`)" label="Attaching disk..." />
         <div :inert="isBusy(`attach-${attachUnusedTarget.id}`)" class="space-y-3">
         <div class="font-semibold text-sm">Attach Unused Disk ({{ attachUnusedTarget.id }})</div>
         <div class="grid grid-cols-2 gap-3 text-xs">
@@ -3696,7 +4220,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Delete Unused Disk Permanently -->
     <div v-if="deleteUnusedTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy(`del-unused-${deleteUnusedTarget.id}`) && (deleteUnusedTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy(`del-unused-${deleteUnusedTarget.id}`)" label="Deleting disk..." />
         <div :inert="isBusy(`del-unused-${deleteUnusedTarget.id}`)" class="space-y-3">
         <div class="font-semibold text-sm text-rose-400">Delete Unused Disk {{ deleteUnusedTarget.id }}</div>
         <p style="color: var(--puq-text-muted);">
@@ -3716,7 +4239,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Resize / Migrate Disk / Reassign Disk -->
     <div v-if="resizeDiskTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('resize-disk') && (resizeDiskTarget = null)">
       <div class="relative w-full max-w-sm overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('resize-disk')" label="Resizing disk..." />
         <div :inert="isBusy('resize-disk')" class="space-y-3">
         <div class="font-semibold text-sm">Resize Disk {{ resizeDiskTarget.id }}</div>
         <label class="block">Size increment (GiB):
@@ -3735,7 +4257,6 @@ onBeforeUnmount(() => {
 
     <div v-if="moveDiskTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('move-disk') && (moveDiskTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('move-disk')" label="Starting migration..." />
         <div :inert="isBusy('move-disk')" class="space-y-3">
         <div class="font-semibold text-sm">Migrate / Convert Disk ({{ moveDiskTarget.id }})</div>
         <div class="text-[11px]" style="color: var(--puq-text-muted);">
@@ -3775,7 +4296,6 @@ onBeforeUnmount(() => {
 
     <div v-if="reassignTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy(`reassign-${reassignTarget.id}`) && (reassignTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy(`reassign-${reassignTarget.id}`)" label="Reassigning disk..." />
         <div :inert="isBusy(`reassign-${reassignTarget.id}`)" class="space-y-3">
         <div class="font-semibold text-sm">Reassign Unused Disk ({{ reassignTarget.id }})</div>
         <div class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
@@ -3817,15 +4337,21 @@ onBeforeUnmount(() => {
 
     <div v-if="cloneModalOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('clone-vm') && (cloneModalOpen = false)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('clone-vm')" label="Cloning VM..." />
         <div :inert="isBusy('clone-vm')" class="space-y-3">
         <div class="font-semibold text-sm">Clone "{{ draft?.name || 'Virtual Machine' }}"</div>
         <label class="block">New VM Name:
           <input v-model="cloneName" type="text" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);" />
+          <div v-if="cloneName.trim() && cloneNameError" class="mt-1 text-[10px] text-rose-400">{{ cloneNameError }}</div>
         </label>
         <label class="block">Target Storage:
           <select v-model="cloneTargetStorage" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
             <option v-for="ds in imageDatastores" :key="ds.id" :value="ds.id">{{ ds.name }} — {{ formatBytes(ds.free_bytes) }} free</option>
+          </select>
+        </label>
+        <label v-if="draft?.template" class="block">Clone Mode:
+          <select v-model="cloneMode" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+            <option value="linked">Linked Clone (fast qcow2 backing file)</option>
+            <option value="full">Full Independent Clone</option>
           </select>
         </label>
         <label class="block">Disk Format:
@@ -3848,7 +4374,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex justify-end gap-2">
           <button type="button" :disabled="isBusy('clone-vm')" class="rounded-lg border px-3 py-1.5 cursor-pointer disabled:opacity-40" style="border-color: var(--puq-border);" @click="cloneModalOpen = false">Cancel</button>
-          <button type="button" :disabled="isBusy('clone-vm') || !cloneName.trim()" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-4 py-1.5 text-white font-semibold disabled:opacity-50 cursor-pointer" @click="submitCloneVM">
+          <button type="button" :disabled="isBusy('clone-vm') || Boolean(cloneNameError)" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-4 py-1.5 text-white font-semibold disabled:opacity-50 cursor-pointer" @click="submitCloneVM">
             <PuqLoader v-if="isBusy('clone-vm')" variant="spinner" size="xs" />
             <span>Clone VM</span>
           </button>
@@ -3860,7 +4386,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: NIC (Proxmox Edit: Network Device parity) -->
     <div v-if="nicModalOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!saving && (nicModalOpen = false)">
       <div class="relative w-full max-w-lg overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="saving" label="Saving network device..." />
         <div :inert="saving" class="space-y-3">
         <div class="font-semibold text-sm">{{ nicModalMode === 'add' ? 'Add: Network Device' : `Edit: Network Device (${nicForm.id})` }}</div>
         <div class="grid grid-cols-2 gap-3 text-xs">
@@ -3922,7 +4447,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: CD/DVD (with Portable Storage ISOs + Import from NAS) -->
     <div v-if="cdModalOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!(saving || isBusy('import-cd-iso')) && (cdModalOpen = false)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="saving || isBusy('import-cd-iso')" :label="isBusy('import-cd-iso') ? 'Importing ISO...' : 'Updating CD/DVD drive...'" />
         <div :inert="saving || isBusy('import-cd-iso')" class="space-y-3">
         <div class="font-semibold text-sm">{{ cdModalIsNew ? 'Add: CD/DVD Drive' : `Edit: CD/DVD Drive (${cdForm.slot})` }}</div>
         <label v-if="cdModalIsNew" class="block text-xs">Bus / Slot:
@@ -3975,7 +4499,6 @@ onBeforeUnmount(() => {
         :class="hwSimpleModal === 'cpu' || hwSimpleModal === 'pci' ? 'max-w-2xl' : hwSimpleModal === 'usb' ? 'max-w-xl' : 'max-w-md'"
         style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);"
       >
-        <WindowLoaderOverlay :loading="saving" label="Saving hardware..." />
         <div :inert="saving" class="space-y-3">
         <div class="font-semibold text-sm">
           {{
@@ -4234,7 +4757,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Relocate VM Config Storage -->
     <div v-if="moveStorageModalOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('move-vm-storage') && (moveStorageModalOpen = false)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('move-vm-storage')" label="Relocating VM..." />
         <div :inert="isBusy('move-vm-storage')" class="space-y-3">
           <div class="font-semibold text-sm">Move "{{ draft?.name }}" Configuration Storage</div>
           <div class="text-[11px]" style="color: var(--puq-text-muted);">
@@ -4271,7 +4793,6 @@ onBeforeUnmount(() => {
     <!-- MODAL: Snapshot Create & Edit -->
     <div v-if="snapCreateOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('create-snap') && (snapCreateOpen = false)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('create-snap')" label="Creating snapshot..." />
         <div :inert="isBusy('create-snap')" class="space-y-3">
         <div class="font-semibold text-sm">Take Snapshot</div>
         <label class="block">Name: <input v-model="snapName" placeholder="pre-upgrade" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);" @input="snapCreateErr = ''" /></label>
@@ -4293,7 +4814,6 @@ onBeforeUnmount(() => {
 
     <div v-if="snapEditTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('edit-snap') && (snapEditTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('edit-snap')" label="Saving snapshot..." />
         <div :inert="isBusy('edit-snap')" class="space-y-3">
         <div class="font-semibold text-sm">Edit Snapshot: {{ snapEditTarget.name }}</div>
         <textarea v-model="snapEditDesc" rows="3" class="w-full rounded border p-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);" />
@@ -4311,12 +4831,11 @@ onBeforeUnmount(() => {
     <!-- MODAL: Backup Now / Notes / Restore -->
     <div v-if="backupNowOpen" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('start-backup') && (backupNowOpen = false)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('start-backup')" label="Starting backup..." />
         <div :inert="isBusy('start-backup')" class="space-y-3">
         <div class="font-semibold text-sm">Backup "{{ draft?.name || 'Virtual Machine' }}"</div>
         <label class="block">Storage:
           <select v-model="backupForm.storage_id" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
-            <option v-for="ds in backupDatastores" :key="ds.id" :value="ds.id">{{ ds.name }}</option>
+            <option v-for="ds in backupDatastores" :key="ds.id" :value="ds.id">{{ ds.name }}{{ ds.type === 'pbs' ? ' (PBS)' : '' }}</option>
           </select>
         </label>
         <div class="grid grid-cols-2 gap-2">
@@ -4328,7 +4847,15 @@ onBeforeUnmount(() => {
             </select>
           </label>
           <label>Compression:
-            <select v-model="backupForm.compress" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+            <input
+              v-if="selectedBackupDatastore?.type === 'pbs'"
+              type="text"
+              value="Chunked ZSTD (PBS)"
+              disabled
+              class="mt-1 w-full rounded border px-2 py-1.5 opacity-70"
+              style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);"
+            />
+            <select v-else v-model="backupForm.compress" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
               <option value="zstd">ZSTD (fast &amp; good)</option>
               <option value="gzip">GZIP</option>
               <option value="none">None</option>
@@ -4350,7 +4877,6 @@ onBeforeUnmount(() => {
 
     <div v-if="backupNotesTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('save-bkp-notes') && (backupNotesTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('save-bkp-notes')" label="Saving notes..." />
         <div :inert="isBusy('save-bkp-notes')" class="space-y-3">
         <div class="font-semibold text-sm">Edit Backup Notes</div>
         <textarea v-model="backupNotesText" rows="3" class="w-full rounded border p-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);" />
@@ -4367,15 +4893,22 @@ onBeforeUnmount(() => {
 
     <div v-if="restoreTarget" class="fixed inset-0 z-[65] flex items-center justify-center p-4 puq-modal-backdrop" @click.self="!isBusy('start-restore') && (restoreTarget = null)">
       <div class="relative w-full max-w-md overflow-hidden rounded-xl border p-4 shadow-2xl space-y-3" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <WindowLoaderOverlay :loading="isBusy('start-restore')" label="Starting restore..." />
         <div :inert="isBusy('start-restore')" class="space-y-3">
         <div class="font-semibold text-sm">Restore Backup: {{ restoreTarget.file_name }}</div>
         <label class="block">Restore Destination:
           <select v-model="restoreForm.target_vm_uuid" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
+            <option v-if="vmView" :value="props.vmUuid">Current VM: {{ vmView.config.name }} ({{ vmView.status }})</option>
             <option value="">Create new Virtual Machine</option>
-            <option v-for="v in allVMs" :key="v.config.uuid" :value="v.config.uuid">Overwrite: {{ v.config.name }} ({{ v.status }})</option>
+            <option v-for="v in allVMs.filter((x) => x.config.uuid !== props.vmUuid)" :key="v.config.uuid" :value="v.config.uuid">Overwrite: {{ v.config.name }} ({{ v.status }})</option>
           </select>
         </label>
+        <div v-if="restoreTargetMustStop && restoreTargetVM" class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+          <span>VM "{{ restoreTargetVM.config.name }}" is {{ restoreTargetVM.status }}. It must be powered off (stopped) before restoring over it.</span>
+          <button type="button" :disabled="isBusy('power-stop')" class="shrink-0 inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500 disabled:opacity-50 cursor-pointer" @click="powerAction('stop')">
+            <PuqLoader v-if="isBusy('power-stop')" variant="spinner" size="xs" />
+            <span>Stop VM Now</span>
+          </button>
+        </div>
         <label class="block">Target Storage:
           <select v-model="restoreForm.storage_id" class="mt-1 w-full rounded border px-2 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input); color: var(--puq-text);">
             <option v-for="ds in imageDatastores" :key="ds.id" :value="ds.id">{{ ds.name }}</option>
@@ -4384,7 +4917,7 @@ onBeforeUnmount(() => {
         <label class="flex items-center gap-2"><input v-model="restoreForm.start_after" type="checkbox" /><span>Start VM after restore</span></label>
         <div class="flex justify-end gap-2">
           <button type="button" class="rounded-lg border px-3 py-1.5 cursor-pointer" style="border-color: var(--puq-border);" @click="restoreTarget = null">Cancel</button>
-          <button type="button" :disabled="isBusy('start-restore')" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-4 py-1.5 text-white font-semibold disabled:opacity-55 cursor-pointer" @click="startRestore">
+          <button type="button" :disabled="isBusy('start-restore') || restoreTargetMustStop" class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-4 py-1.5 text-white font-semibold disabled:opacity-55 cursor-pointer" @click="startRestore">
             <PuqLoader v-if="isBusy('start-restore')" variant="spinner" size="xs" />
             <span>Restore</span>
           </button>
@@ -4421,6 +4954,81 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="qgaModal" class="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4" @click.self="qgaModal = null">
+      <div class="w-full max-w-lg rounded-xl border p-4 space-y-3 text-xs" style="border-color: var(--puq-border); background-color: var(--puq-bg-card); color: var(--puq-text);">
+        <div class="flex items-center justify-between">
+          <div class="font-semibold text-sm">
+            {{ qgaModal === 'password' ? 'Set Guest User Password (QGA)' : qgaModal === 'exec' ? 'Run Guest Command (QGA)' : 'Read Guest File (QGA)' }}
+          </div>
+          <button type="button" class="rounded border px-2 py-0.5 text-[11px] cursor-pointer" style="border-color: var(--puq-border);" @click="qgaModal = null">Close</button>
+        </div>
+
+        <div v-if="qgaModal === 'password'" class="space-y-2.5">
+          <div>
+            <label class="block mb-1 font-medium">Guest Username</label>
+            <input v-model="qgaPasswordForm.username" type="text" class="w-full rounded border px-2.5 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input);" />
+          </div>
+          <div>
+            <label class="block mb-1 font-medium">New Password</label>
+            <input v-model="qgaPasswordForm.password" type="password" class="w-full rounded border px-2.5 py-1.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-input);" />
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button type="button" class="rounded border px-3 py-1.5 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaModal = null">Cancel</button>
+            <button type="button" :disabled="qgaBusy || !qgaPasswordForm.username || !qgaPasswordForm.password" class="rounded bg-[#0077e6] px-3 py-1.5 font-semibold text-white disabled:opacity-45 cursor-pointer" @click="submitQGASetPassword">
+              {{ qgaBusy ? 'Applying...' : 'Set Password' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="qgaModal === 'exec'" class="space-y-2.5">
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" class="rounded border px-2 py-0.5 text-[10px] cursor-pointer" style="border-color: var(--puq-border);" @click="qgaExecForm.path = '/bin/sh'; qgaExecForm.argsText = '-c &quot;uname -a&quot;'">uname -a</button>
+            <button type="button" class="rounded border px-2 py-0.5 text-[10px] cursor-pointer" style="border-color: var(--puq-border);" @click="qgaExecForm.path = '/bin/sh'; qgaExecForm.argsText = '-c &quot;ip addr&quot;'">ip addr</button>
+            <button type="button" class="rounded border px-2 py-0.5 text-[10px] cursor-pointer" style="border-color: var(--puq-border);" @click="qgaExecForm.path = '/bin/sh'; qgaExecForm.argsText = '-c &quot;df -h&quot;'">df -h</button>
+            <button type="button" class="rounded border px-2 py-0.5 text-[10px] cursor-pointer" style="border-color: var(--puq-border);" @click="qgaExecForm.path = '/bin/sh'; qgaExecForm.argsText = '-c &quot;systemctl --failed&quot;'">systemctl --failed</button>
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <div>
+              <label class="block mb-1 font-medium">Executable</label>
+              <input v-model="qgaExecForm.path" type="text" class="w-full rounded border px-2 py-1 font-mono" style="border-color: var(--puq-border); background-color: var(--puq-bg-input);" />
+            </div>
+            <div class="col-span-2">
+              <label class="block mb-1 font-medium">Arguments</label>
+              <input v-model="qgaExecForm.argsText" type="text" class="w-full rounded border px-2 py-1 font-mono" style="border-color: var(--puq-border); background-color: var(--puq-bg-input);" />
+            </div>
+          </div>
+          <div v-if="qgaExecOutput" class="rounded border p-2 font-mono text-[11px] max-h-48 overflow-auto space-y-1" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div>Exit Code: {{ qgaExecOutput.exit_code }} <span v-if="qgaExecOutput.timed_out">(Timed Out)</span></div>
+            <pre v-if="qgaExecOutput.stdout" class="whitespace-pre-wrap">{{ qgaExecOutput.stdout }}</pre>
+            <pre v-if="qgaExecOutput.stderr" class="whitespace-pre-wrap text-rose-400">{{ qgaExecOutput.stderr }}</pre>
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button type="button" class="rounded border px-3 py-1.5 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaModal = null">Close</button>
+            <button type="button" :disabled="qgaBusy || !qgaExecForm.path" class="rounded bg-[#0077e6] px-3 py-1.5 font-semibold text-white disabled:opacity-45 cursor-pointer" @click="submitQGAExec">
+              {{ qgaBusy ? 'Running...' : 'Execute' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="qgaModal === 'file'" class="space-y-2.5">
+          <div>
+            <label class="block mb-1 font-medium">Guest File Path (max 256 KiB)</label>
+            <input v-model="qgaFileForm.path" type="text" class="w-full rounded border px-2.5 py-1.5 font-mono" style="border-color: var(--puq-border); background-color: var(--puq-bg-input);" />
+          </div>
+          <div v-if="qgaFileOutput" class="rounded border p-2 font-mono text-[11px] max-h-56 overflow-auto" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+            <div class="mb-1 text-[10px]" style="color: var(--puq-text-muted);">{{ qgaFileOutput.bytes }} bytes{{ qgaFileOutput.truncated ? ' (truncated)' : '' }}</div>
+            <pre class="whitespace-pre-wrap">{{ qgaFileOutput.content }}</pre>
+          </div>
+          <div class="flex justify-end gap-2 pt-1">
+            <button type="button" class="rounded border px-3 py-1.5 cursor-pointer" style="border-color: var(--puq-border);" @click="qgaModal = null">Close</button>
+            <button type="button" :disabled="qgaBusy || !qgaFileForm.path" class="rounded bg-[#0077e6] px-3 py-1.5 font-semibold text-white disabled:opacity-45 cursor-pointer" @click="submitQGAReadFile">
+              {{ qgaBusy ? 'Reading...' : 'Read File' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <DeleteVMModal
       :open="deleteVMModalOpen"
       :vm-uuid="vmUuid"
@@ -4437,6 +5045,7 @@ onBeforeUnmount(() => {
       :confirm-label="confirmAction?.confirmLabel || 'Confirm'"
       :variant="confirmAction?.variant || 'danger'"
       :loading="confirmBusy"
+      :default-cancel="true"
       @cancel="confirmAction = null"
       @confirm="runConfirmModal"
     />

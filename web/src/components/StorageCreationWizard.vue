@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowRight, Box, CheckCircle2, ChevronDown, ChevronUp, Database, HardDrive, Info, ShieldCheck, X } from 'lucide-vue-next'
+import { ArrowRight, Box, CheckCircle2, ChevronDown, ChevronUp, Database, HardDrive, Info, Layers, ShieldCheck, X } from 'lucide-vue-next'
 import type { PoolPlan, StorageDiskView } from '../desktop/types'
 import WindowLoaderOverlay from './WindowLoaderOverlay.vue'
 import InlineErrorAlert from './InlineErrorAlert.vue'
+import PoolTopologyModal from './PoolTopologyModal.vue'
 
 const props = defineProps<{
   open: boolean
@@ -25,6 +26,10 @@ const driveClass = ref<'HDD' | 'FLASH'>('HDD')
 const allowDiscards = ref(false)
 const selectedDisks = ref<string[]>([])
 const showExcluded = ref(false)
+const showTopologyPreview = ref(false)
+const previewDiskObjects = computed(() =>
+  props.disks.filter((d) => selectedDisks.value.includes(d.dev_path)),
+)
 const createInitialVol = ref(true)
 const volName = ref('Volume 1')
 const volSizeMiB = ref<number>(0)
@@ -306,7 +311,7 @@ async function executeCreatePool() {
   stepErr.value = null
   creating.value = true
   try {
-    const res = await fetch('/api/v1/storage/pools', {
+    const res = await fetch('/api/v1/storage/pools?async=1', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -327,7 +332,12 @@ async function executeCreatePool() {
     if (!res.ok) {
       throw new Error(payload.error || `Pool creation failed (HTTP ${res.status})`)
     }
-    emit('created', `Storage Pool "${poolName.value.trim()}" created cleanly.`)
+    emit(
+      'created',
+      res.status === 202
+        ? `Storage Pool "${poolName.value.trim()}" creation queued in background.`
+        : `Storage Pool "${poolName.value.trim()}" created cleanly.`,
+    )
   } catch (err) {
     stepErr.value = err instanceof Error ? err.message : 'Failed to create storage pool'
   } finally {
@@ -764,6 +774,14 @@ async function executeCreatePool() {
         <template v-else>
           <button
             type="button"
+            class="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/10 px-4 py-1.5 text-xs font-semibold text-sky-400 hover:bg-sky-500/20 cursor-pointer"
+            @click="showTopologyPreview = true"
+          >
+            <Layers class="h-3.5 w-3.5" />
+            Preview RAID Layout
+          </button>
+          <button
+            type="button"
             class="rounded-full border px-5 py-1.5 text-xs font-medium hover:bg-black/5 cursor-pointer"
             style="border-color: var(--puq-border-strong);"
             @click="step = 'volume'; stepErr = null"
@@ -812,6 +830,15 @@ async function executeCreatePool() {
           </div>
         </div>
       </div>
+
+      <PoolTopologyModal
+        :open="showTopologyPreview"
+        :disks="disks"
+        :preview-disks="previewDiskObjects"
+        :raid-type="raidType"
+        :pool-name="poolName.trim() || `Storage Pool ${existingPoolCount + 1}`"
+        @close="showTopologyPreview = false"
+      />
     </div>
   </div>
 </template>

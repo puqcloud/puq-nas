@@ -29,6 +29,10 @@ func (s *Server) registerInternalSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/v1/system/network", s.handleInternalNetworkGet)
 	mux.HandleFunc("POST /internal/v1/system/network/bridges", s.handleInternalNetworkBridgeUpsert)
 	mux.HandleFunc("DELETE /internal/v1/system/network/bridges/{name}", s.handleInternalNetworkBridgeDelete)
+	mux.HandleFunc("POST /internal/v1/remote-storage/from-vmm", s.handleInternalRemoteStorageFromVMM)
+	mux.HandleFunc("DELETE /internal/v1/remote-storage/from-vmm/{id}", s.handleInternalRemoteStorageDeleteFromVMM)
+	mux.HandleFunc("POST /internal/v1/remote-storage/from-cm", s.handleInternalRemoteStorageFromCM)
+	mux.HandleFunc("DELETE /internal/v1/remote-storage/from-cm/{id}", s.handleInternalRemoteStorageDeleteFromCM)
 }
 
 func (s *Server) handleInternalSessionValidate(w http.ResponseWriter, r *http.Request) {

@@ -193,7 +193,7 @@ func (m *Manager) CreateVMBrowseDir(parentPath, name string) (string, error) {
 		return "", errors.New("invalid folder name")
 	}
 	target := filepath.Join(cleanParent, sub)
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	if err := os.MkdirAll(target, 0o750); err != nil {
 		return "", err
 	}
 	return target, nil

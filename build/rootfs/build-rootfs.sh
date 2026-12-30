@@ -8,7 +8,7 @@ OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist/rootfs}"
 WORK_DIR="${WORK_DIR:-$ROOT_DIR/build/.cache/rootfs-work}"
 OS_VERSION="${VERSION:-0.1.0-dev}"
 MIN_BOOT_VERSION="${MIN_BOOT_VERSION:-0.1.0-dev}"
-DEBIAN_SUITE="${DEBIAN_SUITE:-bookworm}"
+DEBIAN_SUITE="${DEBIAN_SUITE:-trixie}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-https://deb.debian.org/debian}"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -38,6 +38,8 @@ PACKAGES=(
   lvm2
   btrfs-progs
   cryptsetup
+  fuse3
+  libfuse3-4
   smartmontools
   hdparm
   nvme-cli

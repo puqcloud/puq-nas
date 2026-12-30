@@ -33,6 +33,7 @@ export interface NetRate {
   name: string
   rx_bytes_sec: number
   tx_bytes_sec: number
+  virtual?: boolean
 }
 
 export interface SystemStorageStats {
@@ -71,6 +72,8 @@ export interface ProcessInfo {
   cpu_time_sec: number
   rss_bytes: number
   protected: boolean
+  group?: string
+  group_label?: string
 }
 
 export interface SpeedLimitRule {
@@ -276,6 +279,7 @@ export type AppId =
   | 'file-tasks'
   | 'docker-tasks'
   | 'vm-tasks'
+  | 'system-tasks'
   | 'about'
   | 'web-shell'
 
@@ -308,6 +312,7 @@ export interface CMTaskItem {
   source_path?: string
   dest_path?: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  queue_position?: number
   phase?: string
   percent: number
   bytes_done?: number
@@ -433,6 +438,8 @@ export interface PoolView {
   created_at: string
   last_scrub_at?: string
   last_scrub_result?: string
+  scrub_recommended?: boolean
+  unclean_cache_discard_at?: string
   vg_total_bytes: number
   vg_free_bytes: number
   state: string
@@ -520,7 +527,10 @@ export interface VolumeView {
   created_at: string
   last_scrub_at?: string
   last_scrub_result?: string
+  scrub_recommended?: boolean
+  unclean_cache_discard_at?: string
   mounted: boolean
+  read_only?: boolean
   total_bytes: number
   used_bytes: number
   free_bytes: number
@@ -572,6 +582,7 @@ export interface StorageDiskView extends DiskInfo {
   free_data_bytes: number
   in_system_raid: boolean
   usb_mode?: 'external' | 'internal' | ''
+  active_job?: PoolJobStatus
 }
 
 export interface BenchmarkMetrics {
@@ -969,7 +980,8 @@ export type WidgetKey = 'users' | 'storage' | 'health' | 'resources' | 'thermal'
 export interface UserPreferences {
   theme: 'light' | 'dark'
   desktop_shortcuts: DesktopShortcut[]
-  enabled_widgets: Record<WidgetKey, boolean>
+  enabled_widgets: Record<string, boolean>
+  widget_order?: string[]
   show_widgets: boolean
   display_language?: 'system' | 'en' | string
   date_format?: string
@@ -1337,7 +1349,7 @@ export interface SharedFolderView {
 export interface FileRoot {
   id: string
   name: string
-  kind: 'shared_folder' | 'user_home' | 'homes_root' | 'external' | string
+  kind: 'shared_folder' | 'user_home' | 'homes_root' | 'remote' | 'external' | string
   virtual_path: string
   real_path: string
   permission: 'read_write' | 'read_only' | string
@@ -1465,6 +1477,7 @@ export interface SyslogConfig {
 export interface LogCategoryToggles {
   services: boolean
   system: boolean
+  storage?: boolean
   audit: boolean
   apps: boolean
   docker: boolean
@@ -1501,6 +1514,13 @@ export interface LogCategoryStats {
   label: string
   file_count: number
   size_bytes: number
+}
+
+export interface LogSourceMeta {
+  source: string
+  category: string
+  group: string
+  label?: string
 }
 
 export interface LogOverview {
@@ -1578,6 +1598,7 @@ export interface SMBConfig {
   opportunistic_locking: boolean
   enable_smb2_leases: boolean
   enable_durable_handles: boolean
+  enable_acl_xattr?: boolean
   enable_ntlmv1: boolean
   enable_macos_fruit?: boolean
   disable_btrfs_fast_clone?: boolean
@@ -1742,6 +1763,8 @@ export interface NetworkInterfaceConfig {
   name: string
   kind: 'physical' | 'bond' | 'bridge' | string
   bond_mode?: string
+  bond_xmit_hash_policy?: string
+  bond_lacp_rate?: string
   slaves?: string[]
   ipv4_mode: 'dhcp' | 'manual' | string
   ipv4_address?: string
@@ -1805,6 +1828,10 @@ export interface LiveInterfaceInfo {
   gateway?: string
   is_default_gw: boolean
   configured: boolean
+  bond_hash_policy?: string
+  bond_lacp_rate?: string
+  lacp_partner_count?: number
+  dhcp_lease_active?: boolean
   config: NetworkInterfaceConfig
 }
 
@@ -2601,11 +2628,62 @@ export interface FanControllerStatus {
   zones: ZoneRuntimeStatus[]
 }
 
+export interface BeepConfig {
+  muted: boolean
+  system_boot: boolean
+  storage_degraded: boolean
+  thermal_critical: boolean
+  ups_on_battery: boolean
+}
+
+export interface PowerScheduleRule {
+  id: string
+  enabled: boolean
+  action: 'startup' | 'shutdown' | 'reboot' | string
+  days: number[]
+  hour: number
+  minute: number
+  check_critical_tasks: boolean
+}
+
+export interface UPSConfig {
+  enabled: boolean
+  mode: 'disabled' | 'usb_local' | 'net_client' | 'snmp' | string
+  ups_name: string
+  driver?: string
+  port?: string
+  remote_host?: string
+  remote_user?: string
+  remote_password?: string
+  snmp_community?: string
+  safe_mode_policy: 'time' | 'low_battery' | string
+  safe_mode_wait_sec: number
+  shutdown_ups_on_safe_mode: boolean
+  network_server_enabled: boolean
+  allowed_clients?: string[]
+}
+
+export interface UPSLiveStatus {
+  supported: boolean
+  connected: boolean
+  status?: string
+  battery_charge_pct?: number
+  runtime_sec?: number
+  load_pct?: number
+  model?: string
+  last_updated?: string
+  error?: string
+}
+
 export interface HardwarePowerConfig {
   wol_enabled_interfaces: string[]
   internal_hdd_spindown_min: number
   external_hdd_spindown_min: number
   led_brightness: Record<string, number>
+  power_recovery_mode?: 'last_state' | 'always_on' | 'always_off' | string
+  beep?: BeepConfig
+  power_schedule?: PowerScheduleRule[]
+  ups?: UPSConfig
   updated_at?: string
 }
 
@@ -2641,4 +2719,9 @@ export interface HardwarePowerStatus {
   nics: NICWoLStatus[]
   leds: ChassisLEDStatus[]
   hibernation: HibernationStatus
+  power_recovery_supported?: boolean
+  power_recovery_backend?: string
+  rtc_wake_supported?: boolean
+  next_scheduled_wake?: string
+  ups_status?: UPSLiveStatus
 }

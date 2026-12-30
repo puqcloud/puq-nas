@@ -147,8 +147,8 @@ func TestSchedulerDefaultsScriptOutputAndTriggeredPreTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTasks: %v", err)
 	}
-	if len(tasks) != 11 {
-		t.Fatalf("expected 11 seeded system tasks, got %d", len(tasks))
+	if len(tasks) != 12 {
+		t.Fatalf("expected 12 seeded system tasks, got %d", len(tasks))
 	}
 
 	// Enable saving script outputs.
@@ -286,6 +286,14 @@ func (f *fakeAppsBridge) TrimDockerQuotaVolumes(_ context.Context, _ string) (st
 func (f *fakeAppsBridge) RunAppAutoUpdate(_ context.Context) (string, error) {
 	f.called++
 	return "All installed PUQ Apps are up to date.", nil
+}
+
+func (f *fakeAppsBridge) ListAppSDKSchedules(_ context.Context) ([]AppSDKScheduleInfo, error) {
+	return nil, nil
+}
+
+func (f *fakeAppsBridge) TriggerAppSDKSchedule(_ context.Context, _, _ string) error {
+	return nil
 }
 
 func TestSchedulerBackfillsAppImagePruneAndRuns(t *testing.T) {

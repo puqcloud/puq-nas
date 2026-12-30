@@ -16,6 +16,7 @@ import {
   Package,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   X,
 } from 'lucide-vue-next'
 import PuqLoader from './PuqLoader.vue'
@@ -32,6 +33,7 @@ import type {
 
 const emit = defineEmits<{
   (e: 'open-users'): void
+  (e: 'open-cleanup'): void
 }>()
 
 const data = ref<StorageLocationsOverview | null>(null)
@@ -48,6 +50,31 @@ watch(notice, (v) => {
 const showLogs = ref(false)
 const cancelling = ref(false)
 const assigningAll = ref(false)
+const recoveringVol = ref<string | null>(null)
+
+async function recoverVolumeSpace(volumeID: string) {
+  if (!volumeID) return
+  recoveringVol.value = volumeID
+  err.value = null
+  notice.value = null
+  try {
+    const res = await fetch('/api/v1/storage/locations/recover?async=1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume_id: volumeID, remount_rw: true }),
+    })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(body.error || 'Recovery failed')
+    notice.value = res.status === 202
+      ? 'Volume space recovery queued in Task Queue.'
+      : `Recovered ${fmtBytes(body.freed_bytes || 0)} from temporary/log files.`
+    await loadLocations(true)
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : 'Recovery failed'
+  } finally {
+    recoveringVol.value = null
+  }
+}
 
 const changeModal = ref<{
   role: StorageLocationRoleView
@@ -145,17 +172,17 @@ async function assignAllUnconfiguredToDefault() {
   err.value = null
   notice.value = null
   try {
-    for (const r of pending) {
-      const res = await fetch(`/api/v1/storage/locations/${encodeURIComponent(r.role)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ volume_id: vol.volume_id }),
-      })
-      const payload = (await res.json()) as { error?: string }
-      if (!res.ok) throw new Error(payload.error || `Failed assigning ${r.label}`)
-    }
+    const res = await fetch('/api/v1/storage/locations/assign-all?async=1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume_id: vol.volume_id, roles: pending.map((r) => r.role) }),
+    })
+    const payload = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(payload.error || `Failed assigning storage locations`)
     await loadLocations(true)
-    notice.value = `Assigned ${pending.length} unconfigured director${pending.length === 1 ? 'y' : 'ies'} to ${vol.name}.`
+    notice.value = res.status === 202
+      ? `Assigning ${pending.length} unconfigured director${pending.length === 1 ? 'y' : 'ies'} to ${vol.name} in Task Queue.`
+      : `Assigned ${pending.length} unconfigured director${pending.length === 1 ? 'y' : 'ies'} to ${vol.name}.`
   } catch (e) {
     err.value = e instanceof Error ? e.message : 'Failed to assign unconfigured storage locations'
   } finally {
@@ -254,16 +281,22 @@ async function confirmDetachRole() {
   modalErr.value = null
   notice.value = null
   try {
-    const res = await fetch(`/api/v1/storage/locations/${encodeURIComponent(m.role.role)}`, {
+    const res = await fetch(`/api/v1/storage/locations/${encodeURIComponent(m.role.role)}?async=1`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirm: true, delete_data: m.deleteData }),
     })
     const payload = (await res.json()) as StorageLocationsOverview & { error?: string }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`)
-    data.value = payload
-    notice.value = `${m.role.label} (${m.role.subvolume}) disabled and detached.`
-    detachModal.value = null
+    if (res.status === 202) {
+      notice.value = `Detaching ${m.role.label} (${m.role.subvolume}) in Task Queue.`
+      detachModal.value = null
+      void loadLocations(true)
+    } else {
+      data.value = payload
+      notice.value = `${m.role.label} (${m.role.subvolume}) disabled and detached.`
+      detachModal.value = null
+    }
   } catch (e) {
     modalErr.value = e instanceof Error ? e.message : 'Failed to detach storage location'
   } finally {
@@ -372,10 +405,16 @@ onBeforeUnmount(() => {
           Centralized volume assignments for User Home, System Applications/Drivers, Default Applications, Docker Engine, System Logs, and Temporary Storage (@puq-temp). Switching a populated role launches a verified background Migrator; disabling detaches the role so its volume or pool can be removed.
         </p>
       </div>
-      <ActionButton size="sm" :loading="loading" @click="loadLocations()">
-        <RefreshCw class="h-3.5 w-3.5" />
-        Refresh
-      </ActionButton>
+      <div class="flex items-center gap-2">
+        <ActionButton size="sm" @click="emit('open-cleanup')">
+          <Trash2 class="h-3.5 w-3.5" />
+          Temp &amp; Garbage Cleanup
+        </ActionButton>
+        <ActionButton size="sm" :loading="loading" @click="loadLocations()">
+          <RefreshCw class="h-3.5 w-3.5" />
+          Refresh
+        </ActionButton>
+      </div>
     </div>
 
     <InlineErrorAlert :message="err" />
@@ -538,7 +577,7 @@ onBeforeUnmount(() => {
         :key="role.role"
         class="rounded-xl border bg-slate-950/70 p-4 flex flex-col justify-between gap-3"
         :class="
-          role.status === 'configured' || role.status === 'migrating'
+          role.status === 'configured' || role.status === 'migrating' || role.status === 'disabled'
             ? 'border-slate-800'
             : role.status === 'unassigned'
               ? 'border-amber-500/40'
@@ -563,12 +602,14 @@ onBeforeUnmount(() => {
                   ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
                   : role.status === 'migrating'
                     ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                    : role.status === 'unassigned'
-                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                      : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                    : role.status === 'disabled'
+                      ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+                      : role.status === 'unassigned'
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                        : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
               "
             >
-              {{ role.status === 'unassigned' ? 'Disabled / Unassigned' : role.status }}
+              {{ role.status === 'unassigned' ? 'Disabled / Unassigned' : role.status === 'disabled' ? 'Configured (Service Off)' : role.status }}
             </span>
           </div>
           <p class="text-[11px] text-slate-400 leading-relaxed">{{ role.description }}</p>
@@ -581,11 +622,32 @@ onBeforeUnmount(() => {
             <span>Disabled: assign a healthy volume to enable {{ role.subvolume }}.</span>
           </div>
           <div
-            v-else-if="role.status !== 'configured' && role.status !== 'migrating'"
-            class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200 flex items-start gap-1.5"
+            v-else-if="role.status === 'disabled'"
+            class="rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200 flex items-start gap-1.5"
           >
-            <AlertTriangle class="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-400" />
-            <span>Assigned volume is {{ role.status }}. Repair the storage pool, reassign, or detach this role.</span>
+            <ShieldCheck class="h-3.5 w-3.5 shrink-0 mt-0.5 text-sky-400" />
+            <span>Volume configured ({{ role.subvolume }} ready). Enable User Home Service in User &amp; Group when you want personal home directories active.</span>
+          </div>
+          <div
+            v-else-if="role.status !== 'configured' && role.status !== 'migrating'"
+            class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200 flex items-start justify-between gap-2"
+          >
+            <div class="flex items-start gap-1.5">
+              <AlertTriangle class="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-400" />
+              <span v-if="role.status === 'degraded_enospc' || role.status === 'read_only'">
+                Volume Full / Read-Only (ENOSPC). Clean temporary files or free space on {{ role.volume_name }}.
+              </span>
+              <span v-else>Assigned volume is {{ role.status }}. Repair the storage pool, reassign, or detach this role.</span>
+            </div>
+            <button
+              v-if="(role.status === 'degraded_enospc' || role.status === 'read_only') && role.volume_id"
+              type="button"
+              :disabled="recoveringVol === role.volume_id"
+              class="shrink-0 rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50 cursor-pointer"
+              @click="recoverVolumeSpace(role.volume_id)"
+            >
+              {{ recoveringVol === role.volume_id ? 'Cleaning...' : 'Clean Temp & Recover' }}
+            </button>
           </div>
 
           <div class="space-y-1 pt-1 text-[11px]">

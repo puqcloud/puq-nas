@@ -1,21 +1,51 @@
 {
+  "networks": {
+    "backend": {
+      "driver": "bridge",
+      "internal": true
+    },
+    "frontend": {
+      "driver": "bridge"
+    }
+  },
   "services": {
     "db": {
-      "image": "puqnas/puq-notes-stack-db:1.0.0",
+      "image": "puqcloud/puq-nas-app-example-notes-stack:1.0.0",
       "command": ["-mode=stack-db"],
-      "restart": "unless-stopped"
+      "networks": ["backend"],
+      "restart": "unless-stopped",
+      "labels": {
+        "io.puqnas.app.id": "puq-notes-stack",
+        "io.puqnas.app.role": "auxiliary"
+      }
     },
     "worker": {
-      "image": "puqnas/puq-notes-stack-worker:1.0.0",
+      "image": "puqcloud/puq-nas-app-example-notes-stack:1.0.0",
       "command": ["-mode=stack-worker"],
       "depends_on": ["db"],
-      "restart": "unless-stopped"
+      "networks": ["backend"],
+      "restart": "unless-stopped",
+      "labels": {
+        "io.puqnas.app.id": "puq-notes-stack",
+        "io.puqnas.app.role": "auxiliary"
+      }
     },
     "web": {
-      "image": "puqnas/puq-notes-stack-web:1.0.0",
+      "image": "puqcloud/puq-nas-app-example-notes-stack:1.0.0",
       "command": ["-mode=stack-web"],
       "depends_on": ["db"],
-      "restart": "unless-stopped"
+      "networks": ["frontend", "backend"],
+      "restart": "unless-stopped",
+      "labels": {
+        "io.puqnas.app.id": "puq-notes-stack",
+        "io.puqnas.app.role": "primary"
+      },
+      "healthcheck": {
+        "test": ["CMD", "/puq-app", "-healthcheck"],
+        "interval": "15s",
+        "timeout": "5s",
+        "retries": 3
+      }
     }
   }
 }

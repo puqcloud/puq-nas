@@ -68,3 +68,48 @@ func TestSensorAlarmEngineHysteresisAndCooldown(t *testing.T) {
 		t.Fatalf("expected fan_stopped alert, got alerts=%+v overall=%s", alerts, s6.OverallStatus)
 	}
 }
+
+func TestSensorAlarmEngineRapidOscillationRespectsCooldown(t *testing.T) {
+	eng := NewSensorAlarmEngine()
+	cfg := DefaultSensorAlarmSettings()
+	cfg.CooldownSec = 300
+	cfg.HysteresisC = 3.0
+	eng.UpdateSettings(cfg)
+
+	base := time.Date(2026, 12, 30, 5, 0, 0, 0, time.UTC)
+	makeSnap := func(cpuC float64) *SensorsSnapshot {
+		return &SensorsSnapshot{
+			OverallStatus: "normal",
+			Temperatures: []SensorReading{
+				{ID: "hwmon:coretemp:temp1", Name: "CPU Package", Category: "cpu", Unit: "C", Value: cpuC, HasNumeric: true, Status: "normal"},
+			},
+		}
+	}
+
+	// First warning fires immediately.
+	if alerts := eng.Evaluate(makeSnap(84), base); len(alerts) != 1 || alerts[0].Event != "sensor_temp_warning" {
+		t.Fatalf("expected initial warning, got %+v", alerts)
+	}
+	// Recover below hysteresis (75C): emits recovery for the notified episode.
+	if alerts := eng.Evaluate(makeSnap(75), base.Add(8*time.Second)); len(alerts) != 1 || alerts[0].Event != "sensor_temp_recovered" {
+		t.Fatalf("expected recovery for notified episode, got %+v", alerts)
+	}
+	// Rapid re-trigger 4s later within 300s cooldown must NOT emit another warning or recovery.
+	if alerts := eng.Evaluate(makeSnap(85), base.Add(12*time.Second)); len(alerts) != 0 {
+		t.Fatalf("expected cooldown suppression on rapid re-trigger, got %+v", alerts)
+	}
+	if alerts := eng.Evaluate(makeSnap(74), base.Add(16*time.Second)); len(alerts) != 0 {
+		t.Fatalf("expected no recovery for suppressed episode, got %+v", alerts)
+	}
+	// Escalation to critical still fires immediately even inside cooldown.
+	if alerts := eng.Evaluate(makeSnap(95), base.Add(20*time.Second)); len(alerts) != 1 || alerts[0].Event != "sensor_temp_critical" {
+		t.Fatalf("expected immediate critical escalation, got %+v", alerts)
+	}
+	// After 300s cooldown elapses, warning may notify again.
+	if alerts := eng.Evaluate(makeSnap(74), base.Add(24*time.Second)); len(alerts) != 1 || alerts[0].Event != "sensor_temp_recovered" {
+		t.Fatalf("expected recovery after critical episode, got %+v", alerts)
+	}
+	if alerts := eng.Evaluate(makeSnap(83), base.Add(330*time.Second)); len(alerts) != 1 || alerts[0].Event != "sensor_temp_warning" {
+		t.Fatalf("expected warning after cooldown elapsed, got %+v", alerts)
+	}
+}

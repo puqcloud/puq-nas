@@ -187,6 +187,15 @@ function statusPillClass(status: string): string {
             <span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase" :class="statusPillClass(op.status)">
               {{ op.status }}
             </span>
+            <a
+              :href="`/api/v1/vms/operations/${encodeURIComponent(op.id)}/bundle`"
+              download
+              class="rounded border px-1.5 py-0.5 text-[10px] font-medium hover:opacity-80"
+              style="border-color: var(--puq-border); color: var(--puq-text-muted);"
+              title="Download diagnostic bundle (.tar.gz)"
+            >
+              Bundle
+            </a>
             <button
               v-if="op.can_cancel && (op.status === 'running' || op.status === 'queued')"
               type="button"

@@ -22,11 +22,12 @@ const formattedCountdown = computed(() => {
 </script>
 
 <template>
-  <div
-    v-if="mode === 'restarting' || mode === 'reconnecting'"
-    data-no-modal-drag="true"
-    class="fixed inset-0 z-[100] flex flex-col items-center justify-center puq-reboot-wave text-white p-6 text-center select-none"
-  >
+  <Teleport to="body">
+    <div
+      v-if="mode === 'restarting' || mode === 'reconnecting'"
+      data-no-modal-drag="true"
+      class="fixed inset-0 z-[9999] pointer-events-auto flex flex-col items-center justify-center puq-reboot-wave text-white p-6 text-center select-none"
+    >
     <div class="max-w-md space-y-5">
       <PuqLogo variant="lockup" surface="dark" class="h-12 mx-auto" />
 
@@ -62,7 +63,7 @@ const formattedCountdown = computed(() => {
   <div
     v-else-if="mode === 'shutting_down'"
     data-no-modal-drag="true"
-    class="fixed inset-0 z-[100] flex items-center justify-center puq-wallpaper p-6 select-none"
+    class="fixed inset-0 z-[9999] pointer-events-auto flex items-center justify-center puq-wallpaper p-6 select-none"
   >
     <div
       class="w-full max-w-sm rounded-2xl border p-7 text-center shadow-2xl space-y-4"
@@ -78,7 +79,7 @@ const formattedCountdown = computed(() => {
   <div
     v-else
     data-no-modal-drag="true"
-    class="fixed inset-0 z-[100] flex items-center justify-center puq-wallpaper p-6 select-none"
+    class="fixed inset-0 z-[9999] pointer-events-auto flex items-center justify-center puq-wallpaper p-6 select-none"
   >
     <div
       class="w-full max-w-md rounded-2xl border p-8 text-center shadow-2xl space-y-5"
@@ -106,4 +107,5 @@ const formattedCountdown = computed(() => {
       </div>
     </div>
   </div>
+  </Teleport>
 </template>

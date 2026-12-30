@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/puqcloud/puq-nas/internal/svc"
 )
@@ -102,5 +103,65 @@ func TestExtractRemoteErrorMessage(t *testing.T) {
 	}
 	if got := extractRemoteErrorMessage(nil, http.StatusBadRequest); got != http.StatusText(http.StatusBadRequest) {
 		t.Fatalf("expected status text fallback, got %q", got)
+	}
+}
+
+func TestRemoteManagerReadDoesNotBlockBehindSlowWrite(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "system.sock")
+	ln, err := svc.ListenUnix(sock, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /internal/v1/vault/file", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("path") == "pools.json" {
+			_, _ = w.Write([]byte(`{"pools":[]}`))
+			return
+		}
+		http.Error(w, "missing", http.StatusNotFound)
+	})
+	mux.HandleFunc("PUT /internal/v1/vault/files", func(w http.ResponseWriter, r *http.Request) {
+		close(writeStarted)
+		<-releaseWrite
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	srv := &http.Server{Handler: mux}
+	defer func() { _ = srv.Close() }()
+	go func() { _ = srv.Serve(ln) }()
+
+	rm := NewRemoteManager(t.TempDir(), sock)
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- rm.WriteVaultFile("notifications.json", []byte("[]"))
+	}()
+
+	<-writeStarted
+	readDone := make(chan error, 1)
+	go func() {
+		data, rerr := rm.ReadVaultFile("pools.json")
+		if rerr == nil && string(data) != `{"pools":[]}` {
+			rerr = os.ErrInvalid
+		}
+		readDone <- rerr
+	}()
+
+	select {
+	case rerr := <-readDone:
+		if rerr != nil {
+			t.Fatalf("concurrent ReadVaultFile failed: %v", rerr)
+		}
+	case <-time.After(1 * time.Second):
+		close(releaseWrite)
+		t.Fatal("ReadVaultFile blocked behind slow remote WriteVaultFile")
+	}
+	close(releaseWrite)
+	if werr := <-writeDone; werr != nil {
+		t.Fatalf("WriteVaultFile failed: %v", werr)
 	}
 }

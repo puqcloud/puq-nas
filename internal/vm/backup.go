@@ -3,6 +3,7 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/remotestorage/providers"
 )
 
 // VMBackupRecord describes a local .vma* backup file stored on a datastore or NAS folder.
@@ -74,12 +78,16 @@ func (m *Manager) StartVMBackupOperation(vmUUID, storageID, targetDir, mode, com
 			storageID = ds.ID
 		} else {
 			for _, ds := range m.datastores {
-				if ds.Enabled && ds.Path != "" && datastoreAllowsContent(ds, "backup") {
+				if ds.Enabled && (ds.Path != "" || ds.Type == "pbs") && datastoreAllowsContent(ds, "backup") {
 					storageID = ds.ID
 					break
 				}
 			}
 		}
+	}
+	var targetDS *VMDatastore
+	if storageID != "" {
+		targetDS = m.datastores[storageID]
 	}
 	m.mu.RUnlock()
 	if !ok {
@@ -98,7 +106,11 @@ func (m *Manager) StartVMBackupOperation(vmUUID, storageID, targetDir, mode, com
 	case "none", "raw":
 		ext = "vma"
 	}
-	plannedFileName := formatBackupFileName(vmName, vmUUID, time.Now().UTC().Format("2006_01_02-15_04_05"), ext)
+	nowUTC := time.Now().UTC()
+	plannedFileName := formatBackupFileName(vmName, vmUUID, nowUTC.Format("2006_01_02-15_04_05"), ext)
+	if targetDS != nil && targetDS.Type == "pbs" {
+		plannedFileName = fmt.Sprintf("vm/%s-%d", pbsBackupIDForVM(vmUUID), nowUTC.Unix())
+	}
 
 	return m.enqueueTrackedOperation("vm_backup", fmt.Sprintf("Backup %q", vmName), "backup", storageID, "backup", plannedFileName, storageID, vmUUID, vmName, actor, true, false, func(opID string, bgCtx context.Context) (string, error) {
 		m.updateOperation(opID, "Preparing backup", 5, 0, 0, 0, 0, "Starting backup task...")
@@ -137,6 +149,9 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 	}
 	cfg.Lock = "backup"
 	cfgCopy := cloneVMConfig(cfg)
+	if strings.TrimSpace(notes) == "" {
+		notes = cfgCopy.Name
+	}
 	vmDir, _ := m.resolveVMDirLocked(cfg)
 
 	var targetDS *VMDatastore
@@ -191,11 +206,30 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		m.mu.Unlock()
 	}()
 
+	if dsMeta.Type == "pbs" {
+		return m.createVMPBSBackupInternal(ctx, cfgCopy, vmDir, diskPaths, dsMeta, mode, notes, protected, actor, forcedFileName, onProgress)
+	}
+
 	cleanDir, err := ValidateVMFolderPath(targetDir)
 	if err != nil {
 		return VMBackupRecord{}, err
 	}
-	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+	if err := os.MkdirAll(cleanDir, 0o750); err != nil {
+		return VMBackupRecord{}, err
+	}
+
+	var estimatedBytes uint64
+	for _, d := range cfgCopy.Hardware.Disks {
+		if !d.Backup {
+			continue
+		}
+		if p := diskPaths[d.ID]; p != "" {
+			if st, serr := os.Stat(p); serr == nil && st.Size() > 0 {
+				estimatedBytes += uint64(st.Size())
+			}
+		}
+	}
+	if err := checkPathFreeSpace(cleanDir, estimatedBytes); err != nil {
 		return VMBackupRecord{}, err
 	}
 
@@ -203,10 +237,19 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 	rs := m.running[vmUUID]
 	m.runMu.RUnlock()
 
-	tmpDir := filepath.Join(vmDir, ".backup-tmp-"+newShortID("b"))
-	_ = os.RemoveAll(tmpDir)
-	_ = os.MkdirAll(tmpDir, 0o755)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
+	// Never stage inside vmDir (which may be on Volume 1) or /tmp (OverlayFS).
+	// Prefer source datastore @puq-temp for zero-space Btrfs CoW reflinks, or target backup datastore.
+	stageDir, stageCleanup, err := m.prepareBackupStageDir(cleanDir, vmDir, dsMeta.Path)
+	if err != nil {
+		return VMBackupRecord{}, err
+	}
+	defer stageCleanup()
+
+	rawScratchDir := filepath.Join(cleanDir, ".puq-bkp-raw-"+newShortID("r"))
+	if err := os.MkdirAll(rawScratchDir, 0o750); err != nil {
+		return VMBackupRecord{}, err
+	}
+	defer func() { _ = os.RemoveAll(rawScratchDir) }()
 
 	if onProgress != nil {
 		onProgress("Staging VM disks", 15)
@@ -222,34 +265,79 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 				stagedDisks[id] = src
 			}
 		case "suspend":
+			qmpPaused := false
+			defer func() {
+				if qmpPaused && rs.QMP != nil {
+					thawCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					_, _ = rs.QMP.Execute(thawCtx, "cont", nil)
+					cancel()
+				}
+			}()
 			if rs.QMP != nil {
-				_, _ = rs.QMP.Execute(ctx, "stop", nil)
-				defer func() { _, _ = rs.QMP.Execute(context.Background(), "cont", nil) }()
+				if _, serr := rs.QMP.Execute(ctx, "stop", nil); serr != nil {
+					return VMBackupRecord{}, fmt.Errorf("QMP stop for suspend backup: %w", serr)
+				}
+				qmpPaused = true
 			}
 			for id, src := range diskPaths {
 				stagedDisks[id] = src
 			}
-		default: // "snapshot": brief QMP stop + reflink clone + immediate QMP cont
+		default: // "snapshot": brief QMP stop + CoW reflink (or target-dir stage) + guaranteed QMP cont
+			qgaSock := filepath.Join(m.vmRunDir(vmUUID), "qga.sock")
+			qgaFrozen := false
+			qmpPaused := false
+			defer func() {
+				thawCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if qmpPaused && rs.QMP != nil {
+					_, _ = rs.QMP.Execute(thawCtx, "cont", nil)
+				}
+				if qgaFrozen {
+					_ = QGAFSThaw(thawCtx, qgaSock)
+				}
+			}()
 			if cfgCopy.Options.GuestAgent.Enabled {
-				qgaSock := filepath.Join(m.vmRunDir(vmUUID), "qga.sock")
 				if QGAFSFreeze(ctx, qgaSock) == nil {
-					defer func() { _ = QGAFSThaw(context.Background(), qgaSock) }()
+					qgaFrozen = true
 				}
 			}
 			if rs.QMP != nil {
-				_, _ = rs.QMP.Execute(ctx, "stop", nil)
+				if _, serr := rs.QMP.Execute(ctx, "stop", nil); serr != nil {
+					return VMBackupRecord{}, fmt.Errorf("QMP stop for snapshot backup: %w", serr)
+				}
+				qmpPaused = true
 			}
 			var cloneErr error
 			for id, src := range diskPaths {
-				dst := filepath.Join(tmpDir, "stage-"+id+"-"+filepath.Base(src))
-				if out, cerr := exec.Command("cp", "--reflink=auto", "-f", src, dst).CombinedOutput(); cerr != nil {
-					cloneErr = fmt.Errorf("stage disk %s: %w (%s)", id, cerr, strings.TrimSpace(string(out)))
-					break
+				dst := filepath.Join(stageDir, "stage-"+id+"-"+filepath.Base(src))
+				if out, cerr := exec.CommandContext(ctx, "cp", "--reflink=always", "-f", src, dst).CombinedOutput(); cerr != nil {
+					// Fallback to target backup datastore staging if source does not support CoW reflink.
+					if err := checkPathFreeSpace(cleanDir, estimatedBytes); err != nil {
+						cloneErr = err
+						break
+					}
+					dst = filepath.Join(rawScratchDir, "stage-"+id+"-"+filepath.Base(src))
+					if out2, cerr2 := exec.CommandContext(ctx, "cp", "--reflink=auto", "-f", src, dst).CombinedOutput(); cerr2 != nil {
+						cloneErr = fmt.Errorf("stage disk %s: %w (%s; fallback: %s)", id, cerr2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+						break
+					}
 				}
 				stagedDisks[id] = dst
 			}
-			if rs.QMP != nil {
-				_, _ = rs.QMP.Execute(context.Background(), "cont", nil)
+			if rs.QMP != nil && qmpPaused {
+				contCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_, cerr := rs.QMP.Execute(contCtx, "cont", nil)
+				cancel()
+				if cerr == nil {
+					qmpPaused = false
+				}
+			}
+			if qgaFrozen {
+				thawCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if QGAFSThaw(thawCtx, qgaSock) == nil {
+					qgaFrozen = false
+				}
+				cancel()
 			}
 			if cloneErr != nil {
 				return VMBackupRecord{}, cloneErr
@@ -261,7 +349,7 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		}
 	}
 
-	// Convert/stage raw disk streams into tmpDir for VMA packaging
+	// Convert/stage raw disk streams into rawScratchDir (on target datastore) for VMA packaging
 	var devices []VMADeviceInfo
 	totalDisks := len(cfgCopy.Hardware.Disks)
 	for i, d := range cfgCopy.Hardware.Disks {
@@ -278,14 +366,14 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		if src == "" {
 			continue
 		}
-		rawOut := filepath.Join(tmpDir, fmt.Sprintf("%s.raw", d.ID))
-		if d.Format == "raw" {
-			if exec.Command("cp", "--reflink=auto", src, rawOut).Run() != nil {
-				return VMBackupRecord{}, fmt.Errorf("copy raw disk %s", d.ID)
-			}
-		} else {
-			if out, cerr := exec.Command("qemu-img", "convert", "-f", d.Format, "-O", "raw", src, rawOut).CombinedOutput(); cerr != nil {
-				return VMBackupRecord{}, fmt.Errorf("convert disk %s for backup: %v (%s)", d.ID, cerr, strings.TrimSpace(string(out)))
+		rawOut := src
+		if d.Format != "raw" {
+			rawOut = filepath.Join(rawScratchDir, fmt.Sprintf("%s.raw", d.ID))
+			var stderrBuf bytes.Buffer
+			convCmd := exec.CommandContext(ctx, "qemu-img", "convert", "-f", d.Format, "-O", "raw", src, rawOut)
+			convCmd.Stderr = &stderrBuf
+			if cerr := convCmd.Run(); cerr != nil {
+				return VMBackupRecord{}, fmt.Errorf("convert disk %s for backup: %w (%s)", d.ID, cerr, strings.TrimSpace(stderrBuf.String()))
 			}
 		}
 		st, _ := os.Stat(rawOut)
@@ -320,7 +408,13 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		fileName = formatBackupFileName(cfgCopy.Name, vmUUID, ts, ext)
 	}
 	outPath := filepath.Join(cleanDir, fileName)
-	tmpOutPath := outPath + ".tmp"
+	tmpOutPath := outPath + ".part"
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpOutPath)
+		}
+	}()
 	if onProgress != nil {
 		onProgress("Compressing VMA archive", 75)
 	}
@@ -332,13 +426,17 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 			return VMBackupRecord{}, ferr
 		}
 		werr := WriteVMA(f, configs, devices)
+		if werr == nil {
+			werr = f.Sync()
+		}
 		_ = f.Close()
 		if werr != nil {
-			_ = os.Remove(tmpOutPath)
 			return VMBackupRecord{}, werr
 		}
 	case "vma.gz":
+		var gzStderr bytes.Buffer
 		gzCmd := exec.CommandContext(ctx, "gzip", "-c")
+		gzCmd.Stderr = &gzStderr
 		outF, ferr := os.Create(tmpOutPath)
 		if ferr != nil {
 			return VMBackupRecord{}, ferr
@@ -347,31 +445,33 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		stdin, err := gzCmd.StdinPipe()
 		if err != nil {
 			_ = outF.Close()
-			_ = os.Remove(tmpOutPath)
 			return VMBackupRecord{}, err
 		}
 		if err := gzCmd.Start(); err != nil {
 			_ = outF.Close()
-			_ = os.Remove(tmpOutPath)
 			return VMBackupRecord{}, fmt.Errorf("start gzip: %w", err)
 		}
 		werr := WriteVMA(stdin, configs, devices)
 		_ = stdin.Close()
 		waitErr := gzCmd.Wait()
+		if waitErr == nil && werr == nil {
+			_ = outF.Sync()
+		}
 		_ = outF.Close()
 		if waitErr != nil || werr != nil {
-			_ = os.Remove(tmpOutPath)
 			if werr != nil {
 				return VMBackupRecord{}, werr
 			}
-			return VMBackupRecord{}, fmt.Errorf("gzip compression failed: %w", waitErr)
+			return VMBackupRecord{}, fmt.Errorf("gzip compression failed: %w (%s)", waitErr, strings.TrimSpace(gzStderr.String()))
 		}
 	default:
 		threads := "-T0"
 		if zstdThreads > 0 {
 			threads = fmt.Sprintf("-T%d", zstdThreads)
 		}
+		var zstdStderr bytes.Buffer
 		zstdCmd := exec.CommandContext(ctx, "zstd", threads, "-3", "-o", tmpOutPath, "-")
+		zstdCmd.Stderr = &zstdStderr
 		stdin, err := zstdCmd.StdinPipe()
 		if err != nil {
 			return VMBackupRecord{}, err
@@ -382,21 +482,19 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		werr := WriteVMA(stdin, configs, devices)
 		_ = stdin.Close()
 		if waitErr := zstdCmd.Wait(); waitErr != nil || werr != nil {
-			_ = os.Remove(tmpOutPath)
 			if werr != nil {
 				return VMBackupRecord{}, werr
 			}
-			return VMBackupRecord{}, fmt.Errorf("zstd compression failed: %w", waitErr)
+			return VMBackupRecord{}, fmt.Errorf("zstd compression failed: %w (%s)", waitErr, strings.TrimSpace(zstdStderr.String()))
 		}
 	}
 	if ctx.Err() != nil {
-		_ = os.Remove(tmpOutPath)
 		return VMBackupRecord{}, ctx.Err()
 	}
 	if err := os.Rename(tmpOutPath, outPath); err != nil {
-		_ = os.Remove(tmpOutPath)
 		return VMBackupRecord{}, err
 	}
+	renamed = true
 
 	if strings.TrimSpace(notes) != "" {
 		_ = os.WriteFile(outPath+".notes", []byte(strings.TrimSpace(notes)+"\n"), 0o644)
@@ -630,12 +728,15 @@ func (m *Manager) ListVMBackups(customDir string) []VMBackupRecord {
 }
 
 // ListVMBackupsForStore lists backups in one datastore (or all backup-capable datastores when storageID is empty).
-func (m *Manager) ListVMBackupsForStore(_ context.Context, storageID, vmUUIDFilter string) []VMBackupRecord {
+func (m *Manager) ListVMBackupsForStore(ctx context.Context, storageID, vmUUIDFilter string) []VMBackupRecord {
 	vmUUIDFilter = strings.ToLower(strings.TrimSpace(vmUUIDFilter))
 	m.mu.RLock()
 	var targets []VMDatastore
 	for _, ds := range m.datastores {
-		if ds == nil || ds.Path == "" {
+		if ds == nil {
+			continue
+		}
+		if ds.Type != "pbs" && ds.Path == "" {
 			continue
 		}
 		if storageID != "" && ds.ID != storageID {
@@ -650,19 +751,227 @@ func (m *Manager) ListVMBackupsForStore(_ context.Context, storageID, vmUUIDFilt
 
 	var out []VMBackupRecord
 	for _, ds := range targets {
+		if ds.Type == "pbs" {
+			out = append(out, m.listPBSBackupsForDatastore(ctx, ds, vmUUIDFilter)...)
+			continue
+		}
 		out = append(out, m.scanBackupDir(filepath.Join(ds.Path, "backups"), ds, vmUUIDFilter)...)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		if out[i].FileName != out[j].FileName {
+			return out[i].FileName < out[j].FileName
+		}
+		return out[i].FilePath < out[j].FilePath
+	})
 	if out == nil {
 		return []VMBackupRecord{}
 	}
 	return out
 }
 
-func (m *Manager) scanBackupDir(dir string, ds VMDatastore, vmUUIDFilter string) []VMBackupRecord {
+func (m *Manager) matchPBSVMByBackupIDLocked(backupID string) *VMConfig {
+	key := strings.ToLower(strings.TrimSpace(backupID))
+	if key == "" {
+		return nil
+	}
+	for _, v := range m.vms {
+		if v == nil {
+			continue
+		}
+		if strings.EqualFold(v.UUID, key) ||
+			strings.EqualFold("puq-"+shortVMUUID(v.UUID), key) ||
+			strings.EqualFold(shortVMUUID(v.UUID), key) {
+			return v
+		}
+	}
+	return nil
+}
+
+func (m *Manager) mapPBSSnapshotsToRecords(ds VMDatastore, snaps []providers.PBSSnapshot, vmUUIDFilter string) []VMBackupRecord {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.scanBackupDirLocked(dir, ds, vmUUIDFilter)
+	var out []VMBackupRecord
+	for _, s := range snaps {
+		ts := time.Unix(s.BackupTime, 0).UTC().Format(time.RFC3339)
+		matched := m.matchPBSVMByBackupIDLocked(s.BackupID)
+		vmUUID := ""
+		vmName := s.BackupID
+		vmExists := false
+		if matched != nil {
+			vmUUID = matched.UUID
+			vmName = matched.Name
+			vmExists = true
+		}
+		if vmUUIDFilter != "" {
+			if !strings.EqualFold(vmUUID, vmUUIDFilter) &&
+				!strings.EqualFold(s.BackupID, vmUUIDFilter) &&
+				!strings.EqualFold(s.BackupID, "puq-"+shortVMUUID(vmUUIDFilter)) &&
+				!strings.EqualFold(s.BackupID, shortVMUUID(vmUUIDFilter)) {
+				continue
+			}
+		}
+		fileName := fmt.Sprintf("%s/%s-%d", s.BackupType, s.BackupID, s.BackupTime)
+		if s.Size == 0 && m.hasActivePBSBackupForSnap(ds.ID, vmUUID, fileName) {
+			continue
+		}
+		out = append(out, VMBackupRecord{
+			ID:          fmt.Sprintf("pbs-%s-%s-%d", ds.ID, s.BackupID, s.BackupTime),
+			NodeID:      m.nodeID,
+			NodeName:    m.nodeID,
+			VMUUID:      vmUUID,
+			VMName:      vmName,
+			VMExists:    vmExists,
+			StorageID:   ds.ID,
+			StorageName: ds.Name,
+			StorageType: "pbs",
+			FileName:    fileName,
+			FilePath:    fmt.Sprintf("pbs://%s/%s/%s/%d", ds.ID, s.BackupType, s.BackupID, s.BackupTime),
+			SizeBytes:   s.Size,
+			Format:      "pbs",
+			Protected:   s.Protected,
+			Notes:       s.Comment,
+			CreatedAt:   ts,
+		})
+	}
+	return out
+}
+
+func (m *Manager) hasActivePBSBackupForSnap(dsID, vmUUID, fileName string) bool {
+	m.opMu.RLock()
+	defer m.opMu.RUnlock()
+	for _, op := range m.operations {
+		if op == nil || (op.Status != "queued" && op.Status != "running") {
+			continue
+		}
+		if op.Kind != "vm_backup" {
+			continue
+		}
+		targetDS := op.TargetStorageID
+		if targetDS == "" {
+			targetDS = op.StorageID
+		}
+		if targetDS != dsID {
+			continue
+		}
+		if (fileName != "" && op.TargetID == fileName) || (vmUUID != "" && op.VMUUID == vmUUID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) listPBSBackupsForDatastore(ctx context.Context, ds VMDatastore, vmUUIDFilter string) []VMBackupRecord {
+	prov := providers.PBSProvider{ResolveBinary: m.pbsClientBinaryPath}
+	m.mu.RLock()
+	secret := m.secrets.PBSSecrets[ds.ID]
+	m.mu.RUnlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	snaps, err := prov.ListSnapshots(cctx, toRemotePBSConfig(ds), secret)
+	if err != nil {
+		return nil
+	}
+	return m.mapPBSSnapshotsToRecords(ds, snaps, vmUUIDFilter)
+}
+
+func (m *Manager) scanBackupDir(dir string, ds VMDatastore, vmUUIDFilter string) []VMBackupRecord {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type rawBackupEntry struct {
+		name      string
+		fullPath  string
+		sizeBytes uint64
+		modTime   string
+		notes     string
+		protected bool
+		meta      *backupMetaSidecar
+	}
+	var rawEntries []rawBackupEntry
+	for _, ent := range entries {
+		if ent.IsDir() || !isVMAArchiveName(ent.Name()) {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		fullPath := filepath.Join(dir, ent.Name())
+		notesBytes, _ := os.ReadFile(fullPath + ".notes")
+		var metaPtr *backupMetaSidecar
+		if raw, merr := os.ReadFile(fullPath + ".meta.json"); merr == nil {
+			var meta backupMetaSidecar
+			if json.Unmarshal(raw, &meta) == nil && meta.VMUUID != "" {
+				metaPtr = &meta
+			}
+		}
+		rawEntries = append(rawEntries, rawBackupEntry{
+			name:      ent.Name(),
+			fullPath:  fullPath,
+			sizeBytes: uint64(info.Size()),
+			modTime:   info.ModTime().UTC().Format(time.RFC3339),
+			notes:     strings.TrimSpace(string(notesBytes)),
+			protected: isBackupProtectedFile(fullPath),
+			meta:      metaPtr,
+		})
+	}
+	if len(rawEntries) == 0 {
+		return nil
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []VMBackupRecord
+	for _, item := range rawEntries {
+		var vmUUID, vmName string
+		var legacyVMID int
+		var vmExists bool
+		if item.meta != nil {
+			vmUUID = strings.ToLower(strings.TrimSpace(item.meta.VMUUID))
+			vmName = item.meta.VMName
+			if cfg := m.vms[vmUUID]; cfg != nil {
+				vmName = cfg.Name
+				legacyVMID = cfg.VMID
+				vmExists = true
+			}
+		} else {
+			vmUUID, vmName, legacyVMID, vmExists = m.resolveBackupVMIdentityLocked(item.fullPath, item.name)
+		}
+		if vmUUIDFilter != "" && vmUUID != vmUUIDFilter {
+			continue
+		}
+		fmtName := "vma"
+		low := strings.ToLower(item.name)
+		if strings.HasSuffix(low, ".vma.zst") {
+			fmtName = "vma.zst"
+		} else if strings.HasSuffix(low, ".vma.gz") {
+			fmtName = "vma.gz"
+		}
+		out = append(out, VMBackupRecord{
+			ID:          item.name,
+			VMUUID:      vmUUID,
+			VMID:        legacyVMID,
+			VMName:      vmName,
+			VMExists:    vmExists,
+			StorageID:   ds.ID,
+			StorageName: ds.Name,
+			StorageType: ds.Type,
+			FileName:    item.name,
+			FilePath:    item.fullPath,
+			Format:      fmtName,
+			SizeBytes:   item.sizeBytes,
+			Mode:        "snapshot",
+			Protected:   item.protected,
+			Notes:       item.notes,
+			CreatedAt:   item.modTime,
+		})
+	}
+	return out
 }
 
 func (m *Manager) scanBackupDirLocked(dir string, ds VMDatastore, vmUUIDFilter string) []VMBackupRecord {
@@ -741,6 +1050,11 @@ func (m *Manager) validateBackupFilePath(filePath string) (string, error) {
 
 // SetBackupProtected toggles the <file>.protected lock sidecar that blocks manual and scheduled deletion.
 func (m *Manager) SetBackupProtected(filePath string, protected bool, actor string) error {
+	if strings.HasPrefix(strings.TrimSpace(filePath), "pbs://") {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return m.setPBSBackupProtected(ctx, filePath, protected, actor)
+	}
 	clean, err := m.validateBackupFilePath(filePath)
 	if err != nil {
 		return err
@@ -766,6 +1080,11 @@ func (m *Manager) SetBackupProtected(filePath string, protected bool, actor stri
 
 // SetBackupNotes updates or clears the <file>.notes sidecar file.
 func (m *Manager) SetBackupNotes(filePath, notes, actor string) error {
+	if strings.HasPrefix(strings.TrimSpace(filePath), "pbs://") {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return m.setPBSBackupNotes(ctx, filePath, notes, actor)
+	}
 	clean, err := m.validateBackupFilePath(filePath)
 	if err != nil {
 		return err
@@ -787,8 +1106,67 @@ func (m *Manager) SetBackupNotes(filePath, notes, actor string) error {
 	return nil
 }
 
+// StartDeleteVMBackupOperation enqueues an asynchronous deletion task for a VM backup archive or PBS snapshot.
+func (m *Manager) StartDeleteVMBackupOperation(filePath, actor string) (*VMOperation, error) {
+	raw := strings.TrimSpace(filePath)
+	if raw == "" {
+		return nil, errors.New("file_path is required")
+	}
+	targetKey := raw
+	storageID := ""
+	vmUUID := ""
+	displayName := filepath.Base(raw)
+
+	if strings.HasPrefix(raw, "pbs://") {
+		ref, err := parsePBSBackupURI(raw)
+		if err != nil {
+			return nil, err
+		}
+		storageID = ref.DatastoreID
+		displayName = ref.SnapRef
+		m.mu.RLock()
+		if matched := m.matchPBSVMByBackupIDLocked(ref.BackupID); matched != nil {
+			vmUUID = matched.UUID
+		}
+		m.mu.RUnlock()
+	} else {
+		clean, err := m.validateBackupFilePath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(clean); err != nil {
+			return nil, fmt.Errorf("backup file not found: %w", err)
+		}
+		if isBackupProtectedFile(clean) {
+			return nil, fmt.Errorf("backup %q is protected; remove protection before deleting", filepath.Base(clean))
+		}
+		targetKey = clean
+		displayName = filepath.Base(clean)
+		m.mu.RLock()
+		if ds, _ := m.findDatastoreForAbsPathLocked(clean); ds != nil {
+			storageID = ds.ID
+		}
+		vmUUID, _, _, _ = m.resolveBackupVMIdentityLocked(clean, displayName)
+		m.mu.RUnlock()
+	}
+
+	title := fmt.Sprintf("Delete backup %s", displayName)
+	return m.enqueueTrackedOperation("backup_delete", title, "delete", storageID, "backup", targetKey, "", vmUUID, displayName, actor, false, false, func(opID string, _ context.Context) (string, error) {
+		m.updateOperation(opID, fmt.Sprintf("Deleting backup %s", displayName), 30, -1, -1, -1, -1, targetKey)
+		if err := m.DeleteVMBackup(targetKey, actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Deleted %s", displayName), nil
+	})
+}
+
 // DeleteVMBackup removes a backup archive unless its .protected lock is active.
 func (m *Manager) DeleteVMBackup(filePath, actor string) error {
+	if strings.HasPrefix(strings.TrimSpace(filePath), "pbs://") {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		return m.deletePBSBackup(ctx, filePath, actor)
+	}
 	clean, err := m.validateBackupFilePath(filePath)
 	if err != nil {
 		return err
@@ -813,6 +1191,47 @@ func (m *Manager) DeleteVMBackup(filePath, actor string) error {
 
 // StartVMRestoreOperation runs a VMA restore asynchronously in the unified operation queue.
 func (m *Manager) StartVMRestoreOperation(filePath, targetVMUUID, storageID string, startAfter bool, actor string) (*VMOperation, error) {
+	return m.StartVMRestoreOperationWithName(filePath, targetVMUUID, storageID, "", startAfter, actor)
+}
+
+// StartVMRestoreOperationWithName launches an asynchronous VM restore operation with an optional VM name override.
+func (m *Manager) StartVMRestoreOperationWithName(filePath, targetVMUUID, storageID, nameOverride string, startAfter bool, actor string) (*VMOperation, error) {
+	if strings.HasPrefix(strings.TrimSpace(filePath), "pbs://") {
+		ref, err := parsePBSBackupURI(filePath)
+		if err != nil {
+			return nil, err
+		}
+		targetVMUUID = strings.ToLower(strings.TrimSpace(targetVMUUID))
+		if targetVMUUID != "" {
+			if err := m.checkVMEditAllowed(targetVMUUID); err != nil {
+				return nil, err
+			}
+			m.runMu.RLock()
+			rs := m.running[targetVMUUID]
+			m.runMu.RUnlock()
+			if rs != nil && (rs.Status == "running" || rs.Status == "paused" || rs.Status == "starting") {
+				return nil, errors.New("stop the virtual machine before restoring over it")
+			}
+		}
+		vmName := strings.TrimSpace(nameOverride)
+		if vmName == "" {
+			vmName = m.vmNameForUUID(targetVMUUID)
+		}
+		if vmName == "" {
+			vmName = "pbs-vm-" + ref.BackupID
+		}
+		op, bgCtx := m.startOperationWithTarget("vm_restore", fmt.Sprintf("Restore PBS %s/%s", ref.BackupType, ref.BackupID), "restore", storageID, "vm", targetVMUUID, storageID, targetVMUUID, vmName, actor, false)
+		go func() {
+			cfg, rerr := m.restorePBSBackupInternal(bgCtx, op.ID, filePath, targetVMUUID, storageID, nameOverride, startAfter, actor)
+			if rerr != nil {
+				m.finishOperation(op.ID, "failed", "", rerr.Error())
+				return
+			}
+			m.updateOperation(op.ID, "Completed", 100, 0, 0, 0, 0, fmt.Sprintf("Restored VM %q from PBS", cfg.Name))
+			m.finishOperation(op.ID, "completed", fmt.Sprintf("Restored VM %q from PBS", cfg.Name), "")
+		}()
+		return op, nil
+	}
 	clean, err := m.validateBackupFilePath(filePath)
 	if err != nil {
 		return nil, err
@@ -829,15 +1248,21 @@ func (m *Manager) StartVMRestoreOperation(filePath, targetVMUUID, storageID stri
 			return nil, errors.New("stop the virtual machine before restoring over it")
 		}
 	}
-	vmName := m.vmNameForUUID(targetVMUUID)
+	vmName := strings.TrimSpace(nameOverride)
+	if vmName == "" {
+		vmName = m.vmNameForUUID(targetVMUUID)
+	}
 	if vmName == "" {
 		if insp, ierr := InspectVMA(clean); ierr == nil && insp.ParsedVM != nil && insp.ParsedVM.Name != "" {
 			vmName = insp.ParsedVM.Name
 		}
 	}
+	if vmName == "" {
+		vmName = deriveBackupVMNameFallback(clean)
+	}
 	op, bgCtx := m.startOperationWithTarget("vm_restore", fmt.Sprintf("Restore %s", filepath.Base(clean)), "restore", storageID, "vm", targetVMUUID, storageID, targetVMUUID, vmName, actor, false)
 	go func() {
-		cfg, rerr := m.restoreVMBackupInternal(bgCtx, op.ID, clean, targetVMUUID, storageID, startAfter, actor)
+		cfg, rerr := m.restoreVMBackupInternal(bgCtx, op.ID, clean, targetVMUUID, storageID, nameOverride, startAfter, actor)
 		if rerr != nil {
 			m.finishOperation(op.ID, "failed", "", rerr.Error())
 			return
@@ -850,14 +1275,22 @@ func (m *Manager) StartVMRestoreOperation(filePath, targetVMUUID, storageID stri
 
 // RestoreVMBackup restores a .vma/.vma.zst/.vma.gz archive into targetVMUUID (or a newly generated UUID) on storageID.
 func (m *Manager) RestoreVMBackup(ctx context.Context, filePath, targetVMUUID, storageID string, startAfter bool, actor string) (*VMConfig, error) {
+	return m.RestoreVMBackupWithName(ctx, filePath, targetVMUUID, storageID, "", startAfter, actor)
+}
+
+// RestoreVMBackupWithName restores a VMA archive or PBS snapshot with an optional explicit VM name override.
+func (m *Manager) RestoreVMBackupWithName(ctx context.Context, filePath, targetVMUUID, storageID, nameOverride string, startAfter bool, actor string) (*VMConfig, error) {
+	if strings.HasPrefix(strings.TrimSpace(filePath), "pbs://") {
+		return m.restorePBSBackupInternal(ctx, "", filePath, targetVMUUID, storageID, nameOverride, startAfter, actor)
+	}
 	clean, err := m.validateBackupFilePath(filePath)
 	if err != nil {
 		return nil, err
 	}
-	return m.restoreVMBackupInternal(ctx, "", clean, targetVMUUID, storageID, startAfter, actor)
+	return m.restoreVMBackupInternal(ctx, "", clean, targetVMUUID, storageID, nameOverride, startAfter, actor)
 }
 
-func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targetVMUUID, storageID string, startAfter bool, actor string) (*VMConfig, error) {
+func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targetVMUUID, storageID, nameOverride string, startAfter bool, actor string) (*VMConfig, error) {
 	targetVMUUID = strings.ToLower(strings.TrimSpace(targetVMUUID))
 	updateProg := func(phase string, pct float64, line string) {
 		if opID != "" {
@@ -919,14 +1352,18 @@ func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targ
 		baseCfg = *inspRes.ParsedVM
 	} else {
 		baseCfg = VMConfig{
-			Name: "restored-vm",
 			Hardware: VMHardware{
 				Sockets: 1, Cores: 2, CPUType: "host", MemoryMB: 2048,
 				BIOS: "ovmf", Machine: "q35", Display: VMDisplay{Type: "std", VRAMMB: 16}, SCSIHW: "virtio-scsi-single",
 			},
 		}
 	}
-	if baseCfg.Name == "" {
+	if ov := strings.TrimSpace(nameOverride); ov != "" {
+		baseCfg.Name = ov
+	} else if strings.TrimSpace(baseCfg.Name) == "" || strings.EqualFold(strings.TrimSpace(baseCfg.Name), "restored-vm") {
+		baseCfg.Name = deriveBackupVMNameFallback(clean)
+	}
+	if strings.TrimSpace(baseCfg.Name) == "" {
 		baseCfg.Name = "restored-vm"
 	}
 	if baseCfg.Hardware.Display.Type == "" {
@@ -989,7 +1426,7 @@ func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targ
 			cp.Options.SMBIOS.UUID = cp.UUID
 		}
 		targetCfg = &cp
-		m.mu.Unlock()
+		m.mu.RUnlock()
 	}
 
 	m.mu.RLock()
@@ -1012,8 +1449,24 @@ func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targ
 		return nil, err
 	}
 
-	tmpDir, err := os.MkdirTemp("", "puqnas-restore-*")
-	if err != nil {
+	tmpStageBase := ""
+	if dsPath := func() string {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		if ds := m.datastores[targetCfg.StorageID]; ds != nil && ds.Path != "" {
+			return ds.Path
+		}
+		return ""
+	}(); dsPath != "" {
+		tmpStageBase = filepath.Join(filepath.Clean(dsPath), "@puq-temp")
+		if os.MkdirAll(tmpStageBase, 0o750) != nil {
+			tmpStageBase = filepath.Clean(dsPath)
+		}
+	} else {
+		tmpStageBase = vmDir
+	}
+	tmpDir := filepath.Join(tmpStageBase, ".puq-restore-tmp-"+newShortID("rst"))
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		if createdNewVM {
 			_ = m.DeleteVM(targetCfg.UUID, true, actor)
 		}
@@ -1092,7 +1545,7 @@ func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targ
 		dstPath := filepath.Join(vmDir, "disks", fileName)
 		diskSpec.VolumeRef = rel
 		diskSpec.CustomPath = ""
-		_ = os.MkdirAll(filepath.Dir(dstPath), 0o755)
+		_ = os.MkdirAll(filepath.Dir(dstPath), 0o750)
 		pct := 55.0 + (float64(i)/float64(max(1, totalDisks)))*35.0
 		updateProg(fmt.Sprintf("Restoring disk %s (%d/%d)", diskSpec.ID, i+1, totalDisks), pct, fileName)
 		if out, cerr := exec.CommandContext(ctx, "qemu-img", "convert", "-f", "raw", "-O", diskSpec.Format, src.rawPath, dstPath).CombinedOutput(); cerr != nil {
@@ -1143,6 +1596,7 @@ func (m *Manager) restoreVMBackupInternal(ctx context.Context, opID, clean, targ
 		_ = m.StartVM(ctx, outCfg.UUID, actor)
 	}
 	m.appendLog("Information", actor, outCfg.UUID, fmt.Sprintf("Restored VM %q from %s.", outCfg.Name, filepath.Base(clean)))
+	go m.publishTaskEvent("vms.changed", map[string]any{"reason": "vm_restored", "vm_uuid": outCfg.UUID})
 	return outCfg, nil
 }
 
@@ -1191,4 +1645,294 @@ func (m *Manager) GetJob(id string) (VMJob, bool) {
 		return VMJob{}, false
 	}
 	return *j, true
+}
+
+func checkPathFreeSpace(dirPath string, requiredBytes uint64) error {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dirPath, &st); err != nil || st.Bsize <= 0 {
+		return nil
+	}
+	avail := st.Bavail * uint64(st.Bsize)
+	reserve := requiredBytes / 10
+	const minReserve = 64 << 20
+	if reserve < minReserve {
+		reserve = minReserve
+	}
+	needed := requiredBytes + reserve
+	if avail < needed {
+		return fmt.Errorf("ENOSPC_PREFLIGHT: insufficient free space on %s (need %d bytes, available %d bytes)", dirPath, needed, avail)
+	}
+	return nil
+}
+
+func (m *Manager) prepareBackupStageDir(cleanTargetDir, vmDir, dsPath string) (string, func(), error) {
+	candidates := []string{}
+	if strings.TrimSpace(dsPath) != "" {
+		candidates = append(candidates, filepath.Join(filepath.Clean(dsPath), "@puq-temp"))
+	}
+	// Derive datastore root from vmDir (<dsRoot>/vms/<uuid>) if dsPath was empty.
+	if vmDir != "" {
+		parent := filepath.Dir(filepath.Clean(vmDir))
+		if filepath.Base(parent) == "vms" {
+			candidates = append(candidates, filepath.Join(filepath.Dir(parent), "@puq-temp"))
+		}
+	}
+	candidates = append(candidates, filepath.Join(cleanTargetDir, ".puq-bkp-stage"))
+
+	for _, base := range candidates {
+		if err := os.MkdirAll(base, 0o750); err == nil {
+			stageDir := filepath.Join(base, "vmbkp-"+newShortID("s"))
+			if err := os.MkdirAll(stageDir, 0o750); err == nil {
+				return stageDir, func() { _ = os.RemoveAll(stageDir) }, nil
+			}
+		}
+	}
+	return "", func() {}, fmt.Errorf("unable to create backup staging directory outside VM folder")
+}
+
+func deriveBackupVMNameFallback(archivePath string) string {
+	if notesData, err := os.ReadFile(archivePath + ".notes"); err == nil {
+		for _, line := range strings.Split(string(notesData), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				if len(trimmed) > 48 {
+					trimmed = trimmed[:48]
+				}
+				return trimmed
+			}
+		}
+	}
+	base := filepath.Base(archivePath)
+	for _, suf := range []string{".vma.zst", ".vma.gz", ".vma.lzo", ".vma"} {
+		if strings.HasSuffix(strings.ToLower(base), suf) {
+			base = base[:len(base)-len(suf)]
+			break
+		}
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return "restored-vm"
+	}
+	return base
+}
+
+// ResetVMLock clears a stuck transient lock on vmUUID when no active queued/running operation targets it.
+func (m *Manager) ResetVMLock(vmUUID, actor string) (*VMConfig, error) {
+	vmUUID = strings.ToLower(strings.TrimSpace(vmUUID))
+	m.opMu.RLock()
+	for _, op := range m.operations {
+		if op == nil {
+			continue
+		}
+		if (op.Status == "running" || op.Status == "queued") && (op.VMUUID == vmUUID || op.TargetID == vmUUID) {
+			m.opMu.RUnlock()
+			return nil, fmt.Errorf("%w: active operation %s (%s) is still running", ErrOperationConflict, op.ID, op.Kind)
+		}
+	}
+	m.opMu.RUnlock()
+
+	m.mu.Lock()
+	cfg, ok := m.vms[vmUUID]
+	if !ok || cfg == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("VM %q not found", vmUUID)
+	}
+	prev := cfg.Lock
+	vmName := cfg.Name
+	cfg.Lock = ""
+	cfg.Generation++
+	cfg.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	vmDir, dirErr := m.resolveVMDirLocked(cfg)
+	vmsCopy := cloneVMsMap(m.vms)
+	cp := *cfg
+	m.mu.Unlock()
+
+	if dirErr == nil && vmDir != "" {
+		_ = m.store.WriteFolderVMConfig(vmDir, &cp)
+	}
+	_ = m.store.SaveVMs(vmsCopy)
+	m.appendLog("Warning", actor, vmUUID, fmt.Sprintf("Cleared stuck VM lock %q on %q.", prev, vmName))
+	return &cp, nil
+}
+
+// VMStorageCleanupEntry describes an orphaned temporary file/directory safe to remove.
+type VMStorageCleanupEntry struct {
+	Path      string `json:"path"`
+	SizeBytes uint64 `json:"size_bytes"`
+	Kind      string `json:"kind"`
+}
+
+// VMStorageCleanupReport summarizes datastore usage categories and orphaned backup temp files.
+type VMStorageCleanupReport struct {
+	Orphans          []VMStorageCleanupEntry `json:"orphans"`
+	TotalOrphanBytes uint64                  `json:"total_orphan_bytes"`
+	RemovedCount     int                     `json:"removed_count"`
+	FreedBytes       uint64                  `json:"freed_bytes"`
+	Categories       map[string]uint64       `json:"categories"`
+}
+
+// PreviewStorageCleanup scans VM datastores for orphaned backup temp files without deleting them.
+func (m *Manager) PreviewStorageCleanup() VMStorageCleanupReport {
+	return m.scanStorageCleanup(false)
+}
+
+// RunStorageCleanup removes orphaned backup temp files when no backup/restore operation is active.
+func (m *Manager) RunStorageCleanup(actor string) (VMStorageCleanupReport, error) {
+	m.opMu.RLock()
+	for _, op := range m.operations {
+		if op != nil && (op.Status == "running" || op.Status == "queued") &&
+			(op.Kind == "vm_backup" || op.Kind == "vm_restore" || op.Kind == "backup_job") {
+			m.opMu.RUnlock()
+			return VMStorageCleanupReport{}, fmt.Errorf("%w: backup/restore operation %s is currently active", ErrOperationConflict, op.ID)
+		}
+	}
+	m.opMu.RUnlock()
+	rep := m.scanStorageCleanup(true)
+	if rep.RemovedCount > 0 {
+		m.appendLog("Information", actor, "", fmt.Sprintf("Cleaned up %d orphaned backup cache entries (%d bytes).", rep.RemovedCount, rep.FreedBytes))
+	}
+	return rep, nil
+}
+
+func (m *Manager) scanStorageCleanup(deleteOrphans bool) VMStorageCleanupReport {
+	rep := VMStorageCleanupReport{
+		Orphans: []VMStorageCleanupEntry{},
+		Categories: map[string]uint64{
+			"vms":     0,
+			"backups": 0,
+			"isos":    0,
+			"temp":    0,
+		},
+	}
+	m.mu.RLock()
+	var roots []string
+	seen := map[string]bool{}
+	for _, ds := range m.datastores {
+		if ds != nil && ds.Enabled && strings.TrimSpace(ds.Path) != "" && !seen[ds.Path] {
+			seen[ds.Path] = true
+			roots = append(roots, filepath.Clean(ds.Path))
+		}
+	}
+	m.mu.RUnlock()
+
+	isOrphanName := func(name string) bool {
+		return strings.HasPrefix(name, ".backup-tmp-") ||
+			strings.HasPrefix(name, ".puq-bkp-raw-") ||
+			strings.HasPrefix(name, ".puq-bkp-stage") ||
+			strings.HasPrefix(name, ".puq-restore-tmp-") ||
+			strings.HasPrefix(name, "vmbkp-") ||
+			strings.HasSuffix(name, ".part") ||
+			strings.HasSuffix(name, ".tmp")
+	}
+
+	dirSize := func(p string) uint64 {
+		var sum uint64
+		_ = filepath.WalkDir(p, func(_ string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if info, ierr := d.Info(); ierr == nil {
+				sum += uint64(info.Size())
+			}
+			return nil
+		})
+		return sum
+	}
+
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			name := d.Name()
+			rel, _ := filepath.Rel(root, p)
+			if isOrphanName(name) {
+				var sz uint64
+				if d.IsDir() {
+					sz = dirSize(p)
+				} else if info, ierr := d.Info(); ierr == nil {
+					sz = uint64(info.Size())
+				}
+				rep.Orphans = append(rep.Orphans, VMStorageCleanupEntry{
+					Path:      p,
+					SizeBytes: sz,
+					Kind:      "temp_orphan",
+				})
+				rep.TotalOrphanBytes += sz
+				rep.Categories["temp"] += sz
+				if deleteOrphans {
+					if rerr := os.RemoveAll(p); rerr == nil {
+						rep.RemovedCount++
+						rep.FreedBytes += sz
+					}
+				}
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.IsDir() {
+				if info, ierr := d.Info(); ierr == nil {
+					sz := uint64(info.Size())
+					switch {
+					case strings.HasPrefix(rel, "backups"+string(filepath.Separator)):
+						rep.Categories["backups"] += sz
+					case strings.HasPrefix(rel, "template"+string(filepath.Separator)) || strings.HasSuffix(strings.ToLower(name), ".iso"):
+						rep.Categories["isos"] += sz
+					case strings.HasPrefix(rel, "vms"+string(filepath.Separator)):
+						rep.Categories["vms"] += sz
+					}
+				}
+			}
+			return nil
+		})
+	}
+	return rep
+}
+
+func (m *Manager) reconcileStuckVMLocksAndTempFiles() {
+	type clearedLockMsg struct {
+		uuid string
+		prev string
+		name string
+	}
+	type folderWrite struct {
+		vmDir string
+		cfg   *VMConfig
+	}
+	var cleared []clearedLockMsg
+	var folderWrites []folderWrite
+	m.mu.Lock()
+	anyChanged := false
+	for uuid, cfg := range m.vms {
+		if cfg == nil || cfg.Lock == "" {
+			continue
+		}
+		switch cfg.Lock {
+		case "creating", "restore", "backup", "clone", "migrating", "deleting", "snapshot", "rollback":
+			prev := cfg.Lock
+			cfg.Lock = ""
+			cfg.Generation++
+			if vmDir, err := m.resolveVMDirLocked(cfg); err == nil && vmDir != "" {
+				folderWrites = append(folderWrites, folderWrite{vmDir: vmDir, cfg: cloneVMConfig(cfg)})
+			}
+			anyChanged = true
+			cleared = append(cleared, clearedLockMsg{uuid: uuid, prev: prev, name: cfg.Name})
+		}
+	}
+	var vmsCopy map[string]*VMConfig
+	if anyChanged {
+		vmsCopy = cloneVMsMap(m.vms)
+	}
+	m.mu.Unlock()
+	for _, fw := range folderWrites {
+		_ = m.store.WriteFolderVMConfig(fw.vmDir, fw.cfg)
+	}
+	for _, item := range cleared {
+		m.appendLog("Warning", "SYSTEM", item.uuid, fmt.Sprintf("Cleared stale VM lock %q left on %q after daemon restart.", item.prev, item.name))
+	}
+	if anyChanged {
+		_ = m.store.SaveVMs(vmsCopy)
+	}
+	_ = m.scanStorageCleanup(true)
 }

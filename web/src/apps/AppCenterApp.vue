@@ -31,6 +31,10 @@ import {
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import PuqLoader from '../components/PuqLoader.vue'
+import BaseTaskMonitor from '../components/BaseTaskMonitor.vue'
+import AppConfigModal from '../components/app-center/AppConfigModal.vue'
+import AppPortsModal from '../components/app-center/AppPortsModal.vue'
+import AppLightboxModal from '../components/app-center/AppLightboxModal.vue'
 import { onServerEvent } from '../desktop/useEventStream'
 import type { UserPreferences } from '../desktop/types'
 
@@ -134,6 +138,8 @@ interface InstalledAppView {
   slot_volume_ids?: Record<string, string>
   assigned_ports?: Record<string, AssignedPort>
   assigned_gpus?: string[]
+  has_rollback?: boolean
+  hardware_bindings?: HardwareBindingsView
   permissions?: string[]
   config_schema?: ConfigFieldSpec[]
   config_values?: Record<string, string | number | boolean>
@@ -147,6 +153,9 @@ interface InstalledAppView {
   data_missing?: boolean
   repair_needed?: boolean
   repair_reason?: string
+  storage_broken?: boolean
+  storage_read_only?: boolean
+  storage_error?: string
 }
 
 interface CatalogAppInfo {
@@ -294,6 +303,22 @@ const loading = ref(true)
 const busy = ref(false)
 const busyLabel = ref('Applying app operation...')
 const errorMsg = ref<string | null>(null)
+const busyMap = ref<Record<string, boolean>>({})
+
+function isBusy(key: string): boolean {
+  return Boolean(busyMap.value[key])
+}
+
+async function withBusy<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  busyMap.value = { ...busyMap.value, [key]: true }
+  try {
+    return await fn()
+  } finally {
+    const next = { ...busyMap.value }
+    delete next[key]
+    busyMap.value = next
+  }
+}
 
 const engine = ref<EngineStatus>({ state: 'running' })
 const volumes = ref<VolumeItem[]>([])
@@ -426,7 +451,7 @@ const settingsError = ref<string | null>(null)
 interface AppOperationProgress {
   app_id: string
   app_name?: string
-  operation: 'install' | 'uninstall' | 'repair' | 'update'
+  operation: 'install' | 'uninstall' | 'repair' | 'update' | 'start' | 'stop' | 'restart' | 'move_storage' | 'rollback' | string
   state: 'running' | 'completed' | 'failed' | 'cancelled'
   stage: string
   message: string
@@ -455,6 +480,37 @@ const configError = ref<string | null>(null)
 const screenshotPreviewUrl = ref<string | null>(null)
 const gpusModalApp = ref<InstalledAppView | null>(null)
 const gpusDraft = ref<string[]>([])
+
+interface HardwareBindingsView {
+  display_mode: string
+  connectors?: string[]
+  input_ids?: string[]
+  usb_keys?: string[]
+  audio_sinks?: string[]
+}
+
+interface HardwareInventoryView {
+  displays: Array<{ id: string; card: string; connector: string; status: string; claimed_by?: string }>
+  inputs: Array<{ id: string; path: string; kind: string }>
+  audio: string[]
+  bluetooth: string[]
+  usb: string[]
+}
+
+const hardwareModalApp = ref<InstalledAppView | null>(null)
+const hardwareInventory = ref<HardwareInventoryView | null>(null)
+const hardwareLoading = ref(false)
+const hardwareDraft = ref<HardwareBindingsView>({
+  display_mode: 'none',
+  connectors: [],
+  input_ids: [],
+  usb_keys: [],
+  audio_sinks: [],
+})
+
+const moveStorageModalApp = ref<InstalledAppView | null>(null)
+const moveSlotId = ref('')
+const moveTargetVolumeId = ref('')
 
 interface AppGPUTargetItem {
   cdi_device: string
@@ -727,6 +783,7 @@ async function loadAll(quiet = false) {
       reqs.push(fetch('/api/v1/apps/settings', { cache: 'no-store' }))
       reqs.push(fetch('/api/v1/apps/images', { cache: 'no-store' }))
       reqs.push(fetch('/api/v1/apps/gpus', { cache: 'no-store' }))
+      reqs.push(fetch('/api/v1/apps/operations', { cache: 'no-store' }))
     }
     const results = await Promise.all(reqs)
     if (results[0].ok) {
@@ -767,6 +824,16 @@ async function loadAll(quiet = false) {
     if (props.isAdmin && results[5]?.ok) {
       const data = (await results[5].json()) as { gpus?: AppGPUTargetItem[] }
       availableGPUs.value = data.gpus || []
+    }
+    if (props.isAdmin && results[6]?.ok) {
+      const data = (await results[6].json()) as { operations?: AppOperationProgress[] }
+      const nextOps = { ...opProgressByApp.value }
+      for (const op of data.operations || []) {
+        if (op.state === 'running') {
+          nextOps[op.app_id] = op
+        }
+      }
+      opProgressByApp.value = nextOps
     }
     emit('apps-updated')
   } catch (err) {
@@ -952,12 +1019,8 @@ function startOperationPoll(appId: string): () => void {
     }
   }
   void poll()
-  const timer = window.setInterval(() => {
-    void poll()
-  }, 450)
   return () => {
     stopped = true
-    window.clearInterval(timer)
   }
 }
 
@@ -1083,19 +1146,26 @@ async function submitInstallWizard() {
     } else {
       const ctrl = new AbortController()
       activeInstallAbort.value = ctrl
-      const res = await fetch('/api/v1/apps/install', {
+      const res = await fetch('/api/v1/apps/install?async=1', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ catalog_id: appId, ...options }),
         signal: ctrl.signal,
       })
-      const data = (await res.json().catch(() => ({}))) as { error?: string; cancelled?: boolean }
+      const data = (await res.json().catch(() => ({}))) as { error?: string; cancelled?: boolean; job_id?: string }
       if (data.cancelled || cancellingAppIds.value.includes(appId)) {
         wizardStep.value = 'confirm'
         wizardNotice.value = 'Installation cancelled.'
         return
       }
       if (!res.ok) throw new Error(data.error || `Install HTTP ${res.status}`)
+      if (res.status === 202) {
+        // Accepted into background Task Queue: instant-close wizard and track inline.
+        wizardOpen.value = false
+        installingAppId.value = null
+        activeInstallAbort.value = null
+        return
+      }
     }
     wizardOpen.value = false
     await loadAll(true)
@@ -1144,37 +1214,60 @@ async function cancelAppOperation(appId: string) {
 }
 
 async function appAction(appId: string, action: 'start' | 'stop' | 'restart' | 'repair') {
-  busy.value = true
-  busyLabel.value =
-    action === 'start'
-      ? 'Starting application...'
-      : action === 'stop'
-        ? 'Stopping application...'
-        : action === 'repair'
-          ? 'Repairing and reinstalling application...'
-          : 'Restarting application...'
   errorMsg.value = null
   detailMenuOpen.value = false
-  let stopPoll: (() => void) | null = null
+  opProgressByApp.value = {
+    ...opProgressByApp.value,
+    [appId]: {
+      app_id: appId,
+      operation: action,
+      state: 'running',
+      stage: action,
+      message: `${action.charAt(0).toUpperCase() + action.slice(1)}ing application...`,
+      percent: 15,
+      step_index: 1,
+      step_total: 4,
+      updated_at: new Date().toISOString(),
+    },
+  }
+  const stopPoll = startOperationPoll(appId)
   if (action === 'repair') {
     repairingAppId.value = appId
-    stopPoll = startOperationPoll(appId)
   }
   try {
-    const res = await fetch(`/api/v1/apps/${encodeURIComponent(appId)}/${action}`, {
+    const res = await fetch(`/api/v1/apps/${encodeURIComponent(appId)}/${action}?async=1`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     })
     const data = (await res.json()) as { error?: string }
     if (!res.ok) throw new Error(data.error || `Action HTTP ${res.status}`)
+    if (res.status === 202) {
+      // Wait for operation poll to finish & refresh.
+      const waitDone = setInterval(() => {
+        const cur = opProgressByApp.value[appId]
+        if (!cur || cur.state !== 'running') {
+          clearInterval(waitDone)
+          stopPoll()
+          repairingAppId.value = null
+          if (cur?.state === 'failed' && cur.error) {
+            errorMsg.value = cur.error
+          }
+          void loadAll(true)
+        }
+      }, 600)
+      return
+    }
+    stopPoll()
+    repairingAppId.value = null
     await loadAll(true)
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : `Failed to ${action} app`
-  } finally {
-    if (stopPoll) stopPoll()
+    stopPoll()
     repairingAppId.value = null
-    busy.value = false
+    const nextOps = { ...opProgressByApp.value }
+    delete nextOps[appId]
+    opProgressByApp.value = nextOps
+    errorMsg.value = err instanceof Error ? err.message : `Failed to ${action} app`
   }
 }
 
@@ -1210,13 +1303,35 @@ async function confirmUninstall() {
   }
   const stopPoll = startOperationPoll(targetId)
   try {
-    const q = uninstallDeleteData.value ? '?delete_data=true' : '?delete_data=false'
+    const q = uninstallDeleteData.value ? '?delete_data=true&async=1' : '?delete_data=false&async=1'
     const res = await fetch(`/api/v1/apps/${encodeURIComponent(targetId)}${q}`, {
       method: 'DELETE',
     })
     if (!res.ok && res.status !== 404) {
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       throw new Error(data.error || `Uninstall HTTP ${res.status}`)
+    }
+    if (res.status === 202) {
+      uninstallTarget.value = null
+      uninstallDeleteData.value = false
+      uninstalling.value = false
+      const waitDone = setInterval(() => {
+        const cur = opProgressByApp.value[targetId]
+        if (!cur || cur.state !== 'running') {
+          clearInterval(waitDone)
+          stopPoll()
+          if (cur?.state === 'failed' && cur.error) {
+            errorMsg.value = cur.error
+          } else {
+            installedApps.value = installedApps.value.filter((a) => a.id !== targetId)
+            if (detailAppId.value === targetId) {
+              navigateTo('installed', null)
+            }
+          }
+          void loadAll(true)
+        }
+      }, 600)
+      return
     }
     installedApps.value = installedApps.value.filter((a) => a.id !== targetId)
     const nextOps = { ...opProgressByApp.value }
@@ -1265,6 +1380,125 @@ async function saveGPUsModal() {
     errorMsg.value = err instanceof Error ? err.message : 'Failed to update GPU assignment'
   } finally {
     busy.value = false
+  }
+}
+
+async function openHardwareModal(app: InstalledAppView) {
+  detailMenuOpen.value = false
+  hardwareModalApp.value = app
+  hardwareDraft.value = {
+    display_mode: app.hardware_bindings?.display_mode || 'none',
+    connectors: [...(app.hardware_bindings?.connectors || [])],
+    input_ids: [...(app.hardware_bindings?.input_ids || [])],
+    usb_keys: [...(app.hardware_bindings?.usb_keys || [])],
+    audio_sinks: [...(app.hardware_bindings?.audio_sinks || [])],
+  }
+  hardwareLoading.value = true
+  try {
+    const res = await fetch('/api/v1/apps/hardware/inventory', { cache: 'no-store' })
+    if (res.ok) {
+      hardwareInventory.value = (await res.json()) as HardwareInventoryView
+    }
+  } catch {
+    // non-fatal
+  } finally {
+    hardwareLoading.value = false
+  }
+}
+
+async function saveHardwareModal() {
+  if (!hardwareModalApp.value) return
+  busy.value = true
+  busyLabel.value = 'Applying PUQ Seat Broker hardware bindings...'
+  errorMsg.value = null
+  try {
+    const res = await fetch(`/api/v1/apps/${encodeURIComponent(hardwareModalApp.value.id)}/hardware`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(hardwareDraft.value),
+    })
+    const data = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(data.error || `Hardware bindings HTTP ${res.status}`)
+    hardwareModalApp.value = null
+    await loadAll(true)
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Failed to update hardware bindings'
+  } finally {
+    busy.value = false
+  }
+}
+
+function openMoveStorageModal(app: InstalledAppView) {
+  detailMenuOpen.value = false
+  moveStorageModalApp.value = app
+  const firstSlot = app.storage_slots?.[0]?.id || ''
+  moveSlotId.value = firstSlot
+  const curVol = (firstSlot && app.slot_volume_ids?.[firstSlot]) || ''
+  moveTargetVolumeId.value = volumes.value.find((v) => v.volume_id !== curVol)?.volume_id || volumes.value[0]?.volume_id || ''
+}
+
+async function saveMoveStorageModal() {
+  if (!moveStorageModalApp.value || !moveSlotId.value || !moveTargetVolumeId.value) return
+  const appId = moveStorageModalApp.value.id
+  errorMsg.value = null
+  const stopPoll = startOperationPoll(appId)
+  try {
+    const res = await fetch(`/api/v1/apps/${encodeURIComponent(appId)}/move-storage?async=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slot_id: moveSlotId.value,
+        target_volume_id: moveTargetVolumeId.value,
+      }),
+    })
+    const data = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(data.error || `Move storage HTTP ${res.status}`)
+    moveStorageModalApp.value = null
+    if (res.status === 202) {
+      const waitDone = setInterval(() => {
+        const cur = opProgressByApp.value[appId]
+        if (!cur || cur.state !== 'running') {
+          clearInterval(waitDone)
+          stopPoll()
+          void loadAll(true)
+        }
+      }, 600)
+      return
+    }
+    stopPoll()
+    await loadAll(true)
+  } catch (err) {
+    stopPoll()
+    errorMsg.value = err instanceof Error ? err.message : 'Failed to move storage slot'
+  }
+}
+
+async function rollbackAppUpdate(app: InstalledAppView) {
+  detailMenuOpen.value = false
+  errorMsg.value = null
+  const stopPoll = startOperationPoll(app.id)
+  try {
+    const res = await fetch(`/api/v1/apps/${encodeURIComponent(app.id)}/rollback?async=1`, {
+      method: 'POST',
+    })
+    const data = (await res.json()) as { error?: string }
+    if (!res.ok) throw new Error(data.error || `Rollback HTTP ${res.status}`)
+    if (res.status === 202) {
+      const waitDone = setInterval(() => {
+        const cur = opProgressByApp.value[app.id]
+        if (!cur || cur.state !== 'running') {
+          clearInterval(waitDone)
+          stopPoll()
+          void loadAll(true)
+        }
+      }, 600)
+      return
+    }
+    stopPoll()
+    await loadAll(true)
+  } catch (err) {
+    stopPoll()
+    errorMsg.value = err instanceof Error ? err.message : 'Failed to roll back update'
   }
 }
 
@@ -1625,23 +1859,26 @@ function saveSourceEditor() {
 
 async function saveSettingsDialog() {
   settingsError.value = null
-  busy.value = true
-  busyLabel.value = 'Saving settings...'
-  try {
-    const res = await fetch('/api/v1/apps/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(draftSettings.value),
-    })
-    const data = (await res.json()) as { error?: string } & AppCenterSettings
-    if (!res.ok) throw new Error(data.error || `Settings HTTP ${res.status}`)
-    showSettingsModal.value = false
-    await loadAll(false)
-  } catch (err) {
-    settingsError.value = err instanceof Error ? err.message : 'Failed to save settings'
-  } finally {
-    busy.value = false
-  }
+  await withBusy('save-settings', async () => {
+    busy.value = true
+    busyLabel.value = 'Saving settings...'
+    try {
+      const res = await fetch('/api/v1/apps/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draftSettings.value),
+      })
+      const data = (await res.json()) as { error?: string } & AppCenterSettings
+      if (!res.ok) throw new Error(data.error || `Settings HTTP ${res.status}`)
+      showSettingsModal.value = false
+      pushSuccess('App Center settings saved.', 'App Center')
+      await loadAll(false)
+    } catch (err) {
+      settingsError.value = err instanceof Error ? err.message : 'Failed to save settings'
+    } finally {
+      busy.value = false
+    }
+  })
 }
 
 function closeMenusOnOutsideClick() {
@@ -1780,99 +2017,106 @@ async function loadImagesAndSchedule() {
 }
 
 async function deleteAppImage(img: AppImageView) {
-  busy.value = true
-  busyLabel.value = `Deleting image ${img.short_id}...`
-  errorMsg.value = null
-  pruneNotice.value = null
-  try {
-    const res = await fetch(`/api/v1/apps/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
-    const data = (await res.json()) as { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    pruneNotice.value = `Deleted unused image ${img.repo_tags[0] || img.short_id}.`
-    await loadImagesAndSchedule()
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : 'Failed to delete image'
-  } finally {
-    busy.value = false
-  }
+  await withBusy(`delete-img-${img.id}`, async () => {
+    busy.value = true
+    busyLabel.value = `Deleting image ${img.short_id}...`
+    errorMsg.value = null
+    pruneNotice.value = null
+    try {
+      const res = await fetch(`/api/v1/apps/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
+      const data = (await res.json()) as { error?: string }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pruneNotice.value = `Deleted unused image ${img.repo_tags[0] || img.short_id}.`
+      await loadImagesAndSchedule()
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Failed to delete image'
+    } finally {
+      busy.value = false
+    }
+  })
 }
 
 async function pruneUnusedAppImages() {
-  busy.value = true
-  busyLabel.value = 'Pruning unused PUQ App container images...'
-  errorMsg.value = null
-  pruneNotice.value = null
-  try {
-    const res = await fetch('/api/v1/apps/images/prune', { method: 'POST' })
-    const data = (await res.json()) as { removed_count?: number; reclaimed_bytes?: number; error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    pruneNotice.value = `Pruned ${data.removed_count ?? 0} unused PUQ App image(s), reclaimed ${fmtBytes(data.reclaimed_bytes)}.`
-    await loadImagesAndSchedule()
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : 'Failed to prune images'
-  } finally {
-    busy.value = false
-  }
+  await withBusy('prune-images', async () => {
+    busy.value = true
+    busyLabel.value = 'Pruning unused PUQ App container images...'
+    errorMsg.value = null
+    pruneNotice.value = null
+    try {
+      const res = await fetch('/api/v1/apps/images/prune', { method: 'POST' })
+      const data = (await res.json()) as { removed_count?: number; reclaimed_bytes?: number; error?: string }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pruneNotice.value = `Pruned ${data.removed_count ?? 0} unused PUQ App image(s), reclaimed ${fmtBytes(data.reclaimed_bytes)}.`
+      await loadImagesAndSchedule()
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Failed to prune images'
+    } finally {
+      busy.value = false
+    }
+  })
 }
 
 async function savePruneSchedule() {
   if (!pruneTask.value) return
-  busy.value = true
-  busyLabel.value = 'Saving image cleanup schedule...'
-  errorMsg.value = null
-  pruneNotice.value = null
-  try {
-    const payload = {
-      ...pruneTask.value,
-      enabled: pruneTaskDraft.value.enabled,
-      schedule: {
-        frequency: pruneTaskDraft.value.frequency,
-        weekdays: pruneTaskDraft.value.frequency === 'weekly' ? [pruneTaskDraft.value.weekday] : [],
-        day_of_month: pruneTaskDraft.value.frequency === 'monthly' ? pruneTaskDraft.value.day_of_month : 1,
-        start_time: pruneTaskDraft.value.start_time || '03:30',
-      },
+  await withBusy('save-prune-schedule', async () => {
+    busy.value = true
+    busyLabel.value = 'Saving image cleanup schedule...'
+    errorMsg.value = null
+    pruneNotice.value = null
+    try {
+      const payload = {
+        ...pruneTask.value,
+        enabled: pruneTaskDraft.value.enabled,
+        schedule: {
+          frequency: pruneTaskDraft.value.frequency,
+          weekdays: pruneTaskDraft.value.frequency === 'weekly' ? [pruneTaskDraft.value.weekday] : [],
+          day_of_month: pruneTaskDraft.value.frequency === 'monthly' ? pruneTaskDraft.value.day_of_month : 1,
+          start_time: pruneTaskDraft.value.start_time || '03:30',
+        },
+      }
+      const res = await fetch(`/api/v1/jobs/tasks/${encodeURIComponent(pruneTask.value!.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = (await res.json()) as { error?: string }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pruneNotice.value = 'Automatic image cleanup schedule saved.'
+      await loadImagesAndSchedule()
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Failed to save schedule'
+    } finally {
+      busy.value = false
     }
-    const res = await fetch(`/api/v1/jobs/tasks/${encodeURIComponent(pruneTask.value.id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    const data = (await res.json()) as { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    pruneNotice.value = 'Automatic image cleanup schedule saved.'
-    await loadImagesAndSchedule()
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : 'Failed to save schedule'
-  } finally {
-    busy.value = false
-  }
+  })
 }
 
 async function runPruneTaskNow() {
   if (!pruneTask.value) return
-  busy.value = true
-  busyLabel.value = 'Running scheduled image cleanup task...'
-  errorMsg.value = null
-  pruneNotice.value = null
-  try {
-    const res = await fetch(`/api/v1/jobs/tasks/${encodeURIComponent(pruneTask.value.id)}/run`, { method: 'POST' })
-    const data = (await res.json()) as { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    pruneNotice.value = 'Triggered Task Scheduler image cleanup job.'
-    window.setTimeout(() => {
+  await withBusy('run-prune-now', async () => {
+    busy.value = true
+    busyLabel.value = 'Running scheduled image cleanup task...'
+    errorMsg.value = null
+    pruneNotice.value = null
+    try {
+      const res = await fetch(`/api/v1/jobs/tasks/${encodeURIComponent(pruneTask.value!.id)}/run`, { method: 'POST' })
+      const data = (await res.json()) as { error?: string }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pruneNotice.value = 'Triggered Task Scheduler image cleanup job.'
       void loadImagesAndSchedule()
-    }, 1200)
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : 'Failed to trigger cleanup task'
-  } finally {
-    busy.value = false
-  }
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Failed to trigger cleanup task'
+    } finally {
+      busy.value = false
+    }
+  })
 }
 
 function appHostPortURL(hostPort: number): string {
   return `${window.location.protocol}//${window.location.hostname}:${hostPort}/`
 }
 
+const showTaskMonitor = ref(false)
 let unsubAppsProgress: (() => void) | null = null
 let unsubAppsChanged: (() => void) | null = null
 
@@ -1904,7 +2148,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="relative flex h-full flex-col overflow-hidden text-xs" style="background-color: var(--puq-bg-window); color: var(--puq-text);">
-    <WindowLoaderOverlay :loading="(loading && installedApps.length === 0 && catalogApps.length === 0) || busy" :label="busy ? busyLabel : 'Loading App Center...'" />
+    <WindowLoaderOverlay :loading="loading && installedApps.length === 0 && catalogApps.length === 0" label="Loading App Center..." />
 
     <!-- Top Toolbar (ref-189) -->
     <div class="flex items-center gap-2 border-b px-3 py-2 shrink-0" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
@@ -1932,11 +2176,12 @@ onBeforeUnmount(() => {
         <button
           type="button"
           title="Refresh"
-          class="flex h-7 w-7 items-center justify-center rounded border hover:bg-black/5 cursor-pointer"
+          :disabled="loading"
+          class="flex h-7 w-7 items-center justify-center rounded border hover:bg-black/5 cursor-pointer disabled:opacity-60"
           style="border-color: var(--puq-border-strong);"
           @click="loadAll()"
         >
-          <RefreshCw class="h-3.5 w-3.5" />
+          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
         </button>
       </div>
 
@@ -1952,6 +2197,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="isAdmin" class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          class="h-7 rounded border px-3 text-xs font-medium hover:bg-black/5 cursor-pointer"
+          style="border-color: var(--puq-border-strong);"
+          @click="emit('open-system-app', 'system-tasks', 'apps')"
+        >
+          Task Queue
+        </button>
         <button
           type="button"
           class="h-7 rounded border px-3 text-xs font-medium hover:bg-black/5 cursor-pointer"
@@ -2120,6 +2373,9 @@ onBeforeUnmount(() => {
                 </h2>
                 <div class="text-xs font-medium">
                   <span v-if="installingAppId === detailAppId" class="text-[#0077e6]">Installing...</span>
+                  <span v-else-if="detailInstalled?.storage_broken" class="text-rose-500 font-semibold">
+                    {{ detailInstalled.storage_read_only ? 'Storage Read-Only' : 'Storage Broken' }}{{ detailInstalled.storage_error ? ` — ${detailInstalled.storage_error}` : '' }}
+                  </span>
                   <span v-else-if="detailInstalled?.repair_needed" class="text-amber-600">
                     {{ detailInstalled.data_missing ? 'Data Missing (Repair Required)' : 'Needs Repair' }}
                   </span>
@@ -2255,6 +2511,29 @@ onBeforeUnmount(() => {
                           @click="openGPUsModal(detailInstalled)"
                         >
                           Configure GPUs ({{ detailInstalled.assigned_gpus?.length || 0 }})
+                        </button>
+                        <button
+                          type="button"
+                          class="w-full px-3 py-1.5 text-left hover:bg-[#0077e6]/10 cursor-pointer"
+                          @click="openHardwareModal(detailInstalled)"
+                        >
+                          Hardware &amp; Seat Broker
+                        </button>
+                        <button
+                          v-if="detailInstalled.storage_slots?.length"
+                          type="button"
+                          class="w-full px-3 py-1.5 text-left hover:bg-[#0077e6]/10 cursor-pointer"
+                          @click="openMoveStorageModal(detailInstalled)"
+                        >
+                          Move Storage Slot
+                        </button>
+                        <button
+                          v-if="detailInstalled.has_rollback"
+                          type="button"
+                          class="w-full px-3 py-1.5 text-left text-amber-500 hover:bg-amber-500/10 cursor-pointer"
+                          @click="rollbackAppUpdate(detailInstalled)"
+                        >
+                          Rollback Update
                         </button>
                         <div class="my-1 border-t" style="border-color: var(--puq-border);" />
                         <button
@@ -2756,7 +3035,16 @@ onBeforeUnmount(() => {
                       {{ getRepoBadge(app.source_type, app.source).label }}
                     </span>
                   </div>
-                  <div class="flex flex-wrap items-center gap-1.5">
+                  <div v-if="opProgressByApp[app.id]?.state === 'running'" class="space-y-1 pt-0.5">
+                    <div class="flex items-center justify-between gap-2 text-[10px] font-medium text-[#0077e6]">
+                      <span class="truncate">{{ opProgressByApp[app.id].message || opProgressByApp[app.id].operation }}</span>
+                      <span class="font-mono shrink-0">{{ opProgressByApp[app.id].percent }}%</span>
+                    </div>
+                    <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                      <div class="h-full bg-[#0077e6] transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[app.id].percent)}%` }" />
+                    </div>
+                  </div>
+                  <div v-else class="flex flex-wrap items-center gap-1.5">
                     <button
                       v-if="app.repair_needed && isAdmin"
                       type="button"
@@ -2820,12 +3108,13 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  :disabled="imagesOverview.reclaimable_count === 0"
+                  :disabled="imagesOverview.reclaimable_count === 0 || isBusy('prune-images')"
                   class="inline-flex items-center gap-1.5 rounded-lg bg-[#0077e6] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] disabled:opacity-45 cursor-pointer"
                   @click="pruneUnusedAppImages"
                 >
-                  <Trash2 class="h-3.5 w-3.5" />
-                  Prune Unused App Images ({{ imagesOverview.reclaimable_count }})
+                  <PuqLoader v-if="isBusy('prune-images')" variant="spinner" class="h-3.5 w-3.5" />
+                  <Trash2 v-else class="h-3.5 w-3.5" />
+                  {{ isBusy('prune-images') ? 'Pruning...' : `Prune Unused App Images (${imagesOverview.reclaimable_count})` }}
                 </button>
               </div>
             </div>
@@ -2865,11 +3154,13 @@ onBeforeUnmount(() => {
                 <div class="flex items-center gap-2">
                   <button
                     type="button"
-                    class="rounded border px-2.5 py-1 text-[11px] hover:bg-black/5 cursor-pointer"
+                    :disabled="isBusy('run-prune-now')"
+                    class="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] hover:bg-black/5 cursor-pointer disabled:opacity-55"
                     style="border-color: var(--puq-border-strong);"
                     @click="runPruneTaskNow"
                   >
-                    Run Task Now
+                    <PuqLoader v-if="isBusy('run-prune-now')" variant="spinner" class="h-3 w-3" />
+                    <span>{{ isBusy('run-prune-now') ? 'Running...' : 'Run Task Now' }}</span>
                   </button>
                   <button
                     type="button"
@@ -2930,10 +3221,12 @@ onBeforeUnmount(() => {
                 />
                 <button
                   type="button"
-                  class="rounded-full bg-[#0077e6] px-4 py-1 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer"
+                  :disabled="isBusy('save-prune-schedule')"
+                  class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-4 py-1 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer disabled:opacity-60"
                   @click="savePruneSchedule"
                 >
-                  Save Schedule
+                  <PuqLoader v-if="isBusy('save-prune-schedule')" variant="spinner" class="h-3.5 w-3.5" />
+                  <span>{{ isBusy('save-prune-schedule') ? 'Saving...' : 'Save Schedule' }}</span>
                 </button>
               </div>
             </div>
@@ -2986,10 +3279,12 @@ onBeforeUnmount(() => {
                       <button
                         v-if="img.deletable"
                         type="button"
-                        class="inline-flex items-center gap-1 text-rose-500 hover:underline cursor-pointer"
+                        :disabled="isBusy(`delete-img-${img.id}`)"
+                        class="inline-flex items-center gap-1 text-rose-500 hover:underline cursor-pointer disabled:opacity-50"
                         @click="deleteAppImage(img)"
                       >
-                        <Trash2 class="h-3 w-3" /> Delete
+                        <PuqLoader v-if="isBusy(`delete-img-${img.id}`)" variant="spinner" class="h-3 w-3" />
+                        <Trash2 v-else class="h-3 w-3" /> {{ isBusy(`delete-img-${img.id}`) ? 'Deleting...' : 'Delete' }}
                       </button>
                       <span v-else class="text-[11px]" style="color: var(--puq-text-muted);">-</span>
                     </td>
@@ -3096,10 +3391,16 @@ onBeforeUnmount(() => {
                       </span>
                     </template>
                     <template v-else-if="isAdmin">
-                      <div v-if="installingAppId === pkg.id" class="flex items-center gap-2">
-                        <span class="text-[11px] font-medium text-[#0077e6]">
-                          {{ (opProgressByApp[pkg.id]?.percent ?? 0) >= 80 ? 'Installing...' : `Downloading ${opProgressByApp[pkg.id]?.percent ?? 5}%` }}
-                        </span>
+                      <div v-if="installingAppId === pkg.id || opProgressByApp[pkg.id]?.state === 'running'" class="space-y-1">
+                        <div class="flex items-center justify-between gap-2 text-[10px] font-medium text-[#0077e6]">
+                          <span class="truncate">
+                            {{ opProgressByApp[pkg.id]?.message || ((opProgressByApp[pkg.id]?.percent ?? 0) >= 80 ? 'Installing...' : `Downloading ${opProgressByApp[pkg.id]?.percent ?? 5}%`) }}
+                          </span>
+                          <span class="font-mono shrink-0">{{ opProgressByApp[pkg.id]?.percent ?? 5 }}%</span>
+                        </div>
+                        <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                          <div class="h-full bg-[#0077e6] transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[pkg.id]?.percent ?? 5)}%` }" />
+                        </div>
                         <button
                           type="button"
                           :disabled="cancellingAppIds.includes(pkg.id)"
@@ -3181,11 +3482,12 @@ onBeforeUnmount(() => {
             <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="wizardOpen = false">Cancel</button>
             <button
               type="button"
-              :disabled="!wizardFile"
-              class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white disabled:opacity-45 cursor-pointer"
+              :disabled="!wizardFile || busy"
+              class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white disabled:opacity-45 cursor-pointer"
               @click="inspectUploadedPackage"
             >
-              Next
+              <PuqLoader v-if="busy" variant="spinner" class="h-3.5 w-3.5" />
+              <span>{{ busy ? 'Inspecting...' : 'Next' }}</span>
             </button>
           </div>
         </div>
@@ -3813,11 +4115,13 @@ onBeforeUnmount(() => {
                 </div>
                 <button
                   type="button"
-                  class="rounded border px-2.5 py-1 text-[11px] hover:bg-black/5 cursor-pointer"
+                  :disabled="licensesLoading"
+                  class="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] hover:bg-black/5 cursor-pointer disabled:opacity-55"
                   style="border-color: var(--puq-border-strong);"
                   @click="loadAcceptedLicenses"
                 >
-                  Refresh
+                  <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': licensesLoading }" />
+                  <span>Refresh</span>
                 </button>
               </div>
               <div class="max-h-64 overflow-auto rounded-lg border" style="border-color: var(--puq-border);">
@@ -3853,97 +4157,36 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex justify-end gap-2 border-t px-5 py-3" style="border-color: var(--puq-border);">
-          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="showSettingsModal = false">Cancel</button>
-          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="saveSettingsDialog">OK</button>
+          <button type="button" :disabled="isBusy('save-settings')" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50" style="border-color: var(--puq-border-strong);" @click="showSettingsModal = false">Cancel</button>
+          <button type="button" :disabled="isBusy('save-settings')" class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer disabled:opacity-60" @click="saveSettingsDialog">
+            <PuqLoader v-if="isBusy('save-settings')" variant="spinner" class="h-3.5 w-3.5" />
+            <span>{{ isBusy('save-settings') ? 'Saving...' : 'OK' }}</span>
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- Configure App Settings Modal (config_schema) -->
-    <div v-if="configModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <div class="flex items-center justify-between font-semibold text-sm">
-          <span>Configure Settings &mdash; {{ configModalApp.name }}</span>
-          <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="configModalApp = null"><X class="h-4 w-4" /></button>
-        </div>
-        <InlineErrorAlert :message="configError" />
-        <div class="space-y-3 max-h-80 overflow-y-auto pr-1">
-          <div v-for="cf in configModalApp.config_schema || []" :key="cf.key" class="space-y-1">
-            <label class="block font-medium">
-              {{ cf.label || cf.key }}<span v-if="cf.required" class="text-rose-500"> *</span>
-            </label>
-            <div v-if="cf.description" class="text-[11px]" style="color: var(--puq-text-muted);">{{ cf.description }}</div>
-            <label v-if="cf.type === 'boolean'" class="flex items-center gap-2 cursor-pointer pt-0.5">
-              <input v-model="configDraft[cf.key]" type="checkbox" class="accent-[#0077e6]" />
-              <span>Enabled</span>
-            </label>
-            <select
-              v-else-if="cf.type === 'select'"
-              v-model="configDraft[cf.key]"
-              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
-              style="border-color: var(--puq-border-strong);"
-            >
-              <option v-for="opt in cf.options || []" :key="opt" :value="opt">{{ opt }}</option>
-            </select>
-            <input
-              v-else-if="cf.type === 'number'"
-              v-model.number="configDraft[cf.key]"
-              type="number"
-              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
-              style="border-color: var(--puq-border-strong);"
-            />
-            <input
-              v-else
-              v-model="configDraft[cf.key]"
-              :type="cf.type === 'password' ? 'password' : 'text'"
-              class="w-full rounded border bg-transparent px-2.5 py-1.5 text-xs"
-              style="border-color: var(--puq-border-strong);"
-            />
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 pt-1">
-          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="configModalApp = null">Cancel</button>
-          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="saveConfigModal">Save &amp; Apply</button>
-        </div>
-      </div>
-    </div>
+    <AppConfigModal
+      :app="configModalApp"
+      :draft="configDraft"
+      :error="configError"
+      :saving="busy"
+      @close="configModalApp = null"
+      @save="saveConfigModal"
+    />
 
-    <!-- Screenshot Lightbox Modal -->
-    <div v-if="screenshotPreviewUrl" class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6" @click="screenshotPreviewUrl = null">
-      <div class="relative max-w-5xl max-h-full" @click.stop>
-        <button
-          type="button"
-          class="absolute -top-3 -right-3 rounded-full bg-black/80 p-1.5 text-white hover:bg-black cursor-pointer"
-          @click="screenshotPreviewUrl = null"
-        >
-          <X class="h-4 w-4" />
-        </button>
-        <img :src="screenshotPreviewUrl" alt="Screenshot preview" class="max-h-[85vh] rounded-xl border shadow-2xl object-contain" style="border-color: var(--puq-border-strong);" />
-      </div>
-    </div>
+    <AppLightboxModal
+      :url="screenshotPreviewUrl"
+      @close="screenshotPreviewUrl = null"
+    />
 
-    <!-- Ports Modal -->
-    <div v-if="portsModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <div class="flex items-center justify-between font-semibold text-sm">
-          <span>Configure Ports &mdash; {{ portsModalApp.name }}</span>
-          <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="portsModalApp = null"><X class="h-4 w-4" /></button>
-        </div>
-        <div class="space-y-2.5">
-          <div v-for="(p, pid) in portsModalApp.assigned_ports" :key="pid" class="flex items-center justify-between gap-3">
-            <div>
-              <div class="font-medium">{{ pid }} ({{ p.protocol.toUpperCase() }})</div>
-              <div class="text-[11px]" style="color: var(--puq-text-muted);">Container port {{ p.container_port }}</div>
-            </div>
-            <input v-model.number="portsDraft[pid]" type="number" min="1" max="65535" class="w-28 rounded border bg-transparent px-2.5 py-1 text-xs" style="border-color: var(--puq-border-strong);" />
-          </div>
-        </div>
-        <div class="flex justify-end gap-2">
-          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="portsModalApp = null">Cancel</button>
-          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white cursor-pointer" @click="savePortsModal">Save</button>
-        </div>
-      </div>
-    </div>
+    <AppPortsModal
+      :app="portsModalApp"
+      :draft="portsDraft"
+      :saving="busy"
+      @close="portsModalApp = null"
+      @save="savePortsModal"
+    />
 
     <!-- GPU Passthrough Configuration Modal -->
     <div v-if="gpusModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
@@ -4009,11 +4252,119 @@ onBeforeUnmount(() => {
           <button
             v-if="availableGPUs.length > 0 || (gpusModalApp.assigned_gpus?.length || 0) > 0"
             type="button"
-            class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer"
+            :disabled="busy"
+            class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer disabled:opacity-60"
             @click="saveGPUsModal"
           >
-            Save &amp; Apply
+            <PuqLoader v-if="busy" variant="spinner" class="h-3.5 w-3.5" />
+            <span>{{ busy ? 'Saving...' : 'Save & Apply' }}</span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hardware & Seat Broker Modal (TASK-084) -->
+    <div v-if="hardwareModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="flex items-center justify-between">
+          <div class="text-sm font-semibold">Hardware &amp; Seat Broker — {{ hardwareModalApp.name }}</div>
+          <button type="button" class="cursor-pointer opacity-70 hover:opacity-100" @click="hardwareModalApp = null">✕</button>
+        </div>
+        <div v-if="hardwareLoading" class="py-6 text-center" style="color: var(--puq-text-muted);">
+          Discovering host DRM connectors, input devices, USB &amp; audio sinks...
+        </div>
+        <div v-else class="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+          <div>
+            <label class="block text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">Display Mode</label>
+            <select v-model="hardwareDraft.display_mode" class="w-full rounded-lg border px-2.5 py-1.5 text-xs" style="background-color: var(--puq-bg-surface); border-color: var(--puq-border-strong);">
+              <option value="none">None (Headless)</option>
+              <option value="wayland-seat">Wayland Seat (Shared / Isolated Seat)</option>
+              <option value="exclusive-kms">Exclusive KMS / DRM Output</option>
+            </select>
+          </div>
+          <div v-if="hardwareInventory?.displays?.length">
+            <div class="text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">DRM Display Connectors</div>
+            <div class="space-y-1">
+              <label v-for="d in hardwareInventory.displays" :key="d.id" class="flex items-center justify-between rounded border px-2.5 py-1.5 cursor-pointer" style="border-color: var(--puq-border);">
+                <span class="flex items-center gap-2">
+                  <input type="checkbox" :checked="hardwareDraft.connectors?.includes(d.id)" @change="hardwareDraft.connectors = toggleStringItem(hardwareDraft.connectors || [], d.id)" />
+                  <span class="font-mono">{{ d.id }}</span>
+                  <span class="text-[10px]" style="color: var(--puq-text-muted);">({{ d.status }})</span>
+                </span>
+                <span v-if="d.claimed_by" class="text-[10px] text-amber-500">claimed by {{ d.claimed_by }}</span>
+              </label>
+            </div>
+          </div>
+          <div v-if="hardwareInventory?.inputs?.length">
+            <div class="text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">Input Devices</div>
+            <div class="space-y-1">
+              <label v-for="inp in hardwareInventory.inputs" :key="inp.id" class="flex items-center gap-2 rounded border px-2.5 py-1 cursor-pointer" style="border-color: var(--puq-border);">
+                <input type="checkbox" :checked="hardwareDraft.input_ids?.includes(inp.id)" @change="hardwareDraft.input_ids = toggleStringItem(hardwareDraft.input_ids || [], inp.id)" />
+                <span class="truncate font-mono">{{ inp.id }}</span>
+                <span class="text-[10px]" style="color: var(--puq-text-muted);">[{{ inp.kind }}]</span>
+              </label>
+            </div>
+          </div>
+          <div v-if="hardwareInventory?.usb?.length">
+            <div class="text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">USB Devices</div>
+            <div class="space-y-1">
+              <label v-for="u in hardwareInventory.usb" :key="u" class="flex items-center gap-2 rounded border px-2.5 py-1 cursor-pointer" style="border-color: var(--puq-border);">
+                <input type="checkbox" :checked="hardwareDraft.usb_keys?.includes(u)" @change="hardwareDraft.usb_keys = toggleStringItem(hardwareDraft.usb_keys || [], u)" />
+                <span class="truncate font-mono">{{ u }}</span>
+              </label>
+            </div>
+          </div>
+          <div v-if="hardwareInventory?.audio?.length">
+            <div class="text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">Audio Sinks</div>
+            <div class="space-y-1">
+              <label v-for="a in hardwareInventory.audio" :key="a" class="flex items-center gap-2 rounded border px-2.5 py-1 cursor-pointer" style="border-color: var(--puq-border);">
+                <input type="checkbox" :checked="hardwareDraft.audio_sinks?.includes(a)" @change="hardwareDraft.audio_sinks = toggleStringItem(hardwareDraft.audio_sinks || [], a)" />
+                <span class="truncate font-mono">{{ a }}</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" :disabled="busy" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50" style="border-color: var(--puq-border-strong);" @click="hardwareModalApp = null">Cancel</button>
+          <button type="button" :disabled="busy" class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer disabled:opacity-60" @click="saveHardwareModal">
+            <PuqLoader v-if="busy" variant="spinner" class="h-3.5 w-3.5" />
+            <span>{{ busy ? 'Saving...' : 'Save & Apply' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Move Storage Slot Modal (TASK-084) -->
+    <div v-if="moveStorageModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="flex items-center justify-between">
+          <div class="text-sm font-semibold">Move Storage Slot — {{ moveStorageModalApp.name }}</div>
+          <button type="button" class="cursor-pointer opacity-70 hover:opacity-100" @click="moveStorageModalApp = null">✕</button>
+        </div>
+        <div class="space-y-3">
+          <div>
+            <label class="block text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">Storage Slot</label>
+            <select v-model="moveSlotId" class="w-full rounded-lg border px-2.5 py-1.5 text-xs" style="background-color: var(--puq-bg-surface); border-color: var(--puq-border-strong);">
+              <option v-for="s in moveStorageModalApp.storage_slots || []" :key="s.id" :value="s.id">
+                {{ s.id }} ({{ getVolumeName(moveStorageModalApp.slot_volume_ids?.[s.id]) }})
+              </option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-[11px] font-semibold mb-1" style="color: var(--puq-text-muted);">Target Volume</label>
+            <select v-model="moveTargetVolumeId" class="w-full rounded-lg border px-2.5 py-1.5 text-xs" style="background-color: var(--puq-bg-surface); border-color: var(--puq-border-strong);">
+              <option v-for="v in volumes" :key="v.volume_id" :value="v.volume_id">
+                {{ v.name }} ({{ v.pool_name }})
+              </option>
+            </select>
+          </div>
+          <p class="text-[11px]" style="color: var(--puq-text-muted);">
+            Migrates the Btrfs subvolume cleanly, remaps bind mounts, and restarts the application if it was running.
+          </p>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="moveStorageModalApp = null">Cancel</button>
+          <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" :disabled="!moveSlotId || !moveTargetVolumeId" @click="saveMoveStorageModal">Move Slot</button>
         </div>
       </div>
     </div>
@@ -4117,6 +4468,13 @@ onBeforeUnmount(() => {
           </span>
           <button type="button" class="rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white cursor-pointer" @click="licenseViewerModal = null">Close</button>
         </div>
+      </div>
+    </div>
+
+    <!-- App Center Task Monitor Drawer/Modal -->
+    <div v-if="showTaskMonitor" class="fixed inset-0 z-50 flex items-center justify-center p-4 puq-modal-backdrop" @click.self="showTaskMonitor = false">
+      <div class="w-full max-w-3xl h-[70vh] rounded-2xl border shadow-2xl overflow-hidden" style="border-color: var(--puq-border-strong); background-color: var(--puq-bg-window);">
+        <BaseTaskMonitor :open="showTaskMonitor" initial-zone="apps" @close="showTaskMonitor = false" />
       </div>
     </div>
   </div>

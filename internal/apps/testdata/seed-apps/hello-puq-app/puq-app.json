@@ -77,6 +77,25 @@
       }
     ]
   },
+  "tray": {
+    "enabled": true,
+    "icon": "assets/tray-idle.svg",
+    "icons": {
+      "idle": "assets/tray-idle.svg",
+      "syncing": "assets/tray-syncing.svg",
+      "paused": "assets/tray-paused.svg"
+    },
+    "tooltip": "Hello PUQ App",
+    "status_endpoint": "/api/tray/status",
+    "action_endpoint": "/api/tray/action",
+    "popover_url": "/tray-popover",
+    "popover_size": {
+      "width": 320,
+      "height": 260
+    },
+    "poll_interval_sec": 10,
+    "default_window": "main"
+  },
   "config_schema": [
     {
       "key": "GREETING_PREFIX",

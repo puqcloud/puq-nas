@@ -328,6 +328,7 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 		scsiHW = "virtio-scsi-single"
 	}
 	needSharedSCSI := false
+	scsiSlotIdx := 0
 	for _, d := range cfg.Hardware.Disks {
 		ctrl := strings.ToLower(d.Controller)
 		if ctrl == "" {
@@ -336,13 +337,18 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 		if ctrl == "virtio-scsi-single" {
 			ioThreadID := fmt.Sprintf("iothread-%s", d.ID)
 			args = append(args, "-object", fmt.Sprintf("iothread,id=%s", ioThreadID))
-			args = append(args, "-device", fmt.Sprintf("virtio-scsi-pci,bus=%s,id=scsihw-%s,iothread=%s", pciHotBus, d.ID, ioThreadID))
+			addrOpt := ""
+			if scsiSlotIdx < 6 {
+				addrOpt = fmt.Sprintf(",addr=0x%x", 0x18+scsiSlotIdx)
+			}
+			scsiSlotIdx++
+			args = append(args, "-device", fmt.Sprintf("virtio-scsi-pci,bus=%s%s,id=scsihw-%s,iothread=%s", pciHotBus, addrOpt, d.ID, ioThreadID))
 		} else if ctrl == "virtio-scsi" || ctrl == "virtio-scsi-pci" {
 			needSharedSCSI = true
 		}
 	}
 	if needSharedSCSI {
-		args = append(args, "-device", fmt.Sprintf("virtio-scsi-pci,bus=%s,id=scsihw0", pciHotBus))
+		args = append(args, "-device", fmt.Sprintf("virtio-scsi-pci,bus=%s,addr=0x18,id=scsihw0", pciHotBus))
 	}
 
 	// AHCI controller for i440fx when SATA drives are attached

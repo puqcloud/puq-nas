@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -13,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/svc"
 )
 
 func matchAppWindow(windows []WindowSpec, cleanSub string) (WindowSpec, bool) {
@@ -91,34 +94,74 @@ func (s *Server) handleAppProxy(w http.ResponseWriter, r *http.Request) {
 	if app.Manifest.ExecutionMode == "per-user-instance" {
 		userPaths, err := s.mgr.EnsureUserInstanceRunning(r.Context(), appID, username)
 		if err != nil {
-			s.writeProxyError(w, r, appID, app, theme, http.StatusServiceUnavailable, "failed to start user application instance: "+err.Error())
+			reqID := svc.RequestIDFromContext(r.Context())
+			log.Printf("puqnas-apps: proxy start user instance app=%s user=%s req_id=%s err=%v", appID, username, reqID, err)
+			msg := "failed to start user application instance"
+			if reqID != "" {
+				msg += " (request_id=" + reqID + ")"
+			}
+			s.writeProxyError(w, r, appID, app, theme, http.StatusServiceUnavailable, msg)
 			return
 		}
 		paths = userPaths
 	}
 	tr := s.getOrCreateProxyTransport(paths.AppSocket)
+	appBasePath := "/app/" + appID + "/"
 	rev := &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
 			req.URL.Host = "unix"
-			req.URL.Path = subPath
+			req.URL.Path = cleanSub
 			req.URL.RawPath = ""
 			req.Header.Set("X-PUQ-App-ID", appID)
 			req.Header.Set("X-PUQ-Window-ID", windowID)
 			req.Header.Set("X-PUQ-Window-Role", windowRole)
-			if windowRole == "admin" {
+			if isAdmin {
 				req.Header.Set("X-PUQ-Role", "admin")
+			} else {
+				req.Header.Set("X-PUQ-Role", "user")
 			}
 			req.Header.Set("X-PUQ-Theme", theme)
 			req.Header.Set("X-PUQ-Language", lang)
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Del("Referrer-Policy")
+			resp.Header.Del("Content-Security-Policy")
+			if cookies := resp.Header.Values("Set-Cookie"); len(cookies) > 0 {
+				resp.Header.Del("Set-Cookie")
+				for _, sc := range cookies {
+					resp.Header.Add("Set-Cookie", scopeSetCookiePath(sc, appBasePath))
+				}
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
-			s.writeProxyError(rw, req, appID, app, theme, http.StatusBadGateway, "application socket unavailable: "+err.Error())
+			reqID := svc.RequestIDFromContext(req.Context())
+			log.Printf("puqnas-apps: proxy error app=%s req_id=%s err=%v", appID, reqID, err)
+			msg := "application backend unavailable"
+			if reqID != "" {
+				msg += " (request_id=" + reqID + ")"
+			}
+			s.writeProxyError(rw, req, appID, app, theme, http.StatusBadGateway, msg)
 		},
 	}
 	rev.ServeHTTP(w, r)
+}
+
+func scopeSetCookiePath(rawCookie, appBasePath string) string {
+	parts := strings.Split(rawCookie, ";")
+	var out []string
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if strings.HasPrefix(strings.ToLower(trimmed), "path=") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	out = append(out, "Path="+appBasePath)
+	return strings.Join(out, "; ")
 }
 
 func prefersHTMLAppError(r *http.Request) bool {
@@ -136,9 +179,31 @@ func prefersHTMLAppError(r *http.Request) bool {
 	return strings.Contains(accept, "text/html")
 }
 
+func sanitizeProxyDetail(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, prefix := range []string{"dial unix", "/run/puqnas", "/mnt/", "/tmp/", "/var/", "unix://"} {
+		if idx := strings.Index(s, prefix); idx >= 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+	}
+	if s == "" {
+		return "application socket unreachable"
+	}
+	return s
+}
+
 func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID string, app *InstalledApp, theme string, status int, msg string) {
+	reqID := svc.RequestIDFromContext(r.Context())
 	if !prefersHTMLAppError(r) {
-		writeAppError(w, status, msg)
+		code := fmt.Sprintf("APP_PROXY_%d", status)
+		writeAppJSON(w, status, map[string]any{
+			"error":      sanitizeProxyDetail(msg),
+			"code":       code,
+			"request_id": reqID,
+		})
 		return
 	}
 
@@ -252,9 +317,9 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 		reloadScript = fmt.Sprintf(`<script>setTimeout(function(){window.location.reload();},%d);</script>`, autoReloadMs)
 	}
 
-	detailText := msg
-	if appLastErr != "" && appLastErr != summary && !strings.Contains(msg, appLastErr) {
-		detailText = appLastErr + "\n" + msg
+	detailText := sanitizeProxyDetail(msg)
+	if cleanErr := sanitizeProxyDetail(appLastErr); cleanErr != "" && cleanErr != summary && !strings.Contains(detailText, cleanErr) {
+		detailText = cleanErr + "\n" + detailText
 	}
 
 	page := fmt.Sprintf(`<!doctype html>

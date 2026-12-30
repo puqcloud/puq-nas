@@ -19,12 +19,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/pbsclient"
+	"github.com/puqcloud/puq-nas/internal/remotestorage"
+	"github.com/puqcloud/puq-nas/internal/remotestorage/providers"
 	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
 const (
-	defaultVMMountNFSDir = "/mnt/puq-vms-nfs"
-	defaultVMDatastoreID = "ds-default"
+	defaultVMMountNFSDir         = "/mnt/puq-vms-nfs"
+	defaultRemoteStorageMountDir = "/mnt/puq-remote"
+	defaultVMDatastoreID         = "ds-default"
 )
 
 // AddDatastoreRequest creates a local Btrfs, NAS folder, remote NFS, or PBS VM datastore.
@@ -52,6 +56,9 @@ type AddDatastoreRequest struct {
 }
 
 func normalizeDatastoreContentTypes(dsType string, in []string) []string {
+	if dsType == "pbs" {
+		return []string{"backup"}
+	}
 	allowed := map[string]bool{"images": true, "iso": true, "backup": true}
 	var out []string
 	seen := map[string]bool{}
@@ -98,13 +105,23 @@ func ValidateVMFolderPath(raw string) (string, error) {
 	if strings.Contains(clean, "..") {
 		return "", errors.New("path traversal is not allowed")
 	}
-	if strings.HasPrefix(clean, "/mnt/volumes/") || strings.HasPrefix(clean, defaultVMMountNFSDir+"/") {
+	if strings.HasPrefix(clean, "/mnt/volumes/") || strings.HasPrefix(clean, defaultVMMountNFSDir+"/") || strings.HasPrefix(clean, defaultRemoteStorageMountDir+"/") {
 		return clean, nil
 	}
 	return "", fmt.Errorf("path %s must reside under a mounted volume (/mnt/volumes/...) or NFS datastore", clean)
 }
 
 func (m *Manager) fetchStorageLocations(ctx context.Context) (*storage.StorageLocationsOverview, error) {
+	m.locCacheMu.Lock()
+	if m.locCacheVal != nil && time.Since(m.locCacheAt) < 2*time.Second {
+		if cached, ok := m.locCacheVal.(*storage.StorageLocationsOverview); ok && cached != nil {
+			cp := *cached
+			m.locCacheMu.Unlock()
+			return &cp, nil
+		}
+	}
+	m.locCacheMu.Unlock()
+
 	if m.storageHTTP == nil {
 		return nil, errors.New("storage client unavailable")
 	}
@@ -125,6 +142,11 @@ func (m *Manager) fetchStorageLocations(ctx context.Context) (*storage.StorageLo
 	if err := json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&ov); err != nil {
 		return nil, err
 	}
+	m.locCacheMu.Lock()
+	ovCopy := ov
+	m.locCacheVal = &ovCopy
+	m.locCacheAt = time.Now()
+	m.locCacheMu.Unlock()
 	return &ov, nil
 }
 
@@ -183,8 +205,48 @@ func (m *Manager) syncDefaultDatastoreFromLocation(ctx context.Context) {
 		return
 	}
 
+	mountState := storage.InspectVolumeMountState(filepath.Join("/mnt/volumes", vmRole.VolumeID))
+	nextMounted := mountState.Mounted && vmRole.Status == "configured"
+	nextReadOnly := mountState.ReadOnly
+	nextStatus := vmRole.Status
+	nextReason := ""
+	switch {
+	case vmRole.Status == "crashed" || vmRole.Status == "broken":
+		nextMounted = false
+		nextStatus = "crashed"
+		nextReason = "Backing storage pool/volume is crashed"
+	case !mountState.Mounted:
+		nextMounted = false
+		nextStatus = "missing"
+		nextReason = "Backing volume is not mounted"
+	case mountState.ReadOnly:
+		nextStatus = "read_only"
+		nextReason = "Backing volume is mounted read-only (I/O error)"
+	case nextMounted:
+		nextStatus = "healthy"
+		nextReason = ""
+	}
+
+	m.mu.RLock()
+	if ds, exists := m.datastores[defaultVMDatastoreID]; exists &&
+		len(ds.ContentTypes) > 0 &&
+		ds.NodeID == m.nodeID &&
+		ds.VolumeID == vmRole.VolumeID &&
+		ds.VolumeName == vmRole.VolumeName &&
+		ds.Path == vmRole.FullPath &&
+		ds.Mounted == nextMounted &&
+		ds.ReadOnly == nextReadOnly &&
+		ds.Status == nextStatus &&
+		ds.StatusReason == nextReason &&
+		m.settings.DefaultStorageID != "" {
+		m.mu.RUnlock()
+		return
+	}
+	m.mu.RUnlock()
+
 	m.mu.Lock()
 	ds, exists := m.datastores[defaultVMDatastoreID]
+	changed := !exists
 	if !exists {
 		ds = &VMDatastore{
 			ID:           defaultVMDatastoreID,
@@ -201,28 +263,38 @@ func (m *Manager) syncDefaultDatastoreFromLocation(ctx context.Context) {
 	if len(ds.ContentTypes) == 0 {
 		ds.Enabled = true
 		ds.ContentTypes = []string{"images", "iso", "backup"}
+		changed = true
+	}
+	if ds.NodeID != m.nodeID || ds.VolumeID != vmRole.VolumeID || ds.VolumeName != vmRole.VolumeName ||
+		ds.Path != vmRole.FullPath || ds.Mounted != nextMounted || ds.ReadOnly != nextReadOnly ||
+		ds.Status != nextStatus || ds.StatusReason != nextReason {
+		changed = true
 	}
 	ds.NodeID = m.nodeID
 	ds.NodeName = m.nodeID
 	ds.VolumeID = vmRole.VolumeID
 	ds.VolumeName = vmRole.VolumeName
 	ds.Path = vmRole.FullPath
-	ds.Mounted = vmRole.Status == "configured"
-	if ds.Mounted {
-		ds.Status = "healthy"
-	} else {
-		ds.Status = vmRole.Status
-	}
+	ds.Mounted = nextMounted
+	ds.ReadOnly = nextReadOnly
+	ds.Status = nextStatus
+	ds.StatusReason = nextReason
 	if m.settings.DefaultStorageID == "" {
 		m.settings.DefaultStorageID = defaultVMDatastoreID
+		changed = true
 	}
-	cp := cloneDatastoresMap(m.datastores)
+	var cp map[string]*VMDatastore
+	if changed {
+		cp = cloneDatastoresMap(m.datastores)
+	}
 	m.mu.Unlock()
 
-	if ds.Mounted {
-		_ = ensureDatastoreLayout(ds.Path, ds.Type == "local_btrfs")
+	if nextMounted && !nextReadOnly {
+		_ = ensureDatastoreLayout(vmRole.FullPath, ds.Type == "local_btrfs")
 	}
-	_ = m.store.SaveDatastores(cp)
+	if changed {
+		_ = m.store.SaveDatastores(cp)
+	}
 }
 
 func cloneDatastoresMap(in map[string]*VMDatastore) map[string]*VMDatastore {
@@ -266,13 +338,85 @@ func statfsBytes(path string) (total, used, free uint64) {
 	return total, used, free
 }
 
+func (m *Manager) cachedStatfsBytes(path string) (total, used, free uint64) {
+	clean := filepath.Clean(path)
+	const cacheTTL = 5 * time.Second
+
+	m.statfsCacheMu.Lock()
+	if m.statfsCache == nil {
+		m.statfsCache = make(map[string]cachedStatfs)
+	}
+	c, hasCached := m.statfsCache[clean]
+	if hasCached && time.Since(c.at) < cacheTTL {
+		m.statfsCacheMu.Unlock()
+		return c.total, c.used, c.free
+	}
+	if hasCached {
+		// Stale-while-revalidate: return cached stats immediately and refresh asynchronously.
+		if !c.refreshing {
+			c.refreshing = true
+			m.statfsCache[clean] = c
+			go func(p string) {
+				t, u, f := statfsBytes(p)
+				m.statfsCacheMu.Lock()
+				m.statfsCache[p] = cachedStatfs{at: time.Now(), total: t, used: u, free: f, refreshing: false}
+				m.statfsCacheMu.Unlock()
+			}(clean)
+		}
+		m.statfsCacheMu.Unlock()
+		return c.total, c.used, c.free
+	}
+	m.statfsCacheMu.Unlock()
+
+	// Cold cache miss: run Statfs with a bounded timeout so saturated NFS mounts never stall /healthz or /overview.
+	type statRes struct{ t, u, f uint64 }
+	ch := make(chan statRes, 1)
+	go func(p string) {
+		t, u, f := statfsBytes(p)
+		m.statfsCacheMu.Lock()
+		m.statfsCache[p] = cachedStatfs{at: time.Now(), total: t, used: u, free: f, refreshing: false}
+		m.statfsCacheMu.Unlock()
+		ch <- statRes{t, u, f}
+	}(clean)
+
+	select {
+	case res := <-ch:
+		return res.t, res.u, res.f
+	case <-time.After(1500 * time.Millisecond):
+		return 0, 0, 0
+	}
+}
+
 // ListDatastores refreshes capacity/allocated vDisk stats and returns all datastores.
+// ListDatastoresInventorySnapshot returns an instantaneous in-memory snapshot of registered datastores without remote RPCs.
+func (m *Manager) ListDatastoresInventorySnapshot() []VMDatastore {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]VMDatastore, 0, len(m.datastores))
+	for _, ds := range m.datastores {
+		if ds == nil {
+			continue
+		}
+		cp := *ds
+		if len(ds.ContentTypes) > 0 {
+			cp.ContentTypes = append([]string(nil), ds.ContentTypes...)
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
 func (m *Manager) ListDatastores(ctx context.Context) []VMDatastore {
 	m.syncDefaultDatastoreFromLocation(ctx)
+	locOverview, locErr := m.fetchStorageLocations(ctx)
+	volStatusByID := make(map[string]storage.StorageLocationVolumeView)
+	if locErr == nil {
+		for _, v := range locOverview.Volumes {
+			volStatusByID[v.VolumeID] = v
+		}
+	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	m.mu.RLock()
 	allocatedByDS := make(map[string]uint64)
 	vmCountByDS := make(map[string]int)
 	diskCountByDS := make(map[string]int)
@@ -303,24 +447,43 @@ func (m *Manager) ListDatastores(ctx context.Context) []VMDatastore {
 			}
 		}
 	}
+	out := make([]VMDatastore, 0, len(m.datastores))
+	for _, ds := range m.datastores {
+		if ds == nil {
+			continue
+		}
+		cp := *ds
+		if len(ds.ContentTypes) > 0 {
+			cp.ContentTypes = append([]string(nil), ds.ContentTypes...)
+		}
+		out = append(out, cp)
+	}
+	m.mu.RUnlock()
 
 	mountsRawBytes, _ := os.ReadFile("/proc/mounts")
 	mountsRaw := string(mountsRawBytes)
+	mountInfoEntries, miErr := remotestorage.ParseMountInfo("")
+	mountedPaths := make(map[string]bool, len(mountInfoEntries))
+	if miErr == nil {
+		for _, e := range mountInfoEntries {
+			mountedPaths[filepath.Clean(e.MountPoint)] = true
+		}
+	}
 
-	out := make([]VMDatastore, 0, len(m.datastores))
-	for _, ds := range m.datastores {
-		cp := *ds
-		if len(cp.ContentTypes) == 0 {
+	var pbsTargets []VMDatastore
+	for i := range out {
+		cp := &out[i]
+		if cp.Type == "pbs" {
+			cp.ContentTypes = []string{"backup"}
+		} else if len(cp.ContentTypes) == 0 {
 			cp.Enabled = true
 			cp.ContentTypes = normalizeDatastoreContentTypes(cp.Type, nil)
-		} else {
-			cp.ContentTypes = append([]string(nil), cp.ContentTypes...)
 		}
 		cp.NodeID = m.nodeID
 		cp.NodeName = m.nodeID
-		cp.AllocatedVDisks = allocatedByDS[ds.ID]
-		cp.VMCount = vmCountByDS[ds.ID]
-		cp.DiskCount = diskCountByDS[ds.ID]
+		cp.AllocatedVDisks = allocatedByDS[cp.ID]
+		cp.VMCount = vmCountByDS[cp.ID]
+		cp.DiskCount = diskCountByDS[cp.ID]
 		if cp.Type == "nfs" && strings.TrimSpace(cp.NFSVersion) == "" {
 			cp.NFSVersion = "auto"
 		}
@@ -330,31 +493,93 @@ func (m *Manager) ListDatastores(ctx context.Context) []VMDatastore {
 				cp.Status = "disabled"
 			} else {
 				cp.Status = "healthy"
+				pbsTargets = append(pbsTargets, *cp)
 			}
 		} else if cp.Path != "" {
-			if st, err := os.Stat(cp.Path); err == nil && st.IsDir() {
-				if cp.Type == "nfs" {
-					cp.Mounted = isMountPointInMounts(cp.Path, mountsRaw)
-					if cp.Mounted {
-						cp.NFSActiveVersion = detectMountedNFSVersion(cp.Path, mountsRaw)
-					}
+			volID := cp.VolumeID
+			if volID == "" {
+				volID = storage.ExtractManagedVolumeID(cp.Path)
+			}
+			if cp.Type != "nfs" && volID != "" {
+				mountRoot := filepath.Join("/mnt/volumes", volID)
+				st := storage.InspectVolumeMountState(mountRoot)
+				locVol, hasLoc := volStatusByID[volID]
+				cp.ReadOnly = st.ReadOnly
+				if !cp.Enabled {
+					cp.Mounted = st.Mounted
+					cp.Status = "disabled"
+				} else if hasLoc && (locVol.HealthStatus == "crashed" || locVol.HealthStatus == "broken" || locVol.HealthStatus == "missing") {
+					cp.Mounted = false
+					cp.Status = "crashed"
+					cp.StatusReason = "Backing storage pool/volume is crashed"
+				} else if !st.Mounted {
+					cp.Mounted = false
+					cp.Status = "missing"
+					cp.StatusReason = "Backing volume is not mounted"
+				} else if st.ReadOnly {
+					cp.Mounted = true
+					cp.Status = "read_only"
+					cp.StatusReason = "Backing volume is mounted read-only (I/O error)"
+					cp.TotalBytes, cp.UsedBytes, cp.FreeBytes = st.TotalBytes, st.UsedBytes, st.FreeBytes
 				} else {
 					cp.Mounted = true
+					cp.Status = "healthy"
+					cp.StatusReason = ""
+					cp.TotalBytes, cp.UsedBytes, cp.FreeBytes = m.cachedStatfsBytes(cp.Path)
+				}
+			} else if cp.Type == "nfs" {
+				if miErr == nil {
+					cp.Mounted = mountedPaths[filepath.Clean(cp.Path)]
+				} else {
+					cp.Mounted = isMountPointInMounts(cp.Path, mountsRaw)
+				}
+				if cp.Mounted {
+					cp.NFSActiveVersion = detectMountedNFSVersion(cp.Path, mountsRaw)
 				}
 				if !cp.Enabled {
 					cp.Status = "disabled"
 				} else if cp.Mounted {
-					cp.Status = "healthy"
-					cp.TotalBytes, cp.UsedBytes, cp.FreeBytes = statfsBytes(cp.Path)
+					if hasReadOnlyMountOption(cp.Path, mountsRaw) {
+						cp.ReadOnly = true
+						cp.Status = "read_only"
+						cp.StatusReason = "NFS share is mounted read-only"
+					} else {
+						cp.Status = "healthy"
+					}
+					cp.TotalBytes, cp.UsedBytes, cp.FreeBytes = m.cachedStatfsBytes(cp.Path)
 				} else {
 					cp.Status = "offline"
+				}
+			} else if st, err := os.Stat(cp.Path); err == nil && st.IsDir() {
+				cp.Mounted = true
+				if !cp.Enabled {
+					cp.Status = "disabled"
+				} else {
+					cp.Status = "healthy"
+					cp.TotalBytes, cp.UsedBytes, cp.FreeBytes = m.cachedStatfsBytes(cp.Path)
 				}
 			} else {
 				cp.Mounted = false
 				cp.Status = "offline"
 			}
 		}
-		out = append(out, cp)
+	}
+	if len(pbsTargets) > 0 {
+		pbsUsage := m.queryPBSUsageBatch(ctx, pbsTargets)
+		for i := range out {
+			if u, ok := pbsUsage[out[i].ID]; ok {
+				if u.Error != "" && !u.Online {
+					out[i].Status = "offline"
+					out[i].Mounted = false
+				} else if u.Online {
+					out[i].Status = "healthy"
+					out[i].Mounted = true
+					out[i].TotalBytes = u.TotalBytes
+					out[i].UsedBytes = u.UsedBytes
+					out[i].FreeBytes = u.FreeBytes
+				}
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsDefault != out[j].IsDefault {
@@ -379,6 +604,22 @@ func isMountPointInMounts(path, mountsRaw string) bool {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && filepath.Clean(fields[1]) == clean {
 			return true
+		}
+	}
+	return false
+}
+
+func hasReadOnlyMountOption(path, mountsRaw string) bool {
+	clean := filepath.Clean(path)
+	for _, line := range strings.Split(mountsRaw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && filepath.Clean(fields[1]) == clean {
+			for _, opt := range strings.Split(fields[3], ",") {
+				if opt == "ro" {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	return false
@@ -464,6 +705,10 @@ func (m *Manager) ScanNFSExports(ctx context.Context, server string) ([]string, 
 
 // AddDatastore registers and initializes a local Btrfs, NAS folder, remote NFS, or PBS datastore.
 func (m *Manager) AddDatastore(ctx context.Context, req AddDatastoreRequest) (VMDatastore, error) {
+	return m.addDatastoreInternal(ctx, req, true)
+}
+
+func (m *Manager) addDatastoreInternal(ctx context.Context, req AddDatastoreRequest, notifyRemote bool) (VMDatastore, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return VMDatastore{}, errors.New("datastore name is required")
@@ -547,12 +792,19 @@ func (m *Manager) AddDatastore(ctx context.Context, req AddDatastoreRequest) (VM
 		ds.NFSServer = srv
 		ds.NFSExport = exp
 		ds.NFSVersion = ver
-		ds.Path = filepath.Join(defaultVMMountNFSDir, id)
+		cleanReqPath := filepath.Clean(strings.TrimSpace(req.Path))
+		if strings.HasPrefix(cleanReqPath, defaultRemoteStorageMountDir+"/") || strings.HasPrefix(cleanReqPath, defaultVMMountNFSDir+"/") {
+			ds.Path = cleanReqPath
+		} else {
+			ds.Path = filepath.Join(defaultVMMountNFSDir, id)
+		}
 		if err := mountNFSDatastore(ctx, &ds); err != nil {
 			return VMDatastore{}, err
 		}
 		if err := ensureDatastoreLayout(ds.Path, false); err != nil {
-			_ = exec.Command("umount", ds.Path).Run()
+			if out, uerr := exec.Command("umount", ds.Path).CombinedOutput(); uerr != nil {
+				m.logOperationLine("", "SYSTEM", "WARN", fmt.Sprintf("rollback umount %s failed: %v (%s)", ds.Path, uerr, strings.TrimSpace(string(out))))
+			}
 			return VMDatastore{}, err
 		}
 		ds.Mounted = true
@@ -630,6 +882,9 @@ func (m *Manager) AddDatastore(ctx context.Context, req AddDatastoreRequest) (VM
 	} else if ds.Enabled && ds.Mounted {
 		_, _ = m.ScanAndImportDatastoreVMs(ctx, "SYSTEM")
 	}
+	if notifyRemote && (ds.Type == "nfs" || ds.Type == "pbs") {
+		m.notifyRemoteStorageUpsert(ctx, ds, req.PBSSecret)
+	}
 	return ds, nil
 }
 
@@ -668,6 +923,10 @@ func (m *Manager) datastoreUsedByRunningVMLocked(dsID string) string {
 
 // UpdateDatastore edits an existing VM datastore (name, enabled, content_types, preallocation, retention, NFS protocol, PBS creds).
 func (m *Manager) UpdateDatastore(ctx context.Context, id string, req AddDatastoreRequest) (VMDatastore, error) {
+	return m.updateDatastoreInternal(ctx, id, req, true)
+}
+
+func (m *Manager) updateDatastoreInternal(ctx context.Context, id string, req AddDatastoreRequest, notifyRemote bool) (VMDatastore, error) {
 	m.mu.Lock()
 	ds, ok := m.datastores[id]
 	if !ok {
@@ -742,6 +1001,12 @@ func (m *Manager) UpdateDatastore(ctx context.Context, id string, req AddDatasto
 		ds.NFSServer = nextNFSServer
 		ds.NFSExport = nextNFSExport
 		ds.NFSVersion = nextNFSVer
+		if !notifyRemote && strings.TrimSpace(req.Path) != "" {
+			cleanReqPath := filepath.Clean(strings.TrimSpace(req.Path))
+			if strings.HasPrefix(cleanReqPath, defaultRemoteStorageMountDir+"/") || strings.HasPrefix(cleanReqPath, defaultVMMountNFSDir+"/") {
+				ds.Path = cleanReqPath
+			}
+		}
 	}
 	if ds.Type == "pbs" {
 		if strings.TrimSpace(req.PBSServer) != "" {
@@ -779,7 +1044,9 @@ func (m *Manager) UpdateDatastore(ctx context.Context, id string, req AddDatasto
 
 	if remountDS.Type == "nfs" && needNFSRemount && remountDS.Enabled {
 		if isMountPoint(remountDS.Path) {
-			_ = exec.Command("umount", remountDS.Path).Run()
+			if out, uerr := exec.Command("umount", remountDS.Path).CombinedOutput(); uerr != nil {
+				m.logOperationLine("", "SYSTEM", "WARN", fmt.Sprintf("umount %s before remount failed: %v (%s)", remountDS.Path, uerr, strings.TrimSpace(string(out))))
+			}
 		}
 		if merr := mountNFSDatastore(ctx, &remountDS); merr != nil {
 			// Roll back datastore metadata and attempt to restore previous mount
@@ -789,11 +1056,15 @@ func (m *Manager) UpdateDatastore(ctx context.Context, id string, req AddDatasto
 			}
 			m.mu.Unlock()
 			if prevDS.NFSServer != "" && prevDS.NFSExport != "" {
-				_ = mountNFSDatastore(ctx, &prevDS)
+				if rerr := mountNFSDatastore(ctx, &prevDS); rerr != nil {
+					m.logOperationLine("", "SYSTEM", "ERROR", fmt.Sprintf("rollback mountNFSDatastore %s failed: %v", prevDS.Path, rerr))
+				}
 			}
 			return VMDatastore{}, merr
 		}
-		_ = ensureDatastoreLayout(remountDS.Path, false)
+		if lerr := ensureDatastoreLayout(remountDS.Path, false); lerr != nil {
+			m.logOperationLine("", "SYSTEM", "WARN", fmt.Sprintf("ensureDatastoreLayout %s failed: %v", remountDS.Path, lerr))
+		}
 	}
 
 	m.mu.Lock()
@@ -830,6 +1101,9 @@ func (m *Manager) UpdateDatastore(ctx context.Context, id string, req AddDatasto
 	} else if out.Enabled && out.Mounted {
 		_, _ = m.ScanAndImportDatastoreVMs(ctx, "SYSTEM")
 	}
+	if notifyRemote && (out.Type == "nfs" || out.Type == "pbs") {
+		m.notifyRemoteStorageUpsert(ctx, out, req.PBSSecret)
+	}
 	return out, nil
 }
 
@@ -856,6 +1130,9 @@ func mountNFSDatastore(ctx context.Context, ds *VMDatastore) error {
 	var lastErr error
 	for _, cand := range candidates {
 		opts := fmt.Sprintf("vers=%s,hard,timeo=600,retrans=2,noatime", cand)
+		if cand == "3" {
+			opts = "vers=3,nolock,hard,timeo=600,retrans=2,noatime"
+		}
 		cctx, cancel := context.WithTimeout(ctx, perAttemptTimeout)
 		out, err := exec.CommandContext(cctx, "mount.nfs", src, ds.Path, "-o", opts).CombinedOutput()
 		cancel()
@@ -893,6 +1170,41 @@ func (m *Manager) MountPersistedNFSDatastores(ctx context.Context) {
 
 // RemoveDatastore detaches a non-default datastore (unmounting NFS if applicable) when no VMs reference it.
 func (m *Manager) RemoveDatastore(id string) error {
+	return m.RemoveDatastoreWithOptions(id, false)
+}
+
+// RemoveDatastoreWithOptions detaches a datastore, supporting force removal when broken/missing.
+func (m *Manager) RemoveDatastoreWithOptions(id string, force bool) error {
+	return m.removeDatastoreInternal(id, false, true, force)
+}
+
+// UpsertDatastoreFromRemote creates or updates a VMM datastore synced from Control Panel -> Remote Storage.
+func (m *Manager) UpsertDatastoreFromRemote(ctx context.Context, req AddDatastoreRequest) (VMDatastore, error) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		return VMDatastore{}, errors.New("datastore id is required")
+	}
+	m.mu.RLock()
+	_, exists := m.datastores[id]
+	m.mu.RUnlock()
+	if exists {
+		return m.updateDatastoreInternal(ctx, id, req, false)
+	}
+	return m.addDatastoreInternal(ctx, req, false)
+}
+
+// RemoveDatastoreFromRemote detaches a datastore synced from Control Panel -> Remote Storage.
+func (m *Manager) RemoveDatastoreFromRemote(id string, keepMounted bool) error {
+	m.mu.RLock()
+	_, exists := m.datastores[id]
+	m.mu.RUnlock()
+	if !exists {
+		return nil
+	}
+	return m.removeDatastoreInternal(id, keepMounted, false, false)
+}
+
+func (m *Manager) removeDatastoreInternal(id string, keepMounted, notifyRemote, force bool) error {
 	m.mu.Lock()
 	ds, ok := m.datastores[id]
 	if !ok {
@@ -940,7 +1252,7 @@ func (m *Manager) RemoveDatastore(id string) error {
 			return fmt.Errorf("cannot remove storage %q: hosts TPM state of VM %q", ds.Name, v.Name)
 		}
 	}
-	if ds.Type != "pbs" && ds.Path != "" {
+	if ds.Type != "pbs" && ds.Path != "" && !keepMounted && !force {
 		if hasUnmanagedVMFilesOnDisk(ds.Path) {
 			m.mu.Unlock()
 			return fmt.Errorf("cannot remove storage %q: still contains VM folders or disk images on disk (inspect and move/delete them first)", ds.Name)
@@ -971,14 +1283,79 @@ func (m *Manager) RemoveDatastore(id string) error {
 	secCopy := m.secrets
 	m.mu.Unlock()
 
-	if dsCopy.Type == "nfs" && dsCopy.Path != "" && isMountPoint(dsCopy.Path) {
-		_ = exec.Command("umount", dsCopy.Path).Run()
+	if !keepMounted && dsCopy.Type == "nfs" && dsCopy.Path != "" && isMountPoint(dsCopy.Path) {
+		if out, uerr := exec.Command("umount", dsCopy.Path).CombinedOutput(); uerr != nil {
+			m.logOperationLine("", "SYSTEM", "WARN", fmt.Sprintf("umount %s on datastore delete failed: %v (%s)", dsCopy.Path, uerr, strings.TrimSpace(string(out))))
+		}
 	}
 	if isPBS {
 		_ = m.store.SavePBS(pbsCopy)
 		_ = m.store.SaveSecrets(secCopy)
 	}
-	return m.store.SaveDatastores(cp)
+	if err := m.store.SaveDatastores(cp); err != nil {
+		return err
+	}
+	if notifyRemote && (dsCopy.Type == "nfs" || dsCopy.Type == "pbs") {
+		m.notifyRemoteStorageDelete(context.Background(), id)
+	}
+	return nil
+}
+
+func (m *Manager) notifyRemoteStorageUpsert(ctx context.Context, ds VMDatastore, pbsSecret string) {
+	if m.systemHTTP == nil {
+		return
+	}
+	payload := map[string]any{
+		"id":                ds.ID,
+		"name":              ds.Name,
+		"type":              ds.Type,
+		"enabled":           ds.Enabled,
+		"server":            ds.NFSServer,
+		"export":            ds.NFSExport,
+		"nfs_version":       ds.NFSVersion,
+		"mount_path":        ds.Path,
+		"vmm_content_types": ds.ContentTypes,
+	}
+	if ds.Type == "pbs" {
+		payload["server"] = ds.PBSServer
+		payload["datastore"] = ds.PBSDatastore
+		payload["namespace"] = ds.PBSNamespace
+		payload["auth_id"] = ds.PBSAuthID
+		payload["fingerprint"] = ds.PBSFingerprint
+		payload["mount_path"] = ""
+		if pbsSecret != "" {
+			payload["secret"] = pbsSecret
+		}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, "http://unix/internal/v1/remote-storage/from-vmm", bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if res, derr := m.systemHTTP.Do(req); derr == nil {
+		_ = res.Body.Close()
+	}
+}
+
+func (m *Manager) notifyRemoteStorageDelete(ctx context.Context, id string) {
+	if m.systemHTTP == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodDelete, "http://unix/internal/v1/remote-storage/from-vmm/"+id, nil)
+	if err != nil {
+		return
+	}
+	if res, derr := m.systemHTTP.Do(req); derr == nil {
+		_ = res.Body.Close()
+	}
 }
 
 // ListEligibleBtrfsVolumes returns mounted storage volumes that can host a local_btrfs VM datastore.
@@ -1399,7 +1776,16 @@ func (m *Manager) ListImages() []VMImage {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		if out[i].StorageID != out[j].StorageID {
+			return out[i].StorageID < out[j].StorageID
+		}
+		return out[i].FullPath < out[j].FullPath
+	})
 	return out
 }
 
@@ -1460,6 +1846,13 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 	for _, v := range m.vms {
 		vmsCopy = append(vmsCopy, cloneVMConfig(v))
 	}
+	sort.Slice(vmsCopy, func(i, j int) bool {
+		li, lj := strings.ToLower(vmsCopy[i].Name), strings.ToLower(vmsCopy[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return vmsCopy[i].UUID < vmsCopy[j].UUID
+	})
 	usedByISO := make(map[string][]string)
 	usedByRefs := make(map[string][]VMRef)
 	for _, v := range m.vms {
@@ -1609,7 +2002,7 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 					continue
 				}
 				fp := filepath.Join(dir, ent.Name())
-				if seenPaths[fp] {
+				if seenPaths[fp] || m.isInFlightPath(fp) {
 					continue
 				}
 				fi, err := ent.Info()
@@ -1674,7 +2067,110 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 		}
 	}
 
+	sort.Slice(res.VMs, func(i, j int) bool {
+		li, lj := strings.ToLower(res.VMs[i].VMName), strings.ToLower(res.VMs[j].VMName)
+		if li != lj {
+			return li < lj
+		}
+		return res.VMs[i].VMUUID < res.VMs[j].VMUUID
+	})
+	sort.Slice(res.Disks, func(i, j int) bool {
+		if res.Disks[i].Orphan != res.Disks[j].Orphan {
+			return !res.Disks[i].Orphan
+		}
+		vni, vnj := strings.ToLower(res.Disks[i].VMName), strings.ToLower(res.Disks[j].VMName)
+		if vni != vnj {
+			return vni < vnj
+		}
+		if res.Disks[i].IsUnused != res.Disks[j].IsUnused {
+			return !res.Disks[i].IsUnused
+		}
+		if res.Disks[i].RawDiskID != res.Disks[j].RawDiskID {
+			return res.Disks[i].RawDiskID < res.Disks[j].RawDiskID
+		}
+		fni, fnj := strings.ToLower(res.Disks[i].FileName), strings.ToLower(res.Disks[j].FileName)
+		if fni != fnj {
+			return fni < fnj
+		}
+		return res.Disks[i].FilePath < res.Disks[j].FilePath
+	})
+	sort.Slice(res.ISOs, func(i, j int) bool {
+		li, lj := strings.ToLower(res.ISOs[i].Name), strings.ToLower(res.ISOs[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return res.ISOs[i].FullPath < res.ISOs[j].FullPath
+	})
+
 	// 3. Backups
 	res.Backups = m.ListVMBackupsForStore(ctx, id, "")
 	return res, nil
+}
+
+func (m *Manager) pbsClientBinaryPath(ctx context.Context) string {
+	if bin := pbsclient.FindInstalledBinary(""); bin != "" {
+		return bin
+	}
+	st := m.GetPBSClientStatus(ctx)
+	return st.InstallPath
+}
+
+func toRemotePBSConfig(ds VMDatastore) remotestorage.Config {
+	return remotestorage.Config{
+		ID:          ds.ID,
+		Name:        ds.Name,
+		Type:        remotestorage.TypePBS,
+		Enabled:     ds.Enabled,
+		Server:      ds.PBSServer,
+		Datastore:   ds.PBSDatastore,
+		Namespace:   ds.PBSNamespace,
+		AuthID:      ds.PBSAuthID,
+		Fingerprint: ds.PBSFingerprint,
+	}
+}
+
+func (m *Manager) queryPBSUsageBatch(ctx context.Context, targets []VMDatastore) map[string]remotestorage.Usage {
+	out := make(map[string]remotestorage.Usage, len(targets))
+	if len(targets) > 0 && pbsclient.FindInstalledBinary("") == "" {
+		if m.pbsAutoInstallActive.CompareAndSwap(false, true) {
+			go func() {
+				defer m.pbsAutoInstallActive.Store(false)
+				bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				_, _ = m.EnsurePBSClient(bgCtx)
+			}()
+		}
+	}
+	prov := providers.PBSProvider{ResolveBinary: m.pbsClientBinaryPath}
+	for _, ds := range targets {
+		m.mu.RLock()
+		secret := m.secrets.PBSSecrets[ds.ID]
+		m.mu.RUnlock()
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		u, _ := prov.Usage(cctx, toRemotePBSConfig(ds), secret)
+		cancel()
+		out[ds.ID] = u
+	}
+	return out
+}
+
+// requireDatastoreOnlineLocked checks that storageID is enabled and (if NFS) actively mounted.
+func (m *Manager) requireDatastoreOnlineLocked(storageID string) error {
+	id := strings.TrimSpace(storageID)
+	if id == "" {
+		return nil
+	}
+	ds, ok := m.datastores[id]
+	if !ok || ds == nil {
+		return fmt.Errorf("datastore %q not found", id)
+	}
+	if !ds.Enabled && len(ds.ContentTypes) > 0 {
+		return fmt.Errorf("datastore %q is disabled", ds.Name)
+	}
+	if ds.Type == "nfs" && ds.Path != "" {
+		if _, mounted := remotestorage.IsMountPoint(ds.Path); !mounted {
+			return fmt.Errorf("NFS datastore %q is offline (not mounted)", ds.Name)
+		}
+	}
+	return nil
 }

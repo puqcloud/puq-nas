@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
 
@@ -353,23 +354,57 @@ func (m *Manager) pumpBenchmarkQueue() {
 }
 
 func (m *Manager) updateBenchmarkJob(key, current string, completed int) {
+	var snap *DriveBenchmarkJob
 	m.benchmarkMu.Lock()
 	if job := m.benchmarkJobs[key]; job != nil {
 		job.CurrentTest = current
 		job.CompletedTests = completed
+		cp := *job
+		snap = &cp
 	}
 	m.benchmarkMu.Unlock()
+	if snap != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID:        snap.ID,
+			Zone:      jobs.ZoneStorage,
+			Title:     fmt.Sprintf("Drive Benchmark (%s)", snap.DiskName),
+			Phase:     fmt.Sprintf("Running %s (%d/3)", current, completed+1),
+			Type:      "storage_drive_benchmark",
+			Service:   "storage",
+			Target:    snap.DiskName,
+			Status:    jobs.StatusRunning,
+			Progress:  (completed * 100) / 3,
+			StartedAt: snap.StartedAt,
+		})
+	}
 }
 
 func (m *Manager) failBenchmarkJob(key string, err error) {
+	var snap *DriveBenchmarkJob
 	m.benchmarkMu.Lock()
 	if job := m.benchmarkJobs[key]; job != nil {
 		job.Status = benchmarkStatusFailed
 		job.Error = err.Error()
 		job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		job.CurrentTest = ""
+		cp := *job
+		snap = &cp
 	}
 	m.benchmarkMu.Unlock()
+	if snap != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID:         snap.ID,
+			Zone:       jobs.ZoneStorage,
+			Title:      fmt.Sprintf("Drive Benchmark (%s)", snap.DiskName),
+			Phase:      "Failed",
+			Type:       "storage_drive_benchmark",
+			Service:    "storage",
+			Target:     snap.DiskName,
+			Status:     jobs.StatusFailed,
+			Error:      err.Error(),
+			FinishedAt: snap.FinishedAt,
+		})
+	}
 	m.emitChange("benchmark_failed", "error", "Drive benchmark failed", err.Error())
 }
 
@@ -485,14 +520,31 @@ func (m *Manager) runDriveBenchmark(key string) {
 		m.failBenchmarkJob(key, fmt.Errorf("save benchmark result: %w", err))
 		return
 	}
+	var doneSnap *DriveBenchmarkJob
 	if job := m.benchmarkJobs[key]; job != nil {
 		job.Status = benchmarkStatusCompleted
 		job.Results = results
 		job.FinishedAt = now
 		job.CurrentTest = ""
 		job.CompletedTests = 3
+		cp := *job
+		doneSnap = &cp
 	}
 	m.benchmarkMu.Unlock()
+	if doneSnap != nil {
+		jobs.MirrorJob(jobs.Job{
+			ID:         doneSnap.ID,
+			Zone:       jobs.ZoneStorage,
+			Title:      fmt.Sprintf("Drive Benchmark (%s)", doneSnap.DiskName),
+			Phase:      "Completed",
+			Type:       "storage_drive_benchmark",
+			Service:    "storage",
+			Target:     doneSnap.DiskName,
+			Status:     jobs.StatusCompleted,
+			Progress:   100,
+			FinishedAt: now,
+		})
+	}
 	m.emitChange("benchmark_completed", "info", "Drive benchmark completed", fmt.Sprintf("%s: read, write and mixed tests finished.", disk.DevPath))
 }
 

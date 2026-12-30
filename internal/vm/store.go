@@ -28,6 +28,8 @@ const (
 	vmPBSVaultFile        = "vm-pbs.json"
 	vmBackupJobsVaultFile = "vm-backup-jobs.json"
 	vmOperationsVaultFile = "vm-operations.json"
+	vmPoolsVaultFile      = "vm-pools.json"
+	vmSnippetsVaultFile   = "vm-cloudinit-snippets.json"
 	maxVMLogEntries       = 500
 	defaultVMLogDir       = "/var/log/puqnas/vms"
 )
@@ -158,6 +160,8 @@ func defaultVMSettings() VMSettings {
 		DefaultBootSplashTimeoutMs: 3000,
 		CPUAlertPercent:            90,
 		MemAlertPercent:            90,
+		MaxConcurrentMigrations:    2,
+		MaxConcurrentBackups:       2,
 		NextVMID:                   100,
 	}
 }
@@ -174,6 +178,8 @@ type MetadataStore interface {
 	SavePBS(repos map[string]*PBSRepository) error
 	SaveBackupJobs(jobs map[string]*VMBackupScheduleJob) error
 	SaveOperations(ops map[string]*VMOperation) error
+	SavePools(pools map[string]*VMPool) error
+	SaveSnippets(snippets map[string]*VMCloudInitSnippet) error
 	WriteFolderVMConfig(vmDir string, cfg *VMConfig) error
 }
 
@@ -187,6 +193,8 @@ type vmPersistedState struct {
 	PBSRepos   map[string]*PBSRepository
 	BackupJobs map[string]*VMBackupScheduleJob
 	Operations map[string]*VMOperation
+	Pools      map[string]*VMPool
+	Snippets   map[string]*VMCloudInitSnippet
 }
 
 type vaultClient interface {
@@ -225,6 +233,8 @@ func (s *VaultMetadataStore) LoadAll() (*vmPersistedState, error) {
 		PBSRepos:   make(map[string]*PBSRepository),
 		BackupJobs: make(map[string]*VMBackupScheduleJob),
 		Operations: make(map[string]*VMOperation),
+		Pools:      make(map[string]*VMPool),
+		Snippets:   make(map[string]*VMCloudInitSnippet),
 	}
 	if s.client == nil {
 		return st, nil
@@ -337,6 +347,26 @@ func (s *VaultMetadataStore) LoadAll() (*vmPersistedState, error) {
 			for _, repo := range list {
 				if repo != nil && repo.ID != "" {
 					st.PBSRepos[repo.ID] = repo
+				}
+			}
+		}
+	}
+	if raw, err := s.client.ReadVaultFile(vmPoolsVaultFile); err == nil && len(raw) > 0 {
+		var list []*VMPool
+		if json.Unmarshal(raw, &list) == nil {
+			for _, pool := range list {
+				if pool != nil && pool.ID != "" {
+					st.Pools[pool.ID] = pool
+				}
+			}
+		}
+	}
+	if raw, err := s.client.ReadVaultFile(vmSnippetsVaultFile); err == nil && len(raw) > 0 {
+		var list []*VMCloudInitSnippet
+		if json.Unmarshal(raw, &list) == nil {
+			for _, sn := range list {
+				if sn != nil && sn.ID != "" {
+					st.Snippets[sn.ID] = sn
 				}
 			}
 		}
@@ -556,6 +586,28 @@ func (s *VaultMetadataStore) SaveOperations(ops map[string]*VMOperation) error {
 	return s.queueDebouncedJSON(vmOperationsVaultFile, list)
 }
 
+func (s *VaultMetadataStore) SavePools(pools map[string]*VMPool) error {
+	list := make([]*VMPool, 0, len(pools))
+	for _, p := range pools {
+		if p != nil {
+			list = append(list, p)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return s.writeJSON(vmPoolsVaultFile, list)
+}
+
+func (s *VaultMetadataStore) SaveSnippets(snippets map[string]*VMCloudInitSnippet) error {
+	list := make([]*VMCloudInitSnippet, 0, len(snippets))
+	for _, sn := range snippets {
+		if sn != nil {
+			list = append(list, sn)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return s.writeJSON(vmSnippetsVaultFile, list)
+}
+
 // WriteFolderVMConfig mirrors the sanitized vm.json directly inside the VM's folder (Docker-style parity).
 func (s *VaultMetadataStore) WriteFolderVMConfig(vmDir string, cfg *VMConfig) error {
 	if strings.TrimSpace(vmDir) == "" || cfg == nil {
@@ -603,19 +655,20 @@ func (m *Manager) appendLog(level, user, vmUUID, event string) {
 		VMUUID: vmUUID,
 		Event:  event,
 	}
-	m.mu.Lock()
-	if vmUUID != "" {
+	if vmUUID != "" && m.mu.TryRLock() {
 		if vm := m.vms[vmUUID]; vm != nil {
 			entry.VMName = vm.Name
 			entry.VMID = vm.VMID
 		}
+		m.mu.RUnlock()
 	}
+	m.logMu.Lock()
 	m.logs = append(m.logs, entry)
 	if len(m.logs) > maxVMLogEntries {
 		m.logs = m.logs[len(m.logs)-maxVMLogEntries:]
 	}
 	logsCopy := append([]VMLogEntry(nil), m.logs...)
-	m.mu.Unlock()
+	m.logMu.Unlock()
 	_ = m.store.SaveLogs(logsCopy)
 
 	lvlTag := "INFO"

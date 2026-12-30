@@ -247,7 +247,7 @@ async function executeReboot() {
 
   rebooting.value = true
   showRebootModal.value = false
-  countdownSec.value = 180
+  countdownSec.value = 600
   countdownTimer = window.setInterval(() => {
     if (countdownSec.value > 0) countdownSec.value -= 1
   }, 1000)
@@ -385,10 +385,12 @@ onBeforeUnmount(clearAllTimers)
     />
 
     <!-- Staging Progress Overlay -->
-    <div
-      v-if="applying"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-6"
-    >
+    <Teleport to="body">
+      <div
+        v-if="applying"
+        data-no-modal-drag="true"
+        class="fixed inset-0 z-[9990] pointer-events-auto flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-6"
+      >
       <div class="relative w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 space-y-4 shadow-2xl overflow-hidden">
         <WindowLoaderOverlay :loading="true" label="Staging A/B OS Update..." />
         <div class="flex items-center justify-between text-xs font-mono text-slate-400">
@@ -409,7 +411,8 @@ onBeforeUnmount(clearAllTimers)
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Teleport>
 
     <!-- Main Update Card -->
     <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3">

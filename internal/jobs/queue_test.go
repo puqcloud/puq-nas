@@ -189,3 +189,89 @@ func TestJobsUDSHTTPServer(t *testing.T) {
 	}
 	t.Fatal("enqueued job did not complete in time")
 }
+
+func TestJobsMirroredGetAndClear(t *testing.T) {
+	q := NewQueue(2, nil, nil)
+	defer q.Close()
+
+	q.UpsertMirroredJob(Job{
+		ID:     "mirror-done-1",
+		Zone:   ZoneStorage,
+		Title:  "Completed Storage Task",
+		Type:   "storage_test",
+		Target: "Pool 1",
+		Status: StatusCompleted,
+	})
+	q.UpsertMirroredJob(Job{
+		ID:     "mirror-run-1",
+		Zone:   ZoneStorage,
+		Title:  "Running Storage Task",
+		Type:   "storage_test",
+		Target: "Pool 1",
+		Status: StatusRunning,
+	})
+
+	got, ok := q.Get("mirror-done-1")
+	if !ok || got.Status != StatusCompleted {
+		t.Fatalf("expected Queue.Get to return mirrored job, got ok=%v job=%+v", ok, got)
+	}
+
+	cleared := q.ClearFinished(ZoneStorage, "admin", true)
+	if cleared != 1 {
+		t.Fatalf("expected 1 finished mirrored job cleared, got %d", cleared)
+	}
+	if _, ok := q.Get("mirror-done-1"); ok {
+		t.Fatalf("expected mirror-done-1 to be removed after ClearFinished")
+	}
+	if _, ok := q.Get("mirror-run-1"); !ok {
+		t.Fatalf("expected running mirror-run-1 to remain after ClearFinished")
+	}
+}
+
+func TestUpsertMirroredJobTerminalGuardAndRemove(t *testing.T) {
+	q := NewQueue(2, nil, nil)
+	defer q.Close()
+
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	q.UpsertMirroredJob(Job{
+		ID:        "cm-op-1",
+		Zone:      ZoneContainers,
+		Title:     "Pull Image",
+		Status:    StatusCompleted,
+		Progress:  100,
+		StartedAt: t0.Format(time.RFC3339),
+	})
+
+	// Stale/out-of-order running update with same StartedAt must NOT overwrite completed.
+	got := q.UpsertMirroredJob(Job{
+		ID:        "cm-op-1",
+		Zone:      ZoneContainers,
+		Title:     "Pull Image",
+		Status:    StatusRunning,
+		Progress:  0,
+		StartedAt: t0.Format(time.RFC3339),
+	})
+	if got.Status != StatusCompleted || got.Progress != 100 {
+		t.Fatalf("expected terminal state preserved against stale running update, got %+v", got)
+	}
+
+	// Genuinely newer run (strictly newer StartedAt) should be allowed.
+	gotNew := q.UpsertMirroredJob(Job{
+		ID:        "cm-op-1",
+		Zone:      ZoneContainers,
+		Title:     "Pull Image",
+		Status:    StatusRunning,
+		Progress:  10,
+		StartedAt: t0.Add(5 * time.Second).Format(time.RFC3339),
+	})
+	if gotNew.Status != StatusRunning || gotNew.Progress != 10 {
+		t.Fatalf("expected newer run to update job, got %+v", gotNew)
+	}
+
+	if !q.RemoveMirroredJob("cm-op-1") {
+		t.Fatal("expected RemoveMirroredJob to return true")
+	}
+	if _, ok := q.Get("cm-op-1"); ok {
+		t.Fatal("expected cm-op-1 to be removed")
+	}
+}

@@ -68,9 +68,10 @@ type managedService struct {
 	logs         *LogBuffer
 	state        string
 	pid          int
-	version      string
-	restartCount int
-	lastError    string
+	version         string
+	restartCount    int
+	unhealthyStreak int
+	lastError       string
 	healthDetail string
 	rssBytes     int64
 	startedAt    time.Time
@@ -625,9 +626,9 @@ func (m *Manager) probeHealth(ms *managedService, startedAt time.Time, grace tim
 
 	var client *http.Client
 	if manifest.SocketPath != "" {
-		client = svc.NewUnixHTTPClient(manifest.SocketPath, 2*time.Second)
+		client = svc.NewUnixHTTPClient(manifest.SocketPath, 3*time.Second)
 	} else {
-		client = &http.Client{Timeout: 2 * time.Second}
+		client = &http.Client{Timeout: 3 * time.Second}
 	}
 
 	req, err := http.NewRequest(http.MethodGet, manifest.HealthURL, nil)
@@ -638,30 +639,62 @@ func (m *Manager) probeHealth(ms *managedService, startedAt time.Time, grace tim
 	now := time.Now().UTC()
 	if err != nil {
 		m.mu.Lock()
+		prevState := ms.state
 		if ms.active && ms.state != StateStopping {
 			if time.Since(startedAt) >= grace {
-				ms.state = StateDegraded
+				ms.unhealthyStreak++
+				if ms.unhealthyStreak >= 2 {
+					ms.state = StateDegraded
+				}
 			}
 			ms.lastError = err.Error()
 			ms.healthDetail = "health check unreachable"
 			ms.updatedAt = now
 		}
+		streak := ms.unhealthyStreak
+		pid := ms.pid
+		shouldAutoRestart := ms.active && ms.state == StateDegraded && manifest.RestartPolicy == RestartAlways && !manifest.Critical && streak >= 6
 		m.mu.Unlock()
+		if prevState != StateDegraded && ms.state == StateDegraded && time.Since(startedAt) >= grace {
+			ms.logs.Append("stderr", fmt.Sprintf("WARN supervisor health check failed for %s: %v", manifest.ID, err))
+		}
+		if shouldAutoRestart && pid > 0 {
+			ms.logs.Append("stderr", fmt.Sprintf("ERROR supervisor watchdog restarting unresponsive service %s after %d failed health probes (%v)", manifest.ID, streak, err))
+			if proc, perr := os.FindProcess(pid); perr == nil {
+				_ = proc.Signal(syscall.SIGTERM)
+			}
+		}
 		return
 	}
 	defer func() { _ = res.Body.Close() }()
 
 	if res.StatusCode != http.StatusOK {
 		m.mu.Lock()
+		prevState := ms.state
 		if ms.active && ms.state != StateStopping {
 			if time.Since(startedAt) >= grace {
-				ms.state = StateDegraded
+				ms.unhealthyStreak++
+				if ms.unhealthyStreak >= 2 {
+					ms.state = StateDegraded
+				}
 			}
 			ms.lastError = fmt.Sprintf("health check returned HTTP %d", res.StatusCode)
 			ms.healthDetail = fmt.Sprintf("HTTP %d", res.StatusCode)
 			ms.updatedAt = now
 		}
+		streak := ms.unhealthyStreak
+		pid := ms.pid
+		shouldAutoRestart := ms.active && ms.state == StateDegraded && manifest.RestartPolicy == RestartAlways && !manifest.Critical && streak >= 6
 		m.mu.Unlock()
+		if prevState != StateDegraded && ms.state == StateDegraded && time.Since(startedAt) >= grace {
+			ms.logs.Append("stderr", fmt.Sprintf("WARN supervisor health check failed for %s: HTTP %d", manifest.ID, res.StatusCode))
+		}
+		if shouldAutoRestart && pid > 0 {
+			ms.logs.Append("stderr", fmt.Sprintf("ERROR supervisor watchdog restarting unresponsive service %s after %d failed health probes (HTTP %d)", manifest.ID, streak, res.StatusCode))
+			if proc, perr := os.FindProcess(pid); perr == nil {
+				_ = proc.Signal(syscall.SIGTERM)
+			}
+		}
 		return
 	}
 
@@ -669,8 +702,10 @@ func (m *Manager) probeHealth(ms *managedService, startedAt time.Time, grace tim
 	_ = json.NewDecoder(io.LimitReader(res.Body, 16*1024)).Decode(&payload)
 
 	m.mu.Lock()
+	prevState := ms.state
 	if ms.active && ms.state != StateStopping {
 		ms.state = StateRunning
+		ms.unhealthyStreak = 0
 		if payload.Version != "" {
 			ms.version = payload.Version
 		}
@@ -684,7 +719,11 @@ func (m *Manager) probeHealth(ms *managedService, startedAt time.Time, grace tim
 		ms.lastError = ""
 		ms.updatedAt = now
 	}
+	detail := ms.healthDetail
 	m.mu.Unlock()
+	if prevState == StateDegraded {
+		ms.logs.Append("stdout", fmt.Sprintf("INFO supervisor service %s recovered (%s)", manifest.ID, detail))
+	}
 }
 
 func scanLogPipe(wg *sync.WaitGroup, r io.Reader, stream string, logs *LogBuffer) {

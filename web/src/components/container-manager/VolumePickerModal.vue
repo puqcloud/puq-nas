@@ -346,7 +346,7 @@ onMounted(() => {
             <button
               type="button"
               :disabled="creatingDirBusy || !newDirName.trim()"
-              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-sky-600 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+              class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
               @click="createFolder"
             >
               <PuqLoader variant="spinner" v-if="creatingDirBusy" class="w-3 h-3" />
@@ -476,7 +476,7 @@ onMounted(() => {
           <button
             type="button"
             :disabled="!canConfirm"
-            class="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            class="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0077e6] hover:bg-[#0066cc] text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             @click="confirmSelection"
           >
             <Check class="w-3.5 h-3.5" />

@@ -23,6 +23,7 @@ import ActionButton from '../components/ActionButton.vue'
 import InlineErrorAlert from '../components/InlineErrorAlert.vue'
 import WindowLoaderOverlay from '../components/WindowLoaderOverlay.vue'
 import PuqModal from '../components/ui/PuqModal.vue'
+import PuqConfirmModal from '../components/PuqConfirmModal.vue'
 import { onServerEvent } from '../desktop/useEventStream'
 import type {
   AppId,
@@ -345,7 +346,16 @@ const memComp = computed(() => {
 })
 
 // Network charts (all interfaces or selected interface).
-const netIfaces = computed(() => (props.telemetry?.net_rates || []).map((n) => n.name))
+const showVirtualNetIfaces = ref(false)
+const procGrouped = ref(true)
+const collapsedProcGroups = ref<Record<string, boolean>>({})
+
+const netIfaces = computed(() => {
+  const rates = props.telemetry?.net_rates || []
+  return rates
+    .filter((n) => showVirtualNetIfaces.value || !n.virtual)
+    .map((n) => n.name)
+})
 
 const netRxHistory = computed(() =>
   props.history.map((h) => {
@@ -614,6 +624,23 @@ const filteredProcesses = computed(() => {
     if (procSortBy.value === 'name') return a.name.localeCompare(b.name)
     return b.rss_bytes - a.rss_bytes
   })
+})
+
+const groupedProcesses = computed(() => {
+  const defs: Array<{ key: string; title: string; items: ProcessInfo[]; totalCpuSec: number; totalRss: number }> = [
+    { key: 'vm', title: 'Virtual Machines', items: [], totalCpuSec: 0, totalRss: 0 },
+    { key: 'container', title: 'Containers', items: [], totalCpuSec: 0, totalRss: 0 },
+    { key: 'system', title: 'PUQ-NAS & System Services', items: [], totalCpuSec: 0, totalRss: 0 },
+  ]
+  const map = new Map(defs.map((d) => [d.key, d]))
+  for (const p of filteredProcesses.value) {
+    const key = p.group === 'vm' || p.group === 'container' ? p.group : 'system'
+    const bucket = map.get(key)!
+    bucket.items.push(p)
+    bucket.totalCpuSec += p.cpu_time_sec
+    bucket.totalRss += p.rss_bytes
+  }
+  return defs.filter((d) => d.items.length > 0)
 })
 
 const filteredServices = computed(() => {
@@ -1025,9 +1052,13 @@ onBeforeUnmount(() => {
               <span class="font-semibold text-slate-300 uppercase">Network Throughput (LAN)</span>
               <div class="flex items-center gap-3">
                 <select v-model="selectedNetIface" class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-mono">
-                  <option value="__all__">All Interfaces</option>
+                  <option value="__all__">All Physical Interfaces</option>
                   <option v-for="iface in netIfaces" :key="iface" :value="iface">{{ iface }}</option>
                 </select>
+                <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                  <input v-model="showVirtualNetIfaces" type="checkbox" class="accent-indigo-500" />
+                  <span>Show virtual interfaces</span>
+                </label>
                 <span class="font-mono text-[11px] text-emerald-300">Rx {{ formatRate(currentNetRx) }}</span>
                 <span class="font-mono text-[11px] text-indigo-300">Tx {{ formatRate(currentNetTx) }}</span>
               </div>
@@ -1705,7 +1736,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="taskTab === 'processes'" class="space-y-3">
-          <div class="flex flex-wrap gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <input v-model="procSearch" type="text" placeholder="Search process or PID..." class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs" />
             <select v-model="procSortBy" class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs">
               <option value="rss">Sort by Memory</option>
@@ -1713,8 +1744,62 @@ onBeforeUnmount(() => {
               <option value="pid">Sort by PID</option>
               <option value="name">Sort by Name</option>
             </select>
+            <button
+              type="button"
+              class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+              @click="procGrouped = !procGrouped"
+            >
+              {{ procGrouped ? 'View: Grouped' : 'View: Flat' }}
+            </button>
           </div>
-          <div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
+          <div v-if="procGrouped" class="space-y-2.5">
+            <div v-for="grp in groupedProcesses" :key="grp.key" class="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/60">
+              <button
+                type="button"
+                class="flex w-full items-center justify-between bg-slate-900/90 px-3 py-2 text-left text-xs font-semibold text-slate-200 hover:bg-slate-900 cursor-pointer"
+                @click="collapsedProcGroups[grp.key] = !collapsedProcGroups[grp.key]"
+              >
+                <span>{{ collapsedProcGroups[grp.key] ? '▸' : '▾' }} {{ grp.title }} ({{ grp.items.length }})</span>
+                <span class="font-mono text-[11px] font-normal text-slate-400">
+                  CPU {{ grp.totalCpuSec.toFixed(1) }}s · RAM {{ formatSysBytes(grp.totalRss) }}
+                </span>
+              </button>
+              <div v-if="!collapsedProcGroups[grp.key]" class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-900/50 text-slate-400 uppercase">
+                    <tr>
+                      <th class="px-3 py-2">PID</th>
+                      <th class="px-3 py-2">Process / Label</th>
+                      <th class="px-3 py-2">User</th>
+                      <th class="px-3 py-2">CPU Time</th>
+                      <th class="px-3 py-2">Memory</th>
+                      <th class="px-3 py-2">Status</th>
+                      <th class="px-3 py-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-800/70">
+                    <tr v-for="p in grp.items" :key="p.pid">
+                      <td class="px-3 py-2 font-mono text-slate-400">{{ p.pid }}</td>
+                      <td class="px-3 py-2 font-medium" :title="p.command">
+                        <span>{{ p.name }}</span>
+                        <span v-if="p.group_label && p.group === 'vm'" class="ml-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">{{ p.group_label }}</span>
+                      </td>
+                      <td class="px-3 py-2 font-mono text-slate-400">{{ p.user }}</td>
+                      <td class="px-3 py-2 font-mono">{{ p.cpu_time_sec.toFixed(1) }}s</td>
+                      <td class="px-3 py-2 font-mono">{{ formatSysBytes(p.rss_bytes) }}</td>
+                      <td class="px-3 py-2 font-mono">{{ p.status }}</td>
+                      <td class="px-3 py-2 text-right">
+                        <ActionButton size="xs" variant="danger" :disabled="p.protected" :title="p.protected ? 'Protected system process' : 'Terminate process'" @click="confirmEndPID = p">
+                          End Task
+                        </ActionButton>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+          <div v-else class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
             <table class="w-full text-left text-xs">
               <thead class="bg-slate-900 text-slate-400 uppercase">
                 <tr>
@@ -1936,15 +2021,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Confirm End Task -->
-    <div v-if="confirmEndPID" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4" @click.self="!endingTask && (confirmEndPID = null)">
-      <div class="relative w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-3 text-xs shadow-2xl overflow-hidden">
-        <WindowLoaderOverlay :loading="endingTask" label="Terminating process..." />
-        <div class="font-semibold">End process {{ confirmEndPID.name }} (PID {{ confirmEndPID.pid }})?</div>
-        <p class="text-slate-400">Sending SIGTERM gracefully requests this process to exit.</p>
-        <div class="flex justify-end gap-2"><ActionButton size="xs" :disabled="endingTask" @click="confirmEndPID = null">Cancel</ActionButton><ActionButton size="xs" variant="danger" :loading="endingTask" @click="endProcess(confirmEndPID)">End Task</ActionButton></div>
-      </div>
-    </div>
+    <PuqConfirmModal
+      :open="Boolean(confirmEndPID)"
+      :title="`End process ${confirmEndPID?.name || ''} (PID ${confirmEndPID?.pid || ''})?`"
+      message="Sending SIGTERM gracefully requests this process to exit."
+      confirm-label="End Task"
+      variant="danger"
+      :loading="endingTask"
+      :default-cancel="true"
+      @cancel="confirmEndPID = null"
+      @confirm="confirmEndPID && endProcess(confirmEndPID)"
+    />
 
     <!-- Per-Sensor Threshold Override Modal -->
     <PuqModal

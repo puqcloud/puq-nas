@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/system"
 )
@@ -83,6 +84,8 @@ type VolumeRecord struct {
 	CreatedAt               string `json:"created_at"`
 	LastScrubAt             string `json:"last_scrub_at,omitempty"`
 	LastScrubResult         string `json:"last_scrub_result,omitempty"`
+	ScrubRecommended        bool   `json:"scrub_recommended,omitempty"`
+	UncleanCacheDiscardAt   string `json:"unclean_cache_discard_at,omitempty"`
 }
 
 // ScrubSchedule describes automatic periodic Data Scrubbing policy.
@@ -191,6 +194,7 @@ type PoolView struct {
 type VolumeView struct {
 	VolumeRecord
 	Mounted            bool                             `json:"mounted"`
+	ReadOnly           bool                             `json:"read_only,omitempty"`
 	TotalBytes         uint64                           `json:"total_bytes"`
 	UsedBytes          uint64                           `json:"used_bytes"`
 	FreeBytes          uint64                           `json:"free_bytes"`
@@ -221,9 +225,10 @@ type StorageDiskView struct {
 	PoolID         string `json:"pool_id,omitempty"`
 	PoolName       string `json:"pool_name,omitempty"`
 	FreeDataBytes  uint64 `json:"free_data_bytes"`
-	InSystemRAID   bool   `json:"in_system_raid"`
-	USBMode        string `json:"usb_mode,omitempty"`
-	ConflictReason string `json:"conflict_reason,omitempty"`
+	InSystemRAID   bool           `json:"in_system_raid"`
+	USBMode        string         `json:"usb_mode,omitempty"`
+	ConflictReason string         `json:"conflict_reason,omitempty"`
+	ActiveJob      *PoolJobStatus `json:"active_job,omitempty"`
 }
 
 // VolumeUsageInfo summarizes structured `btrfs filesystem usage -b` output and subvolumes.
@@ -368,6 +373,7 @@ type Manager struct {
 	activeMigration  *LocationMigrationJob
 	migrationCancel  context.CancelFunc
 	appsEngineNotify func(ctx context.Context, action, volumeID string, detached bool) error
+	vmEngineNotify   func(ctx context.Context, volumeID string) error
 
 	autoReplaceMu      sync.Mutex
 	autoReplaceRunning bool
@@ -377,7 +383,8 @@ type Manager struct {
 	sfMu         sync.Mutex
 	sfCacheMu    sync.Mutex
 	sfHookMu     sync.Mutex
-	sfUsageCache map[string]cachedUserUsage
+	sfUsageCache    map[string]cachedUserUsage
+	sfUsageInFlight map[string]chan struct{}
 	btrfsCmdHook func(args []string) error
 	aclCmdHook   func(args []string) error
 	volumesHook  func() ([]VolumeView, error)
@@ -654,10 +661,17 @@ func (m *Manager) updateConfig(fn func(*PoolsConfig) error) error {
 		m.cfgMu.Unlock()
 		return err
 	}
+	beforeRaw, _ := json.Marshal(cfg)
 	if err := fn(&cfg); err != nil {
 		unlockFlock()
 		m.cfgMu.Unlock()
 		return err
+	}
+	afterRaw, _ := json.Marshal(cfg)
+	if len(beforeRaw) > 0 && bytes.Equal(beforeRaw, afterRaw) {
+		unlockFlock()
+		m.cfgMu.Unlock()
+		return nil
 	}
 	err = m.saveConfigUnlocked(cfg)
 	unlockFlock()
@@ -749,6 +763,29 @@ func isReservedCacheOrSpareLabel(label string) bool {
 	return strings.HasPrefix(label, "PUQNAS-CACHE") || strings.HasPrefix(label, "PUQNAS-SPARE")
 }
 
+func isPartitionPresentInSysfs(partDev, sysRoot string, checkSysfs bool, byDev map[string]system.DiskInfo) bool {
+	if partDev == "" {
+		return false
+	}
+	diskDev, _ := partitionDiskAndNumber(partDev)
+	if len(byDev) > 0 && diskDev != "" {
+		if _, ok := byDev[diskDev]; !ok {
+			return false
+		}
+	}
+	if checkSysfs {
+		if sysRoot == "" {
+			sysRoot = "/sys"
+		}
+		if _, err := os.Stat(filepath.Join(sysRoot, "class", "block")); err == nil {
+			if _, err := os.Stat(filepath.Join(sysRoot, "class", "block", filepath.Base(partDev))); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // reconcilePoolsWithLiveStorage updates stored pool/layer disk membership when kernel /dev/sdX
 // device letters shift across reboots or hotplug events — covering both MD RAID layers and
 // MD-less basic/jbod layers via live LVM PVs, dm-slave dependencies, GPT PARTLABEL/PARTUUID,
@@ -757,6 +794,7 @@ func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, ar
 	if cfg == nil || len(cfg.Pools) == 0 {
 		return false, nil
 	}
+	hasSysRoot := sysRoot != "" || len(disks) > 0
 	if sysRoot == "" {
 		sysRoot = "/sys"
 	}
@@ -865,6 +903,9 @@ func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, ar
 						continue
 					}
 					partDev := filepath.Join("/dev", partName)
+					if !isPartitionPresentInSysfs(partDev, sysRoot, hasSysRoot, byDev) {
+						continue
+					}
 					if !partSet[partDev] {
 						partSet[partDev] = true
 						liveParts = append(liveParts, partDev)
@@ -873,13 +914,13 @@ func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, ar
 						poolDiskSet[diskDev] = true
 					}
 				}
+				sort.Strings(liveParts)
+				if !equalStringSlice(layer.Partitions, liveParts) {
+					layer.Partitions = liveParts
+					changed = true
+				}
 				if len(liveParts) > 0 {
 					poolHasLiveLayer = true
-					sort.Strings(liveParts)
-					if !equalStringSlice(layer.Partitions, liveParts) {
-						layer.Partitions = liveParts
-						changed = true
-					}
 					var partUUIDs []string
 					for _, lp := range liveParts {
 						if ent, ok := entryByPath[lp]; ok && ent.PartUUID != "" {
@@ -999,7 +1040,7 @@ func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, ar
 			}
 		}
 
-		if poolHasLiveLayer && len(poolDiskSet) > 0 {
+		if len(poolDiskSet) > 0 || poolHasLiveLayer {
 			liveDisks := make([]string, 0, len(poolDiskSet))
 			for d := range poolDiskSet {
 				liveDisks = append(liveDisks, d)
@@ -1008,6 +1049,17 @@ func reconcilePoolsWithLiveStorage(cfg *PoolsConfig, disks []system.DiskInfo, ar
 			sort.Strings(liveDisks)
 			if !equalStringSlice(p.Disks, liveDisks) {
 				p.Disks = liveDisks
+				changed = true
+			}
+		} else if len(disks) > 0 && len(p.Disks) > 0 {
+			var present []string
+			for _, dPath := range p.Disks {
+				if _, ok := byDev[dPath]; ok {
+					present = append(present, dPath)
+				}
+			}
+			if !equalStringSlice(p.Disks, present) {
+				p.Disks = present
 				changed = true
 			}
 		}
@@ -1717,7 +1769,7 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 		byDev[d.DevPath] = d
 	}
 
-	// Detect kernel-failed/evicted RAID members and auto-record as Deactivated (keyed by DiskUUID when available).
+	// Detect kernel-failed/evicted RAID members and auto-record as Deactivated BEFORE pruning resolved absent entries.
 	failedDisks := extractFailedMDDisks(sysInfo.Arrays, cfg.Pools)
 	var newDeactivated []struct {
 		key     string
@@ -1750,6 +1802,9 @@ func (m *Manager) collectOverview() (StorageOverview, error) {
 		for _, item := range newDeactivated {
 			go m.emitChange("disk_deactivated", "warning", fmt.Sprintf("Drive %s deactivated", item.devPath), item.reason)
 		}
+	}
+	if pruneResolvedDeactivatedDisks(&cfg, sysInfo.Disks, sysInfo.Arrays) {
+		cfgChanged = true
 	}
 
 	// Auto-promote any USB disk that is already part of system RAID (md0/md1) or pools/caches/hotspares to Internal Storage.
@@ -3077,7 +3132,7 @@ func (m *Manager) EnsureNativePoolsMounted() bool {
 	}
 	needMount := false
 	for _, v := range cfg.Volumes {
-		if m.isDeletingVolume(v.ID) {
+		if m.isDeletingVolume(v.ID) || m.isPoolCrashed(v.PoolID, cfg) {
 			continue
 		}
 		if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); !mounted {
@@ -3134,7 +3189,7 @@ func (m *Manager) autoMountNativePoolsCount(passphrase string) int {
 	}
 	mountedCount := 0
 	for _, v := range cfg.Volumes {
-		if m.isDeletingVolume(v.ID) {
+		if m.isDeletingVolume(v.ID) || m.isPoolCrashed(v.PoolID, cfg) {
 			continue
 		}
 		if mounted, _, _, _ := inspectBtrfsMount(v.MountPath); mounted {
@@ -3270,6 +3325,19 @@ func (m *Manager) StartScrub(volID string) (*ScrubStatus, error) {
 	m.scrubs[volID] = st
 	m.mu.Unlock()
 	m.recordVolumeOp(volID, "scrub", "running", st.StartedAt, "", "Phase 1: running btrfs scrub", "", "")
+	jobs.MirrorJob(jobs.Job{
+		ID:        "storage-scrub-" + volID,
+		Zone:      jobs.ZoneStorage,
+		Title:     "Data Scrubbing (" + vol.Name + ")",
+		Phase:     st.Note,
+		Type:      "storage_scrub",
+		Service:   "storage",
+		Target:    vol.Name,
+		Status:    jobs.StatusRunning,
+		Progress:  10,
+		CreatedAt: st.StartedAt,
+		StartedAt: st.StartedAt,
+	})
 
 	go func(v VolumeRecord, p *PoolRecord, startedAt string) {
 		if err := runCmd("", nil, "btrfs", "scrub", "start", "-B", v.MountPath); err != nil {
@@ -3318,11 +3386,33 @@ func (m *Manager) StartScrub(volID string) (*ScrubStatus, error) {
 
 func (m *Manager) setScrubState(volID, state, note string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if cur, ok := m.scrubs[volID]; ok {
 		cur.State = state
 		cur.Note = note
 	}
+	m.mu.Unlock()
+	jStatus := jobs.StatusRunning
+	pct := 55
+	switch state {
+	case "completed":
+		jStatus = jobs.StatusCompleted
+		pct = 100
+	case "failed":
+		jStatus = jobs.StatusFailed
+	case "cancelled":
+		jStatus = jobs.StatusCancelled
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:       "storage-scrub-" + volID,
+		Zone:     jobs.ZoneStorage,
+		Title:    "Data Scrubbing (" + volID + ")",
+		Phase:    note,
+		Type:     "storage_scrub",
+		Service:  "storage",
+		Target:   volID,
+		Status:   jStatus,
+		Progress: pct,
+	})
 }
 
 // ReadSMART runs `smartctl -j -i -H -A` on a physical disk safely.

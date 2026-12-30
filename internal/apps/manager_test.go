@@ -654,3 +654,59 @@ func TestAppCenterAndContainerManagerRBAC(t *testing.T) {
 		t.Fatalf("expected 403 for guest mutation, got %d", recGuest.Code)
 	}
 }
+
+func TestAppPlatformSecurityAndTaskCallbacks(t *testing.T) {
+	// 1. sanitizeProxyDetail strips internal host paths and socket details
+	raw := "dial unix /run/puqnas/apps/hello/app.sock: connect: connection refused (/mnt/volumes/vol1)"
+	sanitized := sanitizeProxyDetail(raw)
+	if strings.Contains(sanitized, "/run/puqnas") || strings.Contains(sanitized, "/mnt/") || strings.Contains(sanitized, "dial unix") {
+		t.Fatalf("expected sanitized detail to strip internal paths, got %q", sanitized)
+	}
+
+	// 2. normalizeOverlapPolicy accepts skip, queue, cancel_previous and rejects invalid
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", "skip", true},
+		{"skip", "skip", true},
+		{"QUEUE", "queue", true},
+		{"cancel_previous", "cancel_previous", true},
+		{"invalid_policy", "", false},
+	} {
+		got, err := normalizeOverlapPolicy(tc.in)
+		if (err == nil) != tc.ok {
+			t.Fatalf("normalizeOverlapPolicy(%q) err=%v wantOk=%v", tc.in, err, tc.ok)
+		}
+		if tc.ok && got != tc.want {
+			t.Fatalf("normalizeOverlapPolicy(%q)=%q want=%q", tc.in, got, tc.want)
+		}
+	}
+
+	// 3. InvokeAppTaskCallback calls /_puq/v1/tasks/{id}/{action} over unix socket
+	sockDir := t.TempDir()
+	sockPath := filepath.Join(sockDir, "app.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var calledPath string
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calledPath = r.Method + " " + r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	if err := InvokeAppTaskCallback(context.Background(), sockPath, "task-42", "run"); err != nil {
+		t.Fatalf("InvokeAppTaskCallback failed: %v", err)
+	}
+	if calledPath != "POST /_puq/v1/tasks/task-42/run" {
+		t.Fatalf("unexpected callback request: %q", calledPath)
+	}
+}

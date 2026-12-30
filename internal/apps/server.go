@@ -96,6 +96,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/update", s.handleAppUpdate)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/ports", s.handleAppPorts)
 	s.mux.HandleFunc("PUT /api/v1/apps/{id}/gpus", s.handleAppGPUsPut)
+	s.mux.HandleFunc("GET /api/v1/apps/hardware/inventory", s.handleAppsHardwareInventory)
+	s.mux.HandleFunc("PUT /api/v1/apps/{id}/hardware", s.handleAppHardwarePut)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/move-storage", s.handleAppMoveStorage)
+	s.mux.HandleFunc("POST /api/v1/apps/{id}/rollback", s.handleAppRollback)
+	s.mux.HandleFunc("GET /api/v1/apps/widgets", s.handleAppsWidgetsList)
 	s.mux.HandleFunc("GET /api/v1/apps/{id}/instances", s.handleAppInstancesList)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/instances/{username}/start", s.handleAppInstanceStart)
 	s.mux.HandleFunc("POST /api/v1/apps/{id}/instances/{username}/stop", s.handleAppInstanceStop)
@@ -113,6 +118,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /internal/v1/docker/images/prune", s.handleInternalDockerImagesPrune)
 	s.mux.HandleFunc("POST /internal/v1/docker/volumes/quota/trim", s.handleInternalDockerQuotaVolumesTrim)
 	s.mux.HandleFunc("POST /internal/v1/apps/auto-update", s.handleInternalAutoUpdate)
+	s.mux.HandleFunc("GET /internal/v1/apps/sdk-schedules", s.handleInternalSDKSchedulesList)
+	s.mux.HandleFunc("POST /internal/v1/apps/sdk-schedules/{app_id}/{name}/trigger", s.handleInternalSDKScheduleTrigger)
 	s.mux.HandleFunc("DELETE /internal/v1/apps/users/{username}", s.handleInternalUserDelete)
 
 	s.mux.HandleFunc("/app/{id}", s.handleAppProxy)
@@ -316,7 +323,7 @@ func writeIconResponse(w http.ResponseWriter, data []byte, mediaType string) {
 		mediaType = "image/svg+xml"
 	}
 	w.Header().Set("Content-Type", mediaType)
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
@@ -426,6 +433,21 @@ func (s *Server) handleAppCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInternalEngineQuiesce(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		VolumeID string `json:"volume_id"`
+		Detached bool   `json:"detached"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
+	}
+	if strings.TrimSpace(body.VolumeID) != "" {
+		if err := s.mgr.QuiesceVolume(r.Context(), body.VolumeID, body.Detached); err != nil {
+			writeAppError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeAppJSON(w, http.StatusOK, map[string]any{"quiesced": true, "volume_id": body.VolumeID})
+		return
+	}
 	if err := s.mgr.QuiesceEngine(r.Context()); err != nil {
 		writeAppError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -632,6 +654,119 @@ func (s *Server) handleAppsGPUsList(w http.ResponseWriter, r *http.Request) {
 	writeAppJSON(w, http.StatusOK, map[string]any{"gpus": s.mgr.ListAvailableGPUs(r.Context())})
 }
 
+func (s *Server) handleAppsHardwareInventory(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	writeAppJSON(w, http.StatusOK, CollectHardwareInventory("", ""))
+}
+
+func (s *Server) handleAppHardwarePut(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body HardwareBindings
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	view, err := s.mgr.UpdateAppHardware(r.Context(), r.PathValue("id"), body)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrAppNotFound) {
+			status = http.StatusNotFound
+		} else if strings.Contains(strings.ToLower(err.Error()), "claimed") || strings.Contains(strings.ToLower(err.Error()), "conflict") {
+			status = http.StatusConflict
+		}
+		writeAppError(w, status, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"app": view})
+}
+
+func isAsyncAppReq(r *http.Request) bool {
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("async")))
+	return q == "1" || q == "true"
+}
+
+func (s *Server) handleAppMoveStorage(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body struct {
+		SlotID          string `json:"slot_id"`
+		TargetVolumeID  string `json:"target_volume_id"`
+		TargetMountPath string `json:"target_mount_path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		writeAppError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "move_storage", "Moving application storage...")
+		go func() {
+			if _, err := s.mgr.MoveAppSlotStorage(context.Background(), appID, body.SlotID, body.TargetVolumeID, body.TargetMountPath); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+				return
+			}
+			s.mgr.CompleteBackgroundOp(appID, "Application storage moved.")
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	view, err := s.mgr.MoveAppSlotStorage(r.Context(), appID, body.SlotID, body.TargetVolumeID, body.TargetMountPath)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"app": view})
+}
+
+func (s *Server) handleAppRollback(w http.ResponseWriter, r *http.Request) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "rollback", "Rolling back application...")
+		go func() {
+			if _, err := s.mgr.RollbackAppUpdate(context.Background(), appID); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+				return
+			}
+			s.mgr.CompleteBackgroundOp(appID, "Application rolled back.")
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	view, err := s.mgr.RollbackAppUpdate(r.Context(), appID)
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"app": view})
+}
+
+func (s *Server) handleAppsWidgetsList(w http.ResponseWriter, r *http.Request) {
+	user := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
+	if user == "" {
+		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	isAdmin := strings.EqualFold(r.Header.Get("X-PUQ-Is-Admin"), "true")
+	allowed := strings.Split(r.Header.Get("X-PUQ-Allowed-Apps"), ",")
+	writeAppJSON(w, http.StatusOK, map[string]any{"widgets": s.mgr.ListAppWidgets(r.Context(), isAdmin, allowed)})
+}
+
 func (s *Server) handleAppGPUsPut(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(w, r) {
 		return
@@ -774,6 +909,16 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, http.StatusBadRequest, "catalog_id or multipart package is required")
 		return
 	}
+	if isAsyncAppReq(r) {
+		s.mgr.StartBackgroundOp(targetID, targetID, "install", "Preparing installation...")
+		go func() {
+			if _, err := s.mgr.InstallCatalogApp(context.Background(), targetID, actor, req); err != nil {
+				s.mgr.FailBackgroundOp(targetID, err)
+			}
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + targetID, "app_id": targetID, "status": "running"})
+		return
+	}
 	app, err := s.mgr.InstallCatalogApp(r.Context(), targetID, actor, req)
 	if err != nil {
 		writeAppServiceError(w, err)
@@ -786,7 +931,24 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(w, r) {
 		return
 	}
-	app, err := s.mgr.StartApp(r.Context(), r.PathValue("id"))
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "start", "Starting application...")
+		go func() {
+			if _, err := s.mgr.StartApp(context.Background(), appID); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+				return
+			}
+			s.mgr.CompleteBackgroundOp(appID, "Application started.")
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	app, err := s.mgr.StartApp(r.Context(), appID)
 	if err != nil {
 		writeAppServiceError(w, err)
 		return
@@ -798,7 +960,24 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(w, r) {
 		return
 	}
-	app, err := s.mgr.StopApp(r.Context(), r.PathValue("id"))
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "stop", "Stopping application...")
+		go func() {
+			if _, err := s.mgr.StopApp(context.Background(), appID); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+				return
+			}
+			s.mgr.CompleteBackgroundOp(appID, "Application stopped.")
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	app, err := s.mgr.StopApp(r.Context(), appID)
 	if err != nil {
 		writeAppServiceError(w, err)
 		return
@@ -810,7 +989,24 @@ func (s *Server) handleAppRestart(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(w, r) {
 		return
 	}
-	app, err := s.mgr.RestartApp(r.Context(), r.PathValue("id"))
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "restart", "Restarting application...")
+		go func() {
+			if _, err := s.mgr.RestartApp(context.Background(), appID); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+				return
+			}
+			s.mgr.CompleteBackgroundOp(appID, "Application restarted.")
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	app, err := s.mgr.RestartApp(r.Context(), appID)
 	if err != nil {
 		writeAppServiceError(w, err)
 		return
@@ -877,7 +1073,22 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body)
 	actor := strings.TrimSpace(r.Header.Get("X-PUQ-User"))
 	clientIP := strings.TrimSpace(r.Header.Get("X-PUQ-Client-IP"))
-	app, err := s.mgr.UpdateApp(r.Context(), r.PathValue("id"), actor, clientIP, body.AcceptEULA, false)
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "update", "Updating application...")
+		go func() {
+			if _, err := s.mgr.UpdateApp(context.Background(), appID, actor, clientIP, body.AcceptEULA, false); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+			}
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	app, err := s.mgr.UpdateApp(r.Context(), appID, actor, clientIP, body.AcceptEULA, false)
 	if err != nil {
 		writeAppServiceError(w, err)
 		return
@@ -916,11 +1127,41 @@ func (s *Server) handleInternalAutoUpdate(w http.ResponseWriter, r *http.Request
 	writeAppJSON(w, http.StatusOK, map[string]string{"summary": summary})
 }
 
+func (s *Server) handleInternalSDKSchedulesList(w http.ResponseWriter, _ *http.Request) {
+	writeAppJSON(w, http.StatusOK, map[string]any{"schedules": s.mgr.ListActiveSDKSchedules()})
+}
+
+func (s *Server) handleInternalSDKScheduleTrigger(w http.ResponseWriter, r *http.Request) {
+	appID := r.PathValue("app_id")
+	name := r.PathValue("name")
+	task, code, err := s.mgr.TriggerSDKSchedule(r.Context(), appID, name, "cron")
+	if err != nil {
+		writeAppError(w, code, err.Error())
+		return
+	}
+	writeAppJSON(w, http.StatusAccepted, map[string]any{"task": task})
+}
+
 func (s *Server) handleAppRepair(w http.ResponseWriter, r *http.Request) {
 	if !requireAdmin(w, r) {
 		return
 	}
-	app, err := s.mgr.RepairApp(r.Context(), r.PathValue("id"))
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "repair", "Repairing application...")
+		go func() {
+			if _, err := s.mgr.RepairApp(context.Background(), appID); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+			}
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	app, err := s.mgr.RepairApp(r.Context(), appID)
 	if err != nil {
 		writeAppServiceError(w, err)
 		return
@@ -952,7 +1193,22 @@ func (s *Server) handleAppUninstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deleteData := r.URL.Query().Get("delete_data") == "true" || r.URL.Query().Get("delete_data") == "1"
-	if err := s.mgr.UninstallApp(r.Context(), r.PathValue("id"), deleteData); err != nil {
+	appID := r.PathValue("id")
+	if isAsyncAppReq(r) {
+		appName := appID
+		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
+			appName = app.Name
+		}
+		s.mgr.StartBackgroundOp(appID, appName, "uninstall", "Uninstalling application...")
+		go func() {
+			if err := s.mgr.UninstallApp(context.Background(), appID, deleteData); err != nil {
+				s.mgr.FailBackgroundOp(appID, err)
+			}
+		}()
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		return
+	}
+	if err := s.mgr.UninstallApp(r.Context(), appID, deleteData); err != nil {
 		writeAppServiceError(w, err)
 		return
 	}

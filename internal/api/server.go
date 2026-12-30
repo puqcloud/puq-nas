@@ -26,7 +26,9 @@ import (
 	"github.com/puqcloud/puq-nas/internal/drivers"
 	"github.com/puqcloud/puq-nas/internal/events"
 	"github.com/puqcloud/puq-nas/internal/installer"
+	"github.com/puqcloud/puq-nas/internal/jobs"
 	"github.com/puqcloud/puq-nas/internal/notifications"
+	"github.com/puqcloud/puq-nas/internal/remotestorage"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/storage"
 	"github.com/puqcloud/puq-nas/internal/supervisor"
@@ -40,7 +42,10 @@ import (
 // DefaultAddr is the default listening address for the PUQ-NAS management web service.
 const DefaultAddr = ":3035"
 
-const sessionCookieName = "puqnas_session"
+const (
+	sessionCookieName    = "puqnas_session"
+	appSessionCookieName = "puqnas_app_session"
+)
 
 // Server wraps the HTTP/HTTPS management API and embedded SPA handler.
 type Server struct {
@@ -64,8 +69,13 @@ type Server struct {
 	sensorAlarms       *system.SensorAlarmEngine
 	fanController      *fancontrol.Controller
 	drivers            *drivers.Manager
-	updater            *update.Manager
-	recoveryMD0Dir     string
+	updater                  *update.Manager
+	remoteStorage            *remotestorage.Manager
+	remoteStorageMu          sync.Mutex
+	remoteStorageMountedOnce atomic.Bool
+	vmHTTP                   *http.Client
+	appsHTTP                 *http.Client
+	recoveryMD0Dir           string
 	bootID             string
 	stopCh             chan struct{}
 	startOnce          sync.Once
@@ -74,6 +84,10 @@ type Server struct {
 	storageInitPhase   atomic.Value
 	bootUSBMu          sync.Mutex
 	bootUSBProgress    BootUSBFlashProgress
+	pbsInstallMu       sync.Mutex
+	pbsInstallRunning  bool
+	pbsInstallDone     chan struct{}
+	pbsInstallErr      error
 }
 
 // NewServer constructs a configured Server instance for installer, recovery, or runtime modes.
@@ -188,7 +202,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 					srv.notifications.Add("Storage", reason, severity, title, detail, detail, "storage-manager", "storage")
 				}
 			})
-			appsEngineClient := svc.NewUnixHTTPClient("/run/puqnas/sockets/apps.sock", 60*time.Second)
+			appsEngineClient := svc.SharedUnixHTTPClient("/run/puqnas/sockets/apps.sock", 60*time.Second)
 			srv.storage.SetAppsEngineNotifier(func(ctx context.Context, action, volumeID string, detached bool) error {
 				if _, err := os.Stat("/run/puqnas/sockets/apps.sock"); err != nil {
 					return nil
@@ -217,6 +231,30 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 				}
 				return nil
 			})
+			vmEngineClient := svc.SharedUnixHTTPClient("/run/puqnas/sockets/vm.sock", 15*time.Second)
+			srv.storage.SetVMEngineNotifier(func(ctx context.Context, volumeID string) error {
+				if _, err := os.Stat("/run/puqnas/sockets/vm.sock"); err != nil {
+					return nil
+				}
+				raw, _ := json.Marshal(map[string]any{
+					"volume_id": volumeID,
+				})
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/v1/vms/quiesce-volume", bytes.NewReader(raw))
+				if err != nil {
+					return err
+				}
+				req.Header.Set("Content-Type", "application/json")
+				res, err := vmEngineClient.Do(req)
+				if err != nil {
+					return nil
+				}
+				defer func() { _ = res.Body.Close() }()
+				if res.StatusCode >= 400 {
+					body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+					return fmt.Errorf("vm engine quiesce HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
+				}
+				return nil
+			})
 			srv.drivers = drivers.NewManager(srv.runtime, drivers.ManagerOptions{
 				ResolveSystemAppsDir: func() (string, error) {
 					return srv.storage.ResolveConfiguredRoleDir(storage.RoleSystemApps)
@@ -235,6 +273,33 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 				},
 				OnProgress: func(op drivers.DriverOperationProgress) {
 					srv.events.Publish("drivers.progress", op)
+					st := jobs.StatusRunning
+					switch op.State {
+					case "completed":
+						st = jobs.StatusCompleted
+					case "failed":
+						st = jobs.StatusFailed
+					case "cancelled":
+						st = jobs.StatusCancelled
+					}
+					jobs.MirrorJob(jobs.Job{
+						ID:          "driver-" + op.DriverID,
+						Zone:        jobs.ZoneSystem,
+						Title:       fmt.Sprintf("Driver %s (%s)", op.Operation, op.DriverName),
+						Phase:       op.Phase,
+						Type:        "driver_" + op.Operation,
+						Service:     "drivers",
+						Target:      op.DriverID,
+						Status:      st,
+						Progress:    op.Percent,
+						SpeedBps:    op.SpeedBytesPerSec,
+						Cancellable: op.CanCancel,
+						Logs:        op.Logs,
+						Error:       op.Error,
+						CreatedAt:   op.StartedAt,
+						StartedAt:   op.StartedAt,
+						UpdatedAt:   op.UpdatedAt,
+					})
 					if op.State == "completed" || op.State == "failed" || op.State == "cancelled" {
 						srv.events.Publish("storage.changed", map[string]string{"reason": "driver_operation_" + op.State})
 					}
@@ -406,6 +471,16 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 			mux.HandleFunc("POST /api/v1/system/network/confirm", srv.handleSystemNetworkConfirm)
 			mux.HandleFunc("POST /api/v1/system/network/rollback", srv.handleSystemNetworkRollback)
 			mux.HandleFunc("DELETE /api/v1/system/network/interfaces/{name}", srv.handleSystemNetworkInterfaceDelete)
+			mux.HandleFunc("GET /api/v1/system/remote-storage", srv.handleRemoteStorageList)
+			mux.HandleFunc("POST /api/v1/system/remote-storage", srv.handleRemoteStorageAdd)
+			mux.HandleFunc("PUT /api/v1/system/remote-storage/{id}", srv.handleRemoteStorageUpdate)
+			mux.HandleFunc("DELETE /api/v1/system/remote-storage/{id}", srv.handleRemoteStorageDelete)
+			mux.HandleFunc("POST /api/v1/system/remote-storage/test", srv.handleRemoteStorageTest)
+			mux.HandleFunc("POST /api/v1/system/remote-storage/nfs-scan", srv.handleRemoteStorageNFSScan)
+			mux.HandleFunc("POST /api/v1/system/remote-storage/{id}/mount", srv.handleRemoteStorageMount)
+			mux.HandleFunc("POST /api/v1/system/remote-storage/{id}/unmount", srv.handleRemoteStorageUnmount)
+			mux.HandleFunc("GET /api/v1/system/remote-storage/pbs-client", srv.handleRemoteStoragePBSClientStatus)
+			mux.HandleFunc("POST /api/v1/system/remote-storage/pbs-client/install", srv.handleRemoteStoragePBSClientInstall)
 			mux.HandleFunc("GET /api/v1/system/terminal-snmp", srv.handleSystemTerminalSNMPGet)
 			mux.HandleFunc("PUT /api/v1/system/terminal-snmp", srv.handleSystemTerminalSNMPPut)
 			mux.HandleFunc("GET /api/v1/system/terminal-snmp/mib", srv.handleSystemTerminalSNMPMIB)
@@ -443,8 +518,7 @@ func newServerWithMode(addr string, stage string, staticFS fs.FS, rt *runtime.Ma
 	}
 
 	if staticFS != nil {
-		fileServer := http.FileServer(http.FS(staticFS))
-		mux.Handle("GET /", fileServer)
+		mux.Handle("GET /", newWebUIStaticHandler(staticFS))
 	}
 
 	var rootHandler http.Handler = mux
@@ -474,6 +548,9 @@ func (s *Server) startBackgroundWorkers() {
 		if s.mode == "all" || s.mode == "system" {
 			s.loadSensorsAndFansFromVault()
 			s.startSensorAndFanLoop()
+			if s.runtime != nil && !s.runtime.IsLocked() {
+				go s.ensureRemoteStorageManager()
+			}
 		}
 		if s.storage != nil {
 			if s.mode == "all" || s.mode == "core" {
@@ -562,6 +639,7 @@ func (s *Server) initCoreStorageStage2() {
 		)
 	}
 	s.events.Publish("storage.changed", map[string]string{"reason": "unlocked"})
+	s.storage.MaybeRunStartupGC()
 }
 
 // Serve accepts incoming connections on ln and starts background workers.
@@ -638,6 +716,20 @@ func (s *Server) StartCoreBackgroundTasks() {
 // SetPowerPreflightHook configures an external power-preflight lookup (used by puqnas-system).
 func (s *Server) SetPowerPreflightHook(fn func() storage.PowerPreflight) {
 	s.powerPreflightHook = fn
+}
+
+// SetVMSocket configures the internal UDS HTTP client for syncing Remote Storage with puqnas-vm.
+func (s *Server) SetVMSocket(vmSock string) {
+	if strings.TrimSpace(vmSock) != "" {
+		s.vmHTTP = svc.NewUnixHTTPClient(vmSock, 15*time.Second)
+	}
+}
+
+// SetAppsSocket configures the internal UDS HTTP client for syncing Remote Storage with puqnas-apps.
+func (s *Server) SetAppsSocket(appsSock string) {
+	if strings.TrimSpace(appsSock) != "" {
+		s.appsHTTP = svc.NewUnixHTTPClient(appsSock, 15*time.Second)
+	}
 }
 
 // SetEventForwarder forwards all locally published events to puqnas-gateway over a Unix socket.
@@ -767,6 +859,13 @@ func (s *Server) handleInternalStorageJobRun(w http.ResponseWriter, r *http.Requ
 	case "auto_replace":
 		s.storage.RunAutoReplacePass()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "completed"})
+	case "system_gc":
+		rep, err := s.storage.RunSystemGCClean(r.Context(), storage.SystemGCCleanRequest{}, "scheduler")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
 	case "pool_scrub":
 		st, err := s.storage.StartPoolScrub(req.Target)
 		if err != nil {
@@ -1051,7 +1150,19 @@ func (s *Server) handleInstallerReboot(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSystemState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.runtime.StateWithIP(readSessionToken(r), clientIPFromRequest(r)))
+	tok := readSessionToken(r)
+	state := s.runtime.StateWithIP(tok, clientIPFromRequest(r))
+	csrfToken := ""
+	if state.Authenticated && tok != "" {
+		csrfToken = deriveCSRFToken(tok)
+	}
+	writeJSON(w, http.StatusOK, struct {
+		runtime.SystemState
+		CSRFToken string `json:"csrf_token,omitempty"`
+	}{
+		SystemState: state,
+		CSRFToken:   csrfToken,
+	})
 }
 
 func (s *Server) handleStage1Unlock(w http.ResponseWriter, r *http.Request) {
@@ -1073,6 +1184,7 @@ func (s *Server) handleStage1Unlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
+	go s.ensureRemoteStorageManager()
 	writeJSON(w, http.StatusOK, s.runtime.State(readSessionToken(r)))
 }
 
@@ -1128,7 +1240,16 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
-		Path:     "/",
+		Path:     "/api",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   isSecureRequest(r),
+		MaxAge:   maxAge,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     appSessionCookieName,
+		Value:    token,
+		Path:     "/app",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Secure:   isSecureRequest(r),
@@ -1152,6 +1273,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		"username":             strings.TrimSpace(req.Username),
 		"must_change_password": mustChange,
 		"stay_signed_in":       effectiveStay,
+		"csrf_token":           deriveCSRFToken(token),
 		"state":                s.runtime.State(token),
 	})
 	s.events.Publish("sessions.changed", nil)
@@ -1162,10 +1284,21 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if tok != "" {
 		s.runtime.Logout(tok)
 	}
+	for _, p := range []string{"/", "/api"} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    "",
+			Path:     p,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			Secure:   isSecureRequest(r),
+			MaxAge:   -1,
+		})
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     appSessionCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     "/app",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Secure:   isSecureRequest(r),
@@ -1215,14 +1348,26 @@ func (s *Server) handleNotificationsList(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if !info.HasAnyApp(runtime.AppControlPanel, runtime.AppStorageManager, runtime.AppWidgets) {
-		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
-		return
+	rawList := s.notifications.List()
+	uidStr := fmt.Sprintf("%d", info.UID)
+	hasAppAccess := info.HasAnyApp(runtime.AppControlPanel, runtime.AppStorageManager, runtime.AppWidgets)
+	filtered := rawList[:0]
+	for _, item := range rawList {
+		targetUID := ""
+		if item.Metadata != nil {
+			targetUID = strings.TrimSpace(item.Metadata["target_uid"])
+		}
+		if targetUID != "" && !info.IsAdmin && targetUID != uidStr {
+			continue
+		}
+		if !info.IsAdmin && targetUID != uidStr && !hasAppAccess {
+			continue
+		}
+		filtered = append(filtered, item)
 	}
-	list := s.notifications.List()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items": list,
-		"total": len(list),
+		"items": filtered,
+		"total": len(filtered),
 	})
 }
 
@@ -1354,7 +1499,16 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
 			Value:    newTok,
-			Path:     "/",
+			Path:     "/api",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			Secure:   isSecureRequest(r),
+			MaxAge:   maxAge,
+		})
+		http.SetCookie(w, &http.Cookie{
+			Name:     appSessionCookieName,
+			Value:    newTok,
+			Path:     "/app",
 			HttpOnly: true,
 			SameSite: http.SameSiteStrictMode,
 			Secure:   isSecureRequest(r),
@@ -2027,6 +2181,11 @@ func storageMutationStatus(err error) int {
 	return http.StatusBadRequest
 }
 
+func isAsyncStorageReq(r *http.Request) bool {
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("async")))
+	return q == "1" || q == "true"
+}
+
 func (s *Server) handleStorageCreatePool(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
@@ -2034,6 +2193,25 @@ func (s *Server) handleStorageCreatePool(w http.ResponseWriter, r *http.Request)
 	var req storage.CreatePoolRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 3<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON pool request")
+		return
+	}
+	if isAsyncStorageReq(r) {
+		targetID := strings.TrimSpace(req.Name)
+		if targetID == "" {
+			targetID = "new-pool"
+		}
+		jobID := s.storage.RunAsyncStorageTask("pool", targetID, req.Name, "create_pool", fmt.Sprintf("Create Pool %s", req.Name), "Creating RAID array & encrypted volume...", func() error {
+			pool, _, err := s.storage.CreatePool(req)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "pool-create", "info", "Storage pool created", fmt.Sprintf("Created %s (%s).", pool.Name, strings.ToUpper(pool.RAIDType)), fmt.Sprintf("Mandatory LUKS2 + Btrfs active on %d disk(s).", len(pool.Disks)), "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_created"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
 		return
 	}
 	pool, vol, err := s.storage.CreatePool(req)
@@ -2058,6 +2236,21 @@ func (s *Server) handleStorageCreateVolume(w http.ResponseWriter, r *http.Reques
 	var req storage.CreateVolumeRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 3<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON volume request")
+		return
+	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", req.Name, req.Name, "create_volume", fmt.Sprintf("Create Volume %s", req.Name), "Formatting LUKS2 & Btrfs volume...", func() error {
+			vol, err := s.storage.CreateVolume(req)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "volume-create", "info", "Volume created", fmt.Sprintf("Created encrypted Btrfs volume %s.", vol.Name), vol.MountPath, "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "volume_created"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
 		return
 	}
 	vol, err := s.storage.CreateVolume(req)
@@ -2089,6 +2282,17 @@ func (s *Server) handleStorageExpandVolume(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "specify add_mib > 0 or use_max: true")
 		return
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", volID, volID, "expand_volume", fmt.Sprintf("Expand Volume %s", volID), "Resizing LV, LUKS2, and Btrfs filesystem...", func() error {
+			if err := s.storage.ExpandVolume(volID, req.AddMiB, req.UseMax); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "volume_expanded"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	if err := s.storage.ExpandVolume(volID, req.AddMiB, req.UseMax); err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2101,7 +2305,19 @@ func (s *Server) handleStorageMountVolume(w http.ResponseWriter, r *http.Request
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	if err := s.storage.MountVolume(r.PathValue("id")); err != nil {
+	volID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", volID, volID, "mount_volume", fmt.Sprintf("Unlock & Mount Volume %s", volID), "Unlocking LUKS2 & mounting Btrfs volume...", func() error {
+			if err := s.storage.MountVolume(volID); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "volume_mounted"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.MountVolume(volID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2144,6 +2360,7 @@ func (s *Server) handleStorageRemovePool(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		ConfirmPassword string `json:"confirm_password"`
 		CascadeVolumes  bool   `json:"cascade_volumes"`
+		Force           bool   `json:"force"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeFieldError(w, http.StatusBadRequest, "confirmation password is required", "password")
@@ -2153,8 +2370,23 @@ func (s *Server) handleStorageRemovePool(w http.ResponseWriter, r *http.Request)
 		writeFieldError(w, http.StatusForbidden, "Incorrect account password. Please try again.", "password")
 		return
 	}
+	force := req.Force || r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	poolID := r.PathValue("id")
-	if err := s.storage.RemovePool(poolID, req.CascadeVolumes); err != nil {
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "remove_pool", fmt.Sprintf("Remove Pool %s", poolID), "Stopping volumes, LVM, and RAID layers...", func() error {
+			if err := s.storage.RemovePoolWithOptions(poolID, req.CascadeVolumes, force); err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "pool-remove", "info", "Storage pool removed", fmt.Sprintf("Removed storage pool %s.", poolID), "", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_removed"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.RemovePoolWithOptions(poolID, req.CascadeVolumes, force); err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
@@ -2177,7 +2409,23 @@ func (s *Server) handleStorageAddDrivePool(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	pool, err := s.storage.AddDriveToPool(r.PathValue("id"), req.Disks, req.AutoExpandVolume)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "add_drive", fmt.Sprintf("Add Drive(s) to %s", poolID), "Expanding RAID layers with new drive(s)...", func() error {
+			pool, err := s.storage.AddDriveToPool(poolID, req.Disks, req.AutoExpandVolume)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "pool-expand", "info", "Storage pool expansion started", fmt.Sprintf("Added drive(s) to %s.", pool.Name), strings.Join(req.Disks, ", "), "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_expanded"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.AddDriveToPool(poolID, req.Disks, req.AutoExpandVolume)
 	if err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2203,7 +2451,23 @@ func (s *Server) handleStorageUpdatePoolSettings(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	pool, err := s.storage.UpdatePoolSettings(r.PathValue("id"), req.Name, req.Description, req.StripeCacheSize, req.AllowDiscards)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		label := req.Name
+		if label == "" {
+			label = poolID
+		}
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, label, "pool_settings", fmt.Sprintf("Update Pool Settings (%s)", label), "Applying pool settings...", func() error {
+			if _, err := s.storage.UpdatePoolSettings(poolID, req.Name, req.Description, req.StripeCacheSize, req.AllowDiscards); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_settings_updated"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.UpdatePoolSettings(poolID, req.Name, req.Description, req.StripeCacheSize, req.AllowDiscards)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2224,7 +2488,23 @@ func (s *Server) handleStorageReplaceDrivePool(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	pool, err := s.storage.ReplaceDrive(r.PathValue("id"), req.SourceDisk, req.TargetDisk)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "replace_drive", fmt.Sprintf("Replace Drive on %s", poolID), fmt.Sprintf("Replacing %s with %s...", req.SourceDisk, req.TargetDisk), func() error {
+			pool, err := s.storage.ReplaceDrive(poolID, req.SourceDisk, req.TargetDisk)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "replace-drive", "info", "Drive replacement started", fmt.Sprintf("Replacing %s with %s in %s.", req.SourceDisk, req.TargetDisk, pool.Name), "Rebuilding array in background without reducing fault tolerance.", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_replace_started"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.ReplaceDrive(poolID, req.SourceDisk, req.TargetDisk)
 	if err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2249,7 +2529,23 @@ func (s *Server) handleStorageChangeRAIDPool(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	pool, err := s.storage.ChangeRAIDType(r.PathValue("id"), req.TargetRAID, req.AddDisks, req.AutoExpandVolume)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "change_raid", fmt.Sprintf("Change RAID on %s", poolID), fmt.Sprintf("Converting to %s...", strings.ToUpper(req.TargetRAID)), func() error {
+			pool, err := s.storage.ChangeRAIDType(poolID, req.TargetRAID, req.AddDisks, req.AutoExpandVolume)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "change-raid", "info", "RAID conversion started", fmt.Sprintf("Converting %s to %s.", pool.Name, strings.ToUpper(req.TargetRAID)), "Reshaping storage pool in background.", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_raid_changing"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.ChangeRAIDType(poolID, req.TargetRAID, req.AddDisks, req.AutoExpandVolume)
 	if err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2271,7 +2567,23 @@ func (s *Server) handleStorageExpandPool(w http.ResponseWriter, r *http.Request)
 	if r.Body != nil {
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
 	}
-	pool, err := s.storage.ExpandPoolCapacity(r.PathValue("id"), req.AutoExpandVolume)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "expand_pool", fmt.Sprintf("Expand Pool %s", poolID), "Expanding unallocated pool capacity...", func() error {
+			pool, err := s.storage.ExpandPoolCapacity(poolID, req.AutoExpandVolume)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "expand-pool", "info", "Pool capacity expansion started", fmt.Sprintf("Expanding unallocated capacity on %s.", pool.Name), "Rebuilding/extending RAID layers in background.", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_capacity_expanded"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.ExpandPoolCapacity(poolID, req.AutoExpandVolume)
 	if err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2294,7 +2606,23 @@ func (s *Server) handleStorageRepairPool(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	pool, err := s.storage.RepairPool(r.PathValue("id"), req.Disks)
+	poolID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("pool", poolID, poolID, "repair_pool", fmt.Sprintf("Repair Pool %s", poolID), "Rebuilding missing RAID slots...", func() error {
+			pool, err := s.storage.RepairPool(poolID, req.Disks)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "pool-repair", "info", "Storage pool repair started", fmt.Sprintf("Repairing %s using %s.", pool.Name, strings.Join(req.Disks, ", ")), "Rebuilding missing RAID slots in background.", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "pool_repair_started"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	pool, err := s.storage.RepairPool(poolID, req.Disks)
 	if err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
@@ -2327,7 +2655,23 @@ func (s *Server) handleStorageUpdateVolume(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.storage.UpdateVolume(r.PathValue("id"), req); err != nil {
+	volID := r.PathValue("id")
+	if isAsyncStorageReq(r) {
+		label := req.Name
+		if label == "" {
+			label = volID
+		}
+		jobID := s.storage.RunAsyncStorageTask("volume", volID, label, "volume_settings", fmt.Sprintf("Update Volume %s", label), "Updating volume settings & online allocation...", func() error {
+			if err := s.storage.UpdateVolume(volID, req); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "volume_updated"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.UpdateVolume(volID, req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2343,6 +2687,7 @@ func (s *Server) handleStorageRemoveVolume(w http.ResponseWriter, r *http.Reques
 	username := info.Username
 	var req struct {
 		ConfirmPassword string `json:"confirm_password"`
+		Force           bool   `json:"force"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeFieldError(w, http.StatusBadRequest, "confirmation password is required", "password")
@@ -2352,8 +2697,23 @@ func (s *Server) handleStorageRemoveVolume(w http.ResponseWriter, r *http.Reques
 		writeFieldError(w, http.StatusForbidden, "Incorrect account password. Please try again.", "password")
 		return
 	}
+	force := req.Force || r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	volID := r.PathValue("id")
-	if err := s.storage.RemoveVolume(volID); err != nil {
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("volume", volID, volID, "remove_volume", fmt.Sprintf("Remove Volume %s", volID), "Unmounting and wiping LUKS2 volume...", func() error {
+			if err := s.storage.RemoveVolumeWithOptions(volID, force); err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "volume-remove", "info", "Volume removed", fmt.Sprintf("Removed volume %s.", volID), "", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "volume_removed"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.RemoveVolumeWithOptions(volID, force); err != nil {
 		writeError(w, storageMutationStatus(err), err.Error())
 		return
 	}
@@ -2488,6 +2848,21 @@ func (s *Server) handleStorageAssignHotSpare(w http.ResponseWriter, r *http.Requ
 	if len(poolIDs) == 0 && req.PoolID != "" {
 		poolIDs = []string{req.PoolID}
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", req.DiskDev, req.DiskDev, "hotspare_assign", fmt.Sprintf("Assign Hot Spare %s", req.DiskDev), "Preparing and assigning hot spare...", func() error {
+			rec, err := s.storage.AssignHotSpare(req.DiskDev, poolIDs, req.CacheIDs)
+			if err != nil {
+				return err
+			}
+			if s.notifications != nil {
+				s.notifications.Add("Storage", "hot-spare", "info", "Hot spare assigned", fmt.Sprintf("Assigned %s as hot spare.", rec.DiskDev), "", "storage-manager", "storage")
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "hot_spare_assigned"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	rec, err := s.storage.AssignHotSpare(req.DiskDev, poolIDs, req.CacheIDs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -2530,7 +2905,19 @@ func (s *Server) handleStorageRemoveHotSpare(w http.ResponseWriter, r *http.Requ
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	if err := s.storage.RemoveHotSpare(r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "hotspare_remove", fmt.Sprintf("Remove Hot Spare %s", name), "Removing hot spare assignment...", func() error {
+			if err := s.storage.RemoveHotSpare(name); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "hot_spare_removed"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.RemoveHotSpare(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2554,7 +2941,19 @@ func (s *Server) handleStorageDiskDeactivate(w http.ResponseWriter, r *http.Requ
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	if err := s.storage.DeactivateDrive(r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "disk_deactivate", fmt.Sprintf("Deactivate Drive %s", name), "Deactivating drive from RAID array...", func() error {
+			if err := s.storage.DeactivateDrive(name); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "disk_deactivated"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.DeactivateDrive(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2566,7 +2965,19 @@ func (s *Server) handleStorageDiskActivate(w http.ResponseWriter, r *http.Reques
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	if err := s.storage.ActivateDrive(r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "disk_activate", fmt.Sprintf("Activate Drive %s", name), "Reactivating drive...", func() error {
+			if err := s.storage.ActivateDrive(name); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "disk_activated"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.ActivateDrive(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2585,7 +2996,19 @@ func (s *Server) handleStorageDiskUSBMode(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if err := s.storage.SetUSBDiskMode(r.PathValue("name"), req.Mode); err != nil {
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "disk_usb_mode", fmt.Sprintf("Set USB Mode (%s)", name), fmt.Sprintf("Switching %s to %s mode...", name, req.Mode), func() error {
+			if err := s.storage.SetUSBDiskMode(name, req.Mode); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "usb_mode_changed"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.SetUSBDiskMode(name, req.Mode); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2597,7 +3020,19 @@ func (s *Server) handleStorageExternalMount(w http.ResponseWriter, r *http.Reque
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	parts, err := s.storage.MountExternalDrive(r.PathValue("name"))
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "external_mount", fmt.Sprintf("Mount External USB %s", name), "Mounting external USB partitions...", func() error {
+			if _, err := s.storage.MountExternalDrive(name); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "external_mounted"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	parts, err := s.storage.MountExternalDrive(name)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2610,7 +3045,19 @@ func (s *Server) handleStorageExternalEject(w http.ResponseWriter, r *http.Reque
 	if _, ok := s.requireAppAccess(w, r, runtime.AppStorageManager, true); !ok {
 		return
 	}
-	if err := s.storage.EjectExternalDrive(r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", name, name, "external_eject", fmt.Sprintf("Eject External USB %s", name), "Flushing buffers and unmounting USB drive...", func() error {
+			if err := s.storage.EjectExternalDrive(name); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "external_ejected"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
+	if err := s.storage.EjectExternalDrive(name); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2628,6 +3075,17 @@ func (s *Server) handleStorageForeignUnlock(w http.ResponseWriter, r *http.Reque
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 3<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", req.Device, req.Device, "foreign_unlock", fmt.Sprintf("Unlock Foreign Volume %s", req.Device), "Unlocking foreign LUKS2 volume read-only...", func() error {
+			if _, err := s.storage.UnlockForeign(req.Device, req.Passphrase); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "foreign_unlocked"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
 		return
 	}
 	fv, err := s.storage.UnlockForeign(req.Device, req.Passphrase)
@@ -2650,6 +3108,17 @@ func (s *Server) handleStorageForeignAdopt(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
+	if isAsyncStorageReq(r) {
+		jobID := s.storage.RunAsyncStorageTask("disk", req.Device, req.Device, "foreign_adopt", fmt.Sprintf("Adopt Foreign Volume %s", req.Device), "Adopting foreign volume into master keyslot...", func() error {
+			if err := s.storage.AdoptForeign(req.Device, req.Passphrase); err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "foreign_adopted"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
+		return
+	}
 	if err := s.storage.AdoptForeign(req.Device, req.Passphrase); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2669,6 +3138,31 @@ func (s *Server) handleStorageSyncSystemRAID(w http.ResponseWriter, r *http.Requ
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if isAsyncStorageReq(r) {
+		target := req.DiskDev
+		if req.All {
+			target = "all"
+		} else if len(req.DiskDevs) > 0 {
+			target = strings.Join(req.DiskDevs, ",")
+		}
+		jobID := s.storage.RunAsyncStorageTask("disk", target, target, "system_raid_sync", fmt.Sprintf("Initialize System RAID (%s)", target), "Partitioning 12 GiB system OS/swap slices & syncing MD RAID...", func() error {
+			var err error
+			if req.All {
+				err = s.storage.SyncSystemRAIDBatch(nil)
+			} else if len(req.DiskDevs) > 0 {
+				err = s.storage.SyncSystemRAIDBatch(req.DiskDevs)
+			} else {
+				err = s.storage.SyncSystemRAID(req.DiskDev)
+			}
+			if err != nil {
+				return err
+			}
+			s.events.Publish("storage.changed", map[string]string{"reason": "system_raid_sync_started"})
+			return nil
+		})
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "status": "running"})
 		return
 	}
 	var err error
@@ -2741,6 +3235,15 @@ func extractPassphraseFromRequest(r *http.Request) (string, error) {
 		return "", fmt.Errorf("passphrase is required")
 	}
 	return pass, nil
+}
+
+func readSessionTokenForRequest(r *http.Request) string {
+	if r.URL != nil && (r.URL.Path == "/app" || strings.HasPrefix(r.URL.Path, "/app/")) {
+		if c, err := r.Cookie(appSessionCookieName); err == nil && c.Value != "" {
+			return c.Value
+		}
+	}
+	return readSessionToken(r)
 }
 
 func readSessionToken(r *http.Request) string {
@@ -2834,6 +3337,7 @@ func (s *Server) handleInternalNotificationAdd(w http.ResponseWriter, r *http.Re
 		Severity  string            `json:"severity"`
 		Title     string            `json:"title"`
 		Detail    string            `json:"detail"`
+		Details   string            `json:"details"`
 		AppID     string            `json:"app_id"`
 		TargetTab string            `json:"target_tab"`
 		Meta      map[string]string `json:"meta,omitempty"`
@@ -2842,8 +3346,12 @@ func (s *Server) handleInternalNotificationAdd(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "invalid notification payload")
 		return
 	}
+	details := strings.TrimSpace(body.Details)
+	if details == "" {
+		details = body.Detail
+	}
 	if s.notifications != nil {
-		s.notifications.AddWithMeta(body.Category, body.Event, body.Severity, body.Title, body.Detail, body.Detail, body.AppID, body.TargetTab, body.Meta)
+		s.notifications.AddWithMeta(body.Category, body.Event, body.Severity, body.Title, body.Detail, details, body.AppID, body.TargetTab, body.Meta)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"added": true})
 }

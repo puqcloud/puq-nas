@@ -131,6 +131,17 @@ func RenderVisualToComposeYAML(projectName string, model CMVisualModel) string {
 		if pname != "" {
 			labels["puqnas.project"] = pname
 		}
+		if svc.ServiceUUID != "" {
+			labels["io.puqnas.service.uuid"] = svc.ServiceUUID
+		}
+		for _, mnt := range svc.Volumes {
+			if mnt.StorageID != "" {
+				labels["io.puqnas.storage.id"] = mnt.StorageID
+			}
+			if mnt.VolumeUUID != "" {
+				labels["io.puqnas.volume.uuid"] = mnt.VolumeUUID
+			}
+		}
 		b.WriteString("    labels:\n")
 		for _, k := range sortedMapKeys(labels) {
 			b.WriteString(fmt.Sprintf("      %s: %s\n", yamlQuoteIfNeeded(k), yamlQuoteIfNeeded(labels[k])))
@@ -513,6 +524,9 @@ func parseComposeConfigJSON(projectName string, raw []byte) (CMVisualModel, erro
 		if lblMap, ok := s["labels"].(map[string]any); ok {
 			for k, v := range lblMap {
 				vs.Labels[k] = asString(v)
+			}
+			if su := strings.TrimSpace(vs.Labels["io.puqnas.service.uuid"]); su != "" {
+				vs.ServiceUUID = su
 			}
 		}
 		if ports, ok := s["ports"].([]any); ok {

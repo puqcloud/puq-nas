@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/puqcloud/puq-nas/internal/jobs"
 )
 
 const (
@@ -363,10 +365,14 @@ func (m *Manager) executeFileTask(
 			}
 		}
 		hook := m.onChange
+		snap := cloneFileTask(*t)
 		m.ftMu.Unlock()
-		if hook != nil && (force || now.Sub(lastEmit) >= 350*time.Millisecond) {
+		if force || now.Sub(lastEmit) >= 350*time.Millisecond {
 			lastEmit = now
-			hook("job_progress", "info", "", id)
+			if hook != nil {
+				hook("job_progress", "info", "", id)
+			}
+			mirrorFileTaskToJobs(snap)
 		}
 	}
 
@@ -397,10 +403,20 @@ func (m *Manager) executeFileTask(
 			outArchive = resolveDestinationCollision(outArchive, conflict)
 			if outArchive == "" {
 				runErr = nil
-			} else if archiveFmt == "tar.gz" {
-				runErr = m.compressTarGz(ctx, realSources, outArchive, &bytesDone, &filesDone, updateProgress)
 			} else {
-				runErr = m.compressZip(ctx, realSources, outArchive, &bytesDone, &filesDone, updateProgress)
+				tmpArchive := outArchive + ".puqtmp.part"
+				_ = os.Remove(tmpArchive)
+				if archiveFmt == "tar.gz" {
+					runErr = m.compressTarGz(ctx, realSources, tmpArchive, &bytesDone, &filesDone, updateProgress)
+				} else {
+					runErr = m.compressZip(ctx, realSources, tmpArchive, &bytesDone, &filesDone, updateProgress)
+				}
+				if runErr == nil {
+					runErr = os.Rename(tmpArchive, outArchive)
+				}
+				if runErr != nil {
+					_ = os.Remove(tmpArchive)
+				}
 			}
 		}
 	case TaskKindExtract:
@@ -443,13 +459,57 @@ func (m *Manager) executeFileTask(
 			t.CurrentItem = "Completed"
 		}
 	}
+	var finalSnap FileTask
+	if ok {
+		finalSnap = cloneFileTask(*t)
+	}
 	hook := m.onChange
 	m.ftMu.Unlock()
 
+	if finalSnap.ID != "" {
+		mirrorFileTaskToJobs(finalSnap)
+	}
 	if hook != nil {
 		hook("file_tasks_changed", "info", "", id)
 	}
 	_ = username
+}
+
+func mirrorFileTaskToJobs(t FileTask) {
+	status := jobs.StatusRunning
+	switch t.Status {
+	case TaskStatusQueued:
+		status = jobs.StatusQueued
+	case TaskStatusCompleted:
+		status = jobs.StatusCompleted
+	case TaskStatusFailed:
+		status = jobs.StatusFailed
+	case TaskStatusCancelled:
+		status = jobs.StatusCancelled
+	}
+	target := t.Destination
+	if target == "" && len(t.Sources) > 0 {
+		target = t.Sources[0]
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:          t.ID,
+		Zone:        jobs.ZoneFiles,
+		Title:       t.Title,
+		Phase:       t.CurrentItem,
+		Owner:       t.Username,
+		Type:        "file_" + t.Kind,
+		Service:     "files",
+		Target:      target,
+		Status:      status,
+		Progress:    int(t.Percent),
+		SpeedBps:    int64(t.SpeedBytesSec),
+		EtaSec:      t.ETASeconds,
+		Cancellable: t.CanCancel,
+		Error:       t.Error,
+		CreatedAt:   t.StartedAt,
+		StartedAt:   t.StartedAt,
+		FinishedAt:  t.FinishedAt,
+	})
 }
 
 func (m *Manager) copyPathRecursive(

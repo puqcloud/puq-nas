@@ -45,10 +45,12 @@ type SensorAlarmNotification struct {
 }
 
 type sensorAlarmState struct {
-	severity     string // "" | "warning" | "critical"
-	triggeredAt  time.Time
-	lastNotified time.Time
-	wasActiveFan bool
+	severity        string // "" | "warning" | "critical"
+	lastNotifiedSev string // last emitted alert severity for cooldown across rapid recovery/re-trigger oscillations
+	episodeNotified bool
+	triggeredAt     time.Time
+	lastNotified    time.Time
+	wasActiveFan    bool
 }
 
 // SensorAlarmEngine evaluates SensorsSnapshot against thresholds with hysteresis and cooldown.
@@ -296,16 +298,19 @@ func (e *SensorAlarmEngine) Evaluate(snap *SensorsSnapshot, now time.Time) []Sen
 
 		if newSev == "" {
 			if st.severity != "" {
-				alerts = append(alerts, SensorAlarmNotification{
-					Category:  "System",
-					Event:     "sensor_temp_recovered",
-					Severity:  "info",
-					Title:     fmt.Sprintf("%s temperature normalized (%.1f°C)", r.Name, r.Value),
-					Detail:    fmt.Sprintf("Sensor %s cooled below %.1f°C.", r.ID, warnC-cfg.HysteresisC),
-					TargetTab: "sensors",
-				})
+				if st.episodeNotified {
+					alerts = append(alerts, SensorAlarmNotification{
+						Category:  "System",
+						Event:     "sensor_temp_recovered",
+						Severity:  "info",
+						Title:     fmt.Sprintf("%s temperature normalized (%.1f°C)", r.Name, r.Value),
+						Detail:    fmt.Sprintf("Sensor %s cooled below %.1f°C.", r.ID, warnC-cfg.HysteresisC),
+						TargetTab: "sensors",
+					})
+				}
 				st.severity = ""
 				st.triggeredAt = time.Time{}
+				st.episodeNotified = false
 			}
 			r.Status = "normal"
 			continue
@@ -317,8 +322,9 @@ func (e *SensorAlarmEngine) Evaluate(snap *SensorsSnapshot, now time.Time) []Sen
 			st.triggeredAt = now
 		}
 
-		escalated := st.severity == "warning" && newSev == "critical"
-		if st.severity == "" || escalated || now.Sub(st.lastNotified) >= cooldown {
+		cooldownElapsed := st.lastNotified.IsZero() || now.Sub(st.lastNotified) >= cooldown
+		escalated := newSev == "critical" && (st.severity == "warning" || st.lastNotifiedSev != "critical")
+		if cooldownElapsed || escalated {
 			evKey := "sensor_temp_warning"
 			if newSev == "critical" {
 				evKey = "sensor_temp_critical"
@@ -335,6 +341,8 @@ func (e *SensorAlarmEngine) Evaluate(snap *SensorsSnapshot, now time.Time) []Sen
 				TargetTab: "sensors",
 			})
 			st.lastNotified = now
+			st.lastNotifiedSev = newSev
+			st.episodeNotified = true
 		}
 		st.severity = newSev
 

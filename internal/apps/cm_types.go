@@ -5,19 +5,27 @@ package apps
 // CMProject represents a user-managed Compose project persisted in vault.luks.
 type CMProject struct {
 	ID             string `json:"id"`
+	UUID           string `json:"uuid"`
 	Name           string `json:"name"`
+	StorageID      string `json:"storage_id,omitempty"`
+	StorageName    string `json:"storage_name,omitempty"`
 	VolumeID       string `json:"volume_id,omitempty"`
 	Path           string `json:"path"`         // Directory containing compose.yaml
 	ComposeFile    string `json:"compose_file"` // Full path to compose.yaml
 	EnvFile        string `json:"env_file"`     // Full path to .env
-	PathMode       string `json:"path_mode"`    // "default" | "share" | "custom"
+	PathMode       string `json:"path_mode"`    // "default" | "pool" | "share" | "custom"
+	LegacyPath     bool   `json:"legacy_path,omitempty"`
 	AutoCreateDirs bool   `json:"auto_create_dirs"`
 	Status         string `json:"status"` // "running" | "partial" | "stopped" | "error"
-	RunningCount   int    `json:"running_count"`
-	TotalCount     int    `json:"total_count"`
-	CreatedAt      string `json:"created_at"`
-	UpdatedAt      string `json:"updated_at"`
-	LastError      string `json:"last_error,omitempty"`
+	RunningCount    int    `json:"running_count"`
+	TotalCount      int    `json:"total_count"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+	LastError       string `json:"last_error,omitempty"`
+	StorageBroken   bool   `json:"storage_broken,omitempty"`
+	StorageReadOnly bool   `json:"storage_read_only,omitempty"`
+	StorageStatus   string `json:"storage_status,omitempty"`
+	StorageError    string `json:"storage_error,omitempty"`
 }
 
 // CMProjectDetail returns full project metadata, raw YAML/.env, and parsed visual model.
@@ -61,10 +69,14 @@ type CMVisualPort struct {
 
 // CMVisualMount describes a bind mount, named volume, or quota volume mount.
 type CMVisualMount struct {
-	Source   string `json:"source"`
-	Target   string `json:"target"`
-	ReadOnly bool   `json:"read_only,omitempty"`
-	Type     string `json:"type,omitempty"` // "bind" | "volume" | "quota"
+	MountID    string `json:"mount_id,omitempty"`
+	VolumeUUID string `json:"volume_uuid,omitempty"`
+	StorageID  string `json:"storage_id,omitempty"`
+	Source     string `json:"source"`
+	Target     string `json:"target"`
+	ReadOnly   bool   `json:"read_only,omitempty"`
+	Type       string `json:"type,omitempty"` // "bind" | "volume" | "quota"
+	Backup     *bool  `json:"backup,omitempty"`
 }
 
 // CMVisualDependsOn describes a service dependency.
@@ -99,6 +111,7 @@ type CMVisualUlimit struct {
 
 // CMVisualService represents a single service inside a Compose project.
 type CMVisualService struct {
+	ServiceUUID        string                `json:"service_uuid,omitempty"`
 	Name               string                `json:"name"`
 	Image              string                `json:"image"`
 	ContainerName      string                `json:"container_name,omitempty"`
@@ -327,6 +340,10 @@ type CMNetworkRow struct {
 	Subnet             string                  `json:"subnet,omitempty"`
 	Gateway            string                  `json:"gateway,omitempty"`
 	IPRange            string                  `json:"ip_range,omitempty"`
+	ParentInterface    string                  `json:"parent_interface,omitempty"`
+	HostInterface      string                  `json:"host_interface,omitempty"`
+	HostBindingIPv4    string                  `json:"host_binding_ipv4,omitempty"`
+	BridgeName         string                  `json:"bridge_name,omitempty"`
 	Containers         []string                `json:"containers,omitempty"`
 	AttachedContainers []CMNetworkContainerRef `json:"attached_containers"`
 	System             bool                    `json:"system"`
@@ -335,7 +352,10 @@ type CMNetworkRow struct {
 // CMQuotaVolume represents a virtual block disk backing a quota-enforced container mount.
 type CMQuotaVolume struct {
 	ID                 string                  `json:"id"`
+	UUID               string                  `json:"uuid"`
 	Name               string                  `json:"name"`
+	StorageID          string                  `json:"storage_id,omitempty"`
+	StorageName        string                  `json:"storage_name,omitempty"`
 	ProjectID          string                  `json:"project_id,omitempty"`
 	ProjectName        string                  `json:"project_name"`
 	VolumeID           string                  `json:"volume_id"`
@@ -344,13 +364,16 @@ type CMQuotaVolume struct {
 	MountPoint         string                  `json:"mount_point"`
 	FSType             string                  `json:"fs_type"`      // "btrfs" | "ext4"
 	Provisioning       string                  `json:"provisioning"` // "thin" | "thick"
+	Backup             *bool                   `json:"backup,omitempty"`
 	QuotaBytes         uint64                  `json:"quota_bytes"`
 	UsedBytes          uint64                  `json:"used_bytes"`
 	ActualPoolBytes    uint64                  `json:"actual_pool_bytes"`
 	Mounted            bool                    `json:"mounted"`
-	Status             string                  `json:"status"` // "mounted" | "unmounted" | "missing" | "orphaned_mount" | "volume_locked" | "busy"
+	Status             string                  `json:"status"` // "mounted" | "unmounted" | "missing" | "orphaned_mount" | "volume_locked" | "busy" | "crashed" | "read_only"
 	StatusMessage      string                  `json:"status_message,omitempty"`
 	ImageExists        bool                    `json:"image_exists"`
+	StorageBroken      bool                    `json:"storage_broken,omitempty"`
+	ReadOnly           bool                    `json:"read_only,omitempty"`
 	UserUnmounted      bool                    `json:"user_unmounted,omitempty"`
 	LoopDevice         string                  `json:"loop_device,omitempty"`
 	AttachedContainers []CMNetworkContainerRef `json:"attached_containers"`
@@ -403,6 +426,8 @@ type CMOperation struct {
 	SourcePath    string            `json:"source_path,omitempty"`
 	DestPath      string            `json:"dest_path,omitempty"`
 	Status        string            `json:"status"` // "queued" | "running" | "completed" | "failed" | "cancelled"
+	QueuePosition int               `json:"queue_position,omitempty"`
+	QueueSeq      uint64            `json:"-"`
 	Phase         string            `json:"phase,omitempty"`
 	Percent       float64           `json:"percent"`
 	BytesDone     int64             `json:"bytes_done,omitempty"`
@@ -415,16 +440,19 @@ type CMOperation struct {
 	StartedAt     string            `json:"started_at"`
 	FinishedAt    string            `json:"finished_at,omitempty"`
 	Error         string            `json:"error,omitempty"`
+	LockKeys      []string          `json:"lock_keys,omitempty"`
 	Layers        []CMLayerProgress `json:"layers"`
 	Lines         []string          `json:"lines"`
 }
 
 // CMSettings stores global Container Manager defaults.
 type CMSettings struct {
-	DefaultLogDriver  string `json:"default_log_driver"`
-	DefaultLogMaxSize string `json:"default_log_max_size"`
-	DefaultLogMaxFile string `json:"default_log_max_file"`
-	TmpfsLimitMB      int    `json:"tmpfs_limit_mb"`
-	WarnThresholdPct  int    `json:"warn_threshold_pct"`
-	CritThresholdPct  int    `json:"crit_threshold_pct"`
+	DefaultLogDriver        string `json:"default_log_driver"`
+	DefaultLogMaxSize       string `json:"default_log_max_size"`
+	DefaultLogMaxFile       string `json:"default_log_max_file"`
+	TmpfsLimitMB            int    `json:"tmpfs_limit_mb"`
+	WarnThresholdPct        int    `json:"warn_threshold_pct"`
+	CritThresholdPct        int    `json:"crit_threshold_pct"`
+	MaxConcurrentMigrations int    `json:"max_concurrent_migrations"`
+	MaxConcurrentBackups    int    `json:"max_concurrent_backups"`
 }

@@ -49,14 +49,22 @@ type Store struct {
 	onChange func()
 	items    []Notification
 	settings *NotificationSettings
+
+	persistMu      sync.Mutex
+	lastPersistDur time.Duration
+	pendingSnap    []Notification
+	hasPending     bool
+	flushRunning   bool
+	coalesceDelay  time.Duration
 }
 
 // NewStore creates a centralized Notification Store backed by vault.
 func NewStore(vault VaultIO, onChange func()) *Store {
 	return &Store{
-		vault:    vault,
-		onChange: onChange,
-		items:    []Notification{},
+		vault:         vault,
+		onChange:      onChange,
+		items:         []Notification{},
+		coalesceDelay: 1500 * time.Millisecond,
 	}
 }
 
@@ -222,7 +230,7 @@ func (s *Store) DeleteByIDs(ids []string) (int, error) {
 	hook := s.onChange
 	s.mu.Unlock()
 
-	if err := s.persistErr(snapshot); err != nil {
+	if err := s.persistSync(snapshot); err != nil {
 		return 0, err
 	}
 	if hook != nil {
@@ -327,7 +335,7 @@ func (s *Store) MarkAllRead() error {
 	hook := s.onChange
 	s.mu.Unlock()
 
-	if err := s.persistErr(snapshot); err != nil {
+	if err := s.persistSync(snapshot); err != nil {
 		return err
 	}
 	if hook != nil {
@@ -343,7 +351,7 @@ func (s *Store) ClearAll() error {
 	hook := s.onChange
 	s.mu.Unlock()
 
-	if err := s.persistErr([]Notification{}); err != nil {
+	if err := s.persistSync([]Notification{}); err != nil {
 		return err
 	}
 	if hook != nil {
@@ -352,8 +360,84 @@ func (s *Store) ClearAll() error {
 	return nil
 }
 
+// Flush immediately persists any pending coalesced notification snapshot to vault.luks.
+func (s *Store) Flush() error {
+	s.persistMu.Lock()
+	if !s.hasPending {
+		s.persistMu.Unlock()
+		return nil
+	}
+	snap := s.pendingSnap
+	s.pendingSnap = nil
+	s.hasPending = false
+	s.persistMu.Unlock()
+	return s.persistErr(snap)
+}
+
+func (s *Store) persistSync(snapshot []Notification) error {
+	s.persistMu.Lock()
+	s.pendingSnap = nil
+	s.hasPending = false
+	s.persistMu.Unlock()
+	return s.persistErr(snapshot)
+}
+
 func (s *Store) persist(snapshot []Notification) {
-	_ = s.persistErr(snapshot)
+	if s.vault == nil {
+		return
+	}
+	s.persistMu.Lock()
+	if !s.flushRunning && s.lastPersistDur < 20*time.Millisecond {
+		s.persistMu.Unlock()
+		start := time.Now()
+		_ = s.persistErr(snapshot)
+		dur := time.Since(start)
+		s.persistMu.Lock()
+		s.lastPersistDur = dur
+		s.persistMu.Unlock()
+		return
+	}
+	s.pendingSnap = snapshot
+	s.hasPending = true
+	if s.flushRunning {
+		s.persistMu.Unlock()
+		return
+	}
+	s.flushRunning = true
+	delay := s.coalesceDelay
+	if delay <= 0 {
+		delay = 1500 * time.Millisecond
+	}
+	s.persistMu.Unlock()
+
+	go func() {
+		for {
+			time.Sleep(delay)
+			s.persistMu.Lock()
+			if !s.hasPending {
+				s.flushRunning = false
+				s.persistMu.Unlock()
+				return
+			}
+			snap := s.pendingSnap
+			s.pendingSnap = nil
+			s.hasPending = false
+			s.persistMu.Unlock()
+
+			start := time.Now()
+			_ = s.persistErr(snap)
+			dur := time.Since(start)
+
+			s.persistMu.Lock()
+			s.lastPersistDur = dur
+			if !s.hasPending {
+				s.flushRunning = false
+				s.persistMu.Unlock()
+				return
+			}
+			s.persistMu.Unlock()
+		}
+	}()
 }
 
 func (s *Store) persistErr(snapshot []Notification) error {
