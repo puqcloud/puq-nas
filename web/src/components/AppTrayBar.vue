@@ -191,6 +191,7 @@ function onWindowClick() {
 onMounted(() => {
   void fetchTray()
   window.addEventListener('click', onWindowClick)
+  window.addEventListener('puq:close-tray', closePopover)
   unsubTray = onServerEvent('apps.tray.updated', () => {
     void fetchTray()
   })
@@ -206,6 +207,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('click', onWindowClick)
+  window.removeEventListener('puq:close-tray', closePopover)
   if (unsubTray) unsubTray()
   if (unsubApps) unsubApps()
   if (pollTimer !== null) window.clearInterval(pollTimer)

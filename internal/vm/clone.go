@@ -441,7 +441,9 @@ func (m *Manager) cloneRunningDiskViaQMP(
 		_, err2 := rs.QMP.Execute(ctx, "drive-backup", backupArgs)
 		if err2 != nil {
 			// Fallback: brief QMP stop + qemu-img convert + cont
-			_, _ = rs.QMP.Execute(ctx, "stop", nil)
+			if _, stopErr := rs.QMP.Execute(ctx, "stop", nil); stopErr != nil {
+				return fmt.Errorf("QMP stop for live clone fallback: %w", stopErr)
+			}
 			defer func() { _, _ = rs.QMP.Execute(context.Background(), "cont", nil) }()
 			return m.runQemuImgConvertWithProgress(ctx, opID, outFmt, srcPath, dstPath)
 		}

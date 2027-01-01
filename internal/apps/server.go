@@ -74,6 +74,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/apps/images", s.handleImagesList)
 	s.mux.HandleFunc("POST /api/v1/apps/images/prune", s.handleImagesPrune)
 	s.mux.HandleFunc("DELETE /api/v1/apps/images/{id}", s.handleImageDelete)
+	s.mux.HandleFunc("GET /api/v1/apps/garbage", s.handleAppsGarbageGet)
+	s.mux.HandleFunc("POST /api/v1/apps/garbage/clean", s.handleAppsGarbageClean)
+	s.mux.HandleFunc("POST /api/v1/apps/garbage/dismiss", s.handleAppsGarbageDismiss)
 	s.mux.HandleFunc("GET /api/v1/apps/gpus", s.handleAppsGPUsList)
 	s.mux.HandleFunc("POST /api/v1/apps/inspect", s.handleAppInspect)
 	s.mux.HandleFunc("GET /api/v1/apps/operations", s.handleAppOperationsList)
@@ -194,10 +197,12 @@ func (s *Server) handleCatalogIcon(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAppIcon(w http.ResponseWriter, r *http.Request) {
-	if !requireAppCenterOrAdmin(w, r) {
+	appID := r.PathValue("id")
+	winID := strings.TrimSpace(r.URL.Query().Get("window"))
+	if !s.requireInstalledAppAssetAccess(w, r, appID, winID) {
 		return
 	}
-	data, mediaType, err := s.mgr.GetAppIcon(r.PathValue("id"), r.URL.Query().Get("window"))
+	data, mediaType, err := s.mgr.GetAppIcon(appID, winID)
 	if err != nil {
 		writeAppError(w, http.StatusNotFound, "icon not found")
 		return
@@ -248,11 +253,12 @@ func (s *Server) handleAppScreenshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAppTrayIcon(w http.ResponseWriter, r *http.Request) {
-	if !requireAppCenterOrAdmin(w, r) {
+	appID := r.PathValue("id")
+	if !s.requireInstalledAppAssetAccess(w, r, appID, "") {
 		return
 	}
 	iconID := strings.TrimSpace(r.URL.Query().Get("icon"))
-	data, mediaType, err := s.mgr.GetAppTrayIcon(r.PathValue("id"), iconID)
+	data, mediaType, err := s.mgr.GetAppTrayIcon(appID, iconID)
 	if err != nil {
 		writeAppError(w, http.StatusNotFound, "tray icon not found")
 		return
@@ -708,7 +714,7 @@ func (s *Server) handleAppMoveStorage(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "move_storage", "Moving application storage...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "move_storage", "Moving application storage...")
 		go func() {
 			if _, err := s.mgr.MoveAppSlotStorage(context.Background(), appID, body.SlotID, body.TargetVolumeID, body.TargetMountPath); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
@@ -716,7 +722,7 @@ func (s *Server) handleAppMoveStorage(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mgr.CompleteBackgroundOp(appID, "Application storage moved.")
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	view, err := s.mgr.MoveAppSlotStorage(r.Context(), appID, body.SlotID, body.TargetVolumeID, body.TargetMountPath)
@@ -737,7 +743,7 @@ func (s *Server) handleAppRollback(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "rollback", "Rolling back application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "rollback", "Rolling back application...")
 		go func() {
 			if _, err := s.mgr.RollbackAppUpdate(context.Background(), appID); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
@@ -745,7 +751,7 @@ func (s *Server) handleAppRollback(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mgr.CompleteBackgroundOp(appID, "Application rolled back.")
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	view, err := s.mgr.RollbackAppUpdate(r.Context(), appID)
@@ -910,13 +916,13 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isAsyncAppReq(r) {
-		s.mgr.StartBackgroundOp(targetID, targetID, "install", "Preparing installation...")
+		jobID := s.mgr.StartBackgroundOp(targetID, targetID, "install", "Preparing installation...")
 		go func() {
 			if _, err := s.mgr.InstallCatalogApp(context.Background(), targetID, actor, req); err != nil {
 				s.mgr.FailBackgroundOp(targetID, err)
 			}
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + targetID, "app_id": targetID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": targetID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.InstallCatalogApp(r.Context(), targetID, actor, req)
@@ -937,7 +943,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "start", "Starting application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "start", "Starting application...")
 		go func() {
 			if _, err := s.mgr.StartApp(context.Background(), appID); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
@@ -945,7 +951,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mgr.CompleteBackgroundOp(appID, "Application started.")
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.StartApp(r.Context(), appID)
@@ -966,7 +972,7 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "stop", "Stopping application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "stop", "Stopping application...")
 		go func() {
 			if _, err := s.mgr.StopApp(context.Background(), appID); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
@@ -974,7 +980,7 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mgr.CompleteBackgroundOp(appID, "Application stopped.")
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.StopApp(r.Context(), appID)
@@ -995,7 +1001,7 @@ func (s *Server) handleAppRestart(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "restart", "Restarting application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "restart", "Restarting application...")
 		go func() {
 			if _, err := s.mgr.RestartApp(context.Background(), appID); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
@@ -1003,7 +1009,7 @@ func (s *Server) handleAppRestart(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mgr.CompleteBackgroundOp(appID, "Application restarted.")
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.RestartApp(r.Context(), appID)
@@ -1079,13 +1085,13 @@ func (s *Server) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "update", "Updating application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "update", "Updating application...")
 		go func() {
 			if _, err := s.mgr.UpdateApp(context.Background(), appID, actor, clientIP, body.AcceptEULA, false); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
 			}
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.UpdateApp(r.Context(), appID, actor, clientIP, body.AcceptEULA, false)
@@ -1152,13 +1158,13 @@ func (s *Server) handleAppRepair(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "repair", "Repairing application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "repair", "Repairing application...")
 		go func() {
 			if _, err := s.mgr.RepairApp(context.Background(), appID); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
 			}
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	app, err := s.mgr.RepairApp(r.Context(), appID)
@@ -1199,13 +1205,13 @@ func (s *Server) handleAppUninstall(w http.ResponseWriter, r *http.Request) {
 		if app, ok := s.mgr.GetInstalled(appID); ok && app.Name != "" {
 			appName = app.Name
 		}
-		s.mgr.StartBackgroundOp(appID, appName, "uninstall", "Uninstalling application...")
+		jobID := s.mgr.StartBackgroundOp(appID, appName, "uninstall", "Uninstalling application...")
 		go func() {
 			if err := s.mgr.UninstallApp(context.Background(), appID, deleteData); err != nil {
 				s.mgr.FailBackgroundOp(appID, err)
 			}
 		}()
-		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": "app-" + appID, "app_id": appID, "status": "running"})
+		writeAppJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "app_id": appID, "status": "running"})
 		return
 	}
 	if err := s.mgr.UninstallApp(r.Context(), appID, deleteData); err != nil {
@@ -1292,6 +1298,39 @@ func allowedWindowsForInstalledApp(r *http.Request, appID string) (bool, map[str
 		return true, nil
 	}
 	return false, nil
+}
+
+func (s *Server) requireInstalledAppAssetAccess(w http.ResponseWriter, r *http.Request, appID, windowID string) bool {
+	if strings.TrimSpace(r.Header.Get("X-PUQ-User")) == "" {
+		writeAppError(w, http.StatusUnauthorized, "authentication required")
+		return false
+	}
+	if isAdminRequest(r) || hasAllowedApp(r, "app_center") {
+		return true
+	}
+	all, winIDs := allowedWindowsForInstalledApp(r, appID)
+	if !all && len(winIDs) == 0 {
+		writeAppError(w, http.StatusNotFound, "not found")
+		return false
+	}
+	if windowID != "" {
+		if !all {
+			if !winIDs[windowID] {
+				writeAppError(w, http.StatusNotFound, "not found")
+				return false
+			}
+		} else if s != nil && s.mgr != nil {
+			if app, ok := s.mgr.GetInstalled(appID); ok && app != nil {
+				for _, win := range app.Manifest.Windows {
+					if win.ID == windowID && win.Role == "admin" {
+						writeAppError(w, http.StatusNotFound, "not found")
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func requireAdmin(w http.ResponseWriter, r *http.Request) bool {

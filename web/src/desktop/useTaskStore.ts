@@ -11,6 +11,7 @@ export interface UnifiedTask {
   title?: string
   phase?: string
   owner?: string
+  owner_uid?: number
   type: string
   service?: string
   target: string
@@ -37,6 +38,40 @@ const state = reactive({
 let refCount = 0
 let es: EventSource | null = null
 const prevStatusById = new Map<string, string>()
+const currentUser = reactive({
+  username: '',
+  uid: 0,
+  isAdmin: false,
+})
+
+function taskBelongsToCurrentUser(task: Partial<UnifiedTask>): boolean {
+  if (currentUser.isAdmin) return true
+  if (task.owner && task.owner.trim() !== '') {
+    return currentUser.username !== '' && task.owner.trim().toLowerCase() === currentUser.username.toLowerCase()
+  }
+  if (typeof task.owner_uid === 'number' && task.owner_uid > 0) {
+    return currentUser.uid > 0 && task.owner_uid === currentUser.uid
+  }
+  return false
+}
+
+export function resetTaskStore() {
+  state.tasks = []
+  prevStatusById.clear()
+}
+
+export function configureTaskStoreUser(user: { username: string; uid: number; isAdmin: boolean }) {
+  const changed =
+    currentUser.username !== user.username ||
+    currentUser.uid !== user.uid ||
+    currentUser.isAdmin !== user.isAdmin
+  currentUser.username = user.username
+  currentUser.uid = user.uid
+  currentUser.isAdmin = user.isAdmin
+  if (changed) {
+    resetTaskStore()
+  }
+}
 
 function notifyStatusTransition(task: UnifiedTask) {
   const prev = prevStatusById.get(task.id)
@@ -77,6 +112,7 @@ export async function refreshTasks(zone?: string): Promise<void> {
 }
 
 export function upsertTask(task: UnifiedTask) {
+  if (!taskBelongsToCurrentUser(task)) return
   notifyStatusTransition(task)
   const idx = state.tasks.findIndex((t) => t.id === task.id)
   if (idx >= 0) {
@@ -127,6 +163,19 @@ export function startTaskStream() {
   es.onerror = () => {
     state.streamConnected = false
   }
+  es.addEventListener('job.deleted', (ev) => {
+    try {
+      const parsed = JSON.parse((ev as MessageEvent).data) as { id?: string }
+      if (parsed?.id) {
+        state.tasks = state.tasks.filter((t) => t.id !== parsed.id)
+        prevStatusById.delete(parsed.id)
+        return
+      }
+    } catch {
+      // ignore
+    }
+    void refreshTasks()
+  })
   for (const evName of ['job.updated', 'jobs.changed', 'docker.tasks', 'vms.operations', 'apps.progress']) {
     es.addEventListener(evName, (ev) => {
       try {
@@ -171,6 +220,8 @@ export function useTaskStore(zone: TaskZone = 'all') {
     upsertTask,
     cancelTask,
     clearFinishedTasks,
+    configureTaskStoreUser,
+    resetTaskStore,
     startTaskStream,
     stopTaskStream,
   }

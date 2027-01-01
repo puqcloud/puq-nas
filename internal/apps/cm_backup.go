@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -213,8 +214,10 @@ func (m *Manager) saveCMBackupJobsToVault() {
 	}
 	m.cmMu.RUnlock()
 	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
-	if raw, err := json.MarshalIndent(list, "", "  "); err == nil {
-		_ = m.systemClient.WriteVaultFile(cmBackupJobsVaultFile, append(raw, '\n'))
+	if raw, err := json.MarshalIndent(list, "", "  "); err != nil {
+		log.Printf("puqnas-apps: marshal CM backup jobs failed: %v", err)
+	} else if werr := m.systemClient.WriteVaultFile(cmBackupJobsVaultFile, append(raw, '\n')); werr != nil {
+		log.Printf("puqnas-apps: write CM backup jobs vault failed: %v", werr)
 	}
 }
 
@@ -1601,10 +1604,12 @@ func (m *Manager) RestoreCMBackupWithProgress(
 	projName := manifest.Project.Name
 	projUUID := manifest.Project.UUID
 	var existingID string
+	var existingProj CMProject
 	m.cmMu.RLock()
 	for _, p := range m.cmProjects {
 		if p.UUID == projUUID || strings.EqualFold(p.Name, projName) {
 			existingID = p.ID
+			existingProj = *p
 			break
 		}
 	}
@@ -1617,48 +1622,40 @@ func (m *Manager) RestoreCMBackupWithProgress(
 		} else {
 			projName = sanitizeCMName(manifest.Project.Name + "-clone")
 		}
-	} else if existingID != "" {
-		if onProgress != nil {
-			onProgress("Stopping existing project for in-place restore...", 20)
-		}
-		_ = m.DeleteUserProject(ctx, existingID, false, nil, actor)
 	}
 
 	projDir := filepath.Join(pool.Path, "projects", projUUID)
-	if err := os.MkdirAll(projDir, 0o755); err != nil {
+	dataBase := filepath.Join(pool.Path, "data", projUUID)
+	stageProjDir := filepath.Join(pool.Path, "projects", ".cm-restore-proj-"+newUUIDv4())
+	stageDataDir := filepath.Join(pool.Path, "data", ".cm-restore-data-"+newUUIDv4())
+	if err := os.MkdirAll(stageProjDir, 0o755); err != nil {
 		return CMProjectDetail{}, err
 	}
+	defer func() { _ = os.RemoveAll(stageProjDir) }()
+	if err := os.MkdirAll(stageDataDir, 0o755); err != nil {
+		return CMProjectDetail{}, err
+	}
+	defer func() { _ = os.RemoveAll(stageDataDir) }()
 
-	composeText := manifest.Project.ComposeContent
-	for oldPort, newPort := range req.PortOverrides {
-		if oldPort != "" && newPort != "" {
-			composeText = strings.ReplaceAll(composeText, oldPort, newPort)
-		}
-	}
-	for oldNet, newNet := range req.NetworkOverrides {
-		if oldNet != "" && newNet != "" {
-			composeText = strings.ReplaceAll(composeText, oldNet, newNet)
-		}
-	}
-	// Rewrite legacy/source project data paths to target pool's data/<projUUID>
-	dataBase := filepath.Join(pool.Path, "data", projUUID)
-	_ = os.MkdirAll(dataBase, 0o755)
+	volPathOverrides := make(map[string]string)
 	for i, ve := range manifest.Volumes {
 		if !ve.BackupIncluded || ve.SourcePath == "" {
 			continue
 		}
-		newHostPath := filepath.Join(dataBase, fmt.Sprintf("vol_%d", i))
-		_ = os.MkdirAll(newHostPath, 0o755)
-		composeText = strings.ReplaceAll(composeText, ve.SourcePath, newHostPath)
+		finalVolDir := filepath.Join(dataBase, fmt.Sprintf("vol_%d", i))
+		stageVolDir := filepath.Join(stageDataDir, fmt.Sprintf("vol_%d", i))
+		if err := os.MkdirAll(stageVolDir, 0o755); err != nil {
+			return CMProjectDetail{}, err
+		}
+		volPathOverrides[ve.SourcePath] = finalVolDir
 	}
 
-	composeFile := filepath.Join(projDir, "compose.yaml")
-	envFile := filepath.Join(projDir, ".env")
-	if err := os.WriteFile(composeFile, []byte(composeText), 0o644); err != nil {
+	composeText := applyCMComposeRestoreOverrides(manifest.Project.ComposeContent, req.PortOverrides, req.NetworkOverrides, volPathOverrides)
+	if err := os.WriteFile(filepath.Join(stageProjDir, "compose.yaml"), []byte(composeText), 0o644); err != nil {
 		return CMProjectDetail{}, err
 	}
 	if strings.TrimSpace(manifest.Project.EnvPayload) != "" {
-		if err := os.WriteFile(envFile, []byte(manifest.Project.EnvPayload), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(stageProjDir, ".env"), []byte(manifest.Project.EnvPayload), 0o600); err != nil {
 			return CMBackupError(err)
 		}
 	}
@@ -1667,8 +1664,10 @@ func (m *Manager) RestoreCMBackupWithProgress(
 		onProgress("Extracting volume payloads...", 50)
 	}
 	if !strings.HasPrefix(req.BackupURI, "pbs://") {
-		tmpExtract := filepath.Join(pool.Path, "data", projUUID, ".restore-stage")
-		_ = os.MkdirAll(tmpExtract, 0o755)
+		tmpExtract := filepath.Join(pool.Path, "data", ".cm-restore-extract-"+newUUIDv4())
+		if err := os.MkdirAll(tmpExtract, 0o755); err != nil {
+			return CMProjectDetail{}, err
+		}
 		defer func() { _ = os.RemoveAll(tmpExtract) }()
 		if _, err := sysexec.RunInDir(ctx, 1*time.Hour, tmpExtract, nil, nil, "tar", "--zstd", "-xf", req.BackupURI, "-C", tmpExtract); err != nil {
 			return CMProjectDetail{}, fmt.Errorf("extract backup archive: %w", err)
@@ -1678,12 +1677,72 @@ func (m *Manager) RestoreCMBackupWithProgress(
 				continue
 			}
 			srcSub := filepath.Join(tmpExtract, "volumes", fmt.Sprintf("vol_%d", i))
-			dstSub := filepath.Join(dataBase, fmt.Sprintf("vol_%d", i))
+			dstSub := filepath.Join(stageDataDir, fmt.Sprintf("vol_%d", i))
 			if _, serr := os.Stat(srcSub); serr == nil {
-				_, _ = exec.CommandContext(ctx, "cp", "-a", srcSub+"/.", dstSub).CombinedOutput()
+				if err := os.MkdirAll(dstSub, 0o755); err != nil {
+					return CMProjectDetail{}, err
+				}
+				if out, cpErr := exec.CommandContext(ctx, "cp", "-a", srcSub+"/.", dstSub).CombinedOutput(); cpErr != nil {
+					return CMProjectDetail{}, fmt.Errorf("copy restored volume %d: %w (%s)", i, cpErr, strings.TrimSpace(string(out)))
+				}
 			}
 		}
 	}
+
+	if mode == "in_place" && existingID != "" {
+		if onProgress != nil {
+			onProgress("Replacing existing project...", 75)
+		}
+		if m.engine != nil {
+			_ = m.engine.ComposeDown(ctx, composeProjectName(existingProj.Name), existingProj.ComposeFile, false)
+		}
+	}
+
+	stamp := fmt.Sprintf("%d", time.Now().UnixNano())
+	var rollbackProj, rollbackData string
+	if _, err := os.Stat(projDir); err == nil {
+		rollbackProj = projDir + ".rollback-" + stamp
+		if err := os.Rename(projDir, rollbackProj); err != nil {
+			return CMProjectDetail{}, fmt.Errorf("backup existing project dir: %w", err)
+		}
+	}
+	if _, err := os.Stat(dataBase); err == nil {
+		rollbackData = dataBase + ".rollback-" + stamp
+		if err := os.Rename(dataBase, rollbackData); err != nil {
+			if rollbackProj != "" {
+				_ = os.Rename(rollbackProj, projDir)
+			}
+			return CMProjectDetail{}, fmt.Errorf("backup existing data dir: %w", err)
+		}
+	}
+	restoreRollbacks := func() {
+		if rollbackProj != "" {
+			_ = os.RemoveAll(projDir)
+			_ = os.Rename(rollbackProj, projDir)
+		}
+		if rollbackData != "" {
+			_ = os.RemoveAll(dataBase)
+			_ = os.Rename(rollbackData, dataBase)
+		}
+	}
+
+	if err := os.Rename(stageDataDir, dataBase); err != nil {
+		restoreRollbacks()
+		return CMProjectDetail{}, fmt.Errorf("activate restored data dir: %w", err)
+	}
+	if err := os.Rename(stageProjDir, projDir); err != nil {
+		restoreRollbacks()
+		return CMProjectDetail{}, fmt.Errorf("activate restored project dir: %w", err)
+	}
+	if rollbackProj != "" {
+		_ = os.RemoveAll(rollbackProj)
+	}
+	if rollbackData != "" {
+		_ = os.RemoveAll(rollbackData)
+	}
+
+	composeFile := filepath.Join(projDir, "compose.yaml")
+	envFile := filepath.Join(projDir, ".env")
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	proj := CMProject{
@@ -1704,6 +1763,9 @@ func (m *Manager) RestoreCMBackupWithProgress(
 	_ = writeCMProjectMetaFile(&proj, nil)
 
 	m.cmMu.Lock()
+	if mode == "in_place" && existingID != "" && existingID != proj.ID {
+		delete(m.cmProjects, existingID)
+	}
 	m.cmProjects[proj.ID] = &proj
 	m.cmMu.Unlock()
 	m.saveCMProjectsToVault()
@@ -1721,6 +1783,92 @@ func (m *Manager) RestoreCMBackupWithProgress(
 
 func CMBackupError(err error) (CMProjectDetail, error) {
 	return CMProjectDetail{}, err
+}
+
+func applyCMComposeRestoreOverrides(composeText string, portOverrides, netOverrides, volOverrides map[string]string) string {
+	lines := strings.Split(composeText, "\n")
+	section := ""
+	sectionIndent := -1
+	inTopNetworks := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent == 0 {
+			inTopNetworks = strings.HasPrefix(trimmed, "networks:")
+		}
+		if section != "" && indent <= sectionIndent {
+			section = ""
+			sectionIndent = -1
+		}
+		switch {
+		case strings.HasPrefix(trimmed, "ports:") && indent > 0:
+			section = "ports"
+			sectionIndent = indent
+			continue
+		case strings.HasPrefix(trimmed, "networks:") && indent > 0:
+			section = "networks"
+			sectionIndent = indent
+			continue
+		case strings.HasPrefix(trimmed, "volumes:") && indent > 0:
+			section = "volumes"
+			sectionIndent = indent
+			continue
+		}
+
+		switch section {
+		case "ports":
+			for oldPort, newPort := range portOverrides {
+				if oldPort == "" || newPort == "" {
+					continue
+				}
+				if strings.HasPrefix(trimmed, "-") {
+					// Match "- 80:80" or "- \"80:80\"" or "- 127.0.0.1:80:80" without touching other lines
+					lines[i] = replacePortMappingLine(line, oldPort, newPort)
+				}
+			}
+		case "networks":
+			for oldNet, newNet := range netOverrides {
+				if oldNet == "" || newNet == "" {
+					continue
+				}
+				if trimmed == "- "+oldNet || trimmed == oldNet+":" {
+					lines[i] = strings.Replace(line, oldNet, newNet, 1)
+				}
+			}
+		case "volumes":
+			for oldPath, newPath := range volOverrides {
+				if oldPath == "" || newPath == "" {
+					continue
+				}
+				if strings.Contains(line, oldPath+":") {
+					lines[i] = strings.Replace(line, oldPath+":", newPath+":", 1)
+				}
+			}
+		}
+		if inTopNetworks && indent > 0 {
+			for oldNet, newNet := range netOverrides {
+				if oldNet != "" && newNet != "" && trimmed == oldNet+":" {
+					lines[i] = strings.Replace(line, oldNet+":", newNet+":", 1)
+				}
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func replacePortMappingLine(line, oldPort, newPort string) string {
+	idx := strings.Index(line, oldPort+":")
+	if idx > 0 {
+		prev := line[idx-1]
+		if prev == ' ' || prev == '"' || prev == '\'' || prev == ':' || prev == '-' {
+			return line[:idx] + newPort + line[idx+len(oldPort):]
+		}
+	}
+	return line
 }
 
 // ListCMBackupJobs returns all configured Container Manager scheduled backup jobs.

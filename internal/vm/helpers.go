@@ -287,6 +287,7 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 		StorageID string `json:"storage_id"`
 		RelPath   string `json:"rel_path"`
 		Path      string `json:"path"`
+		Force     bool   `json:"force"`
 	}
 	if r.Body != nil {
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
@@ -300,13 +301,14 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 	if req.RelPath == "" {
 		req.RelPath = strings.TrimSpace(r.URL.Query().Get("rel_path"))
 	}
+	forceDelete := req.Force || r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 
 	targetPath := ""
 	storageID := ""
 	if req.Path != "" {
-		cleanAbs, err := ValidateVMFolderPath(req.Path)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		cleanAbs := filepath.Clean(strings.TrimSpace(req.Path))
+		if cleanAbs == "" || cleanAbs == "." || !filepath.IsAbs(cleanAbs) || strings.Contains(cleanAbs, "..") {
+			writeError(w, http.StatusBadRequest, "path must be an absolute path without traversal")
 			return
 		}
 		m.mu.RLock()
@@ -336,42 +338,58 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		var inUseBy string
+		var inUseBy, ownerUUID, ownerName, ownerDiskID string
+		var ownerRunning bool
+		type diskRefMatch struct {
+			vmUUID string
+			vmName string
+			diskID string
+		}
+		var diskMatches []diskRefMatch
 		for _, v := range m.vms {
 			if v == nil {
 				continue
 			}
+			m.runMu.RLock()
+			rs := m.running[v.UUID]
+			isVMRunning := rs != nil && (rs.Status == "running" || rs.Status == "paused" || rs.Status == "starting")
+			m.runMu.RUnlock()
+
 			for _, d := range v.Hardware.Disks {
 				if hp, herr := m.resolveDiskHostPathLocked(v, d); herr == nil && filepath.Clean(hp) == cleanAbs {
-					inUseBy = fmt.Sprintf("disk %s of VM %q", d.ID, v.Name)
-					break
+					if inUseBy == "" {
+						inUseBy = fmt.Sprintf("disk %s of VM %q", d.ID, v.Name)
+						ownerUUID, ownerName, ownerDiskID, ownerRunning = v.UUID, v.Name, d.ID, isVMRunning
+					}
+					if isVMRunning {
+						ownerRunning = true
+						ownerUUID, ownerName, ownerDiskID = v.UUID, v.Name, d.ID
+						inUseBy = fmt.Sprintf("disk %s of running VM %q", d.ID, v.Name)
+					}
+					diskMatches = append(diskMatches, diskRefMatch{vmUUID: v.UUID, vmName: v.Name, diskID: d.ID})
 				}
-			}
-			if inUseBy != "" {
-				break
 			}
 			for _, u := range v.Hardware.UnusedDisks {
 				if hp, herr := m.resolveDiskHostPathLocked(v, VMDisk{ID: u.ID, StorageID: u.StorageID, VolumeRef: u.VolumeRef, CustomPath: u.CustomPath}); herr == nil && filepath.Clean(hp) == cleanAbs {
-					inUseBy = fmt.Sprintf("unused disk %s of VM %q", u.ID, v.Name)
-					break
+					if inUseBy == "" {
+						inUseBy = fmt.Sprintf("unused disk %s of VM %q", u.ID, v.Name)
+						ownerUUID, ownerName, ownerDiskID, ownerRunning = v.UUID, v.Name, u.ID, isVMRunning
+					}
+					if isVMRunning {
+						ownerRunning = true
+						ownerUUID, ownerName, ownerDiskID = v.UUID, v.Name, u.ID
+					}
+					diskMatches = append(diskMatches, diskRefMatch{vmUUID: v.UUID, vmName: v.Name, diskID: u.ID})
 				}
 			}
-			if inUseBy != "" {
-				break
-			}
-			m.runMu.RLock()
-			rs := m.running[v.UUID]
-			m.runMu.RUnlock()
-			if rs != nil {
+			if isVMRunning {
 				for _, cd := range v.Hardware.CDROMs {
 					if resolvedISO, rerr := m.resolveCDROMHostPathLocked(cd); rerr == nil && filepath.Clean(resolvedISO) == cleanAbs {
 						inUseBy = fmt.Sprintf("running VM %q (%s)", v.Name, cd.Slot)
+						ownerUUID, ownerName, ownerDiskID, ownerRunning = v.UUID, v.Name, cd.Slot, true
 						break
 					}
 				}
-			}
-			if inUseBy != "" {
-				break
 			}
 		}
 		m.mu.RUnlock()
@@ -380,8 +398,38 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if inUseBy != "" {
-			writeError(w, http.StatusConflict, fmt.Sprintf("cannot delete file: in use by %s", inUseBy))
-			return
+			if ownerRunning || !forceDelete || len(diskMatches) == 0 {
+				msg := fmt.Sprintf("cannot delete file: in use by %s", inUseBy)
+				if ownerRunning {
+					msg = fmt.Sprintf("cannot delete file while VM %q is running (stop the VM first): in use by %s", ownerName, inUseBy)
+				}
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":      msg,
+					"in_use":     true,
+					"vm_uuid":    ownerUUID,
+					"vm_name":    ownerName,
+					"disk_id":    ownerDiskID,
+					"vm_running": ownerRunning,
+				})
+				return
+			}
+			// Force-detach from stopped VM(s) after verifying no active operation owns them
+			m.opMu.RLock()
+			for _, dm := range diskMatches {
+				for _, op := range m.operations {
+					if op != nil && (op.Status == "running" || op.Status == "queued") && (op.VMUUID == dm.vmUUID || op.TargetID == dm.vmUUID) {
+						m.opMu.RUnlock()
+						writeError(w, http.StatusConflict, fmt.Sprintf("cannot force-detach disk from VM %q while operation %s (%s) is active", dm.vmName, op.ID, op.Kind))
+						return
+					}
+				}
+			}
+			m.opMu.RUnlock()
+
+			if derr := m.forceDetachDiskByHostPath(cleanAbs, user); derr != nil {
+				writeError(w, http.StatusConflict, derr.Error())
+				return
+			}
 		}
 		targetPath = cleanAbs
 	} else {
@@ -406,6 +454,10 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		low := strings.ToLower(targetPath)
+		if strings.HasSuffix(low, ".iso") || strings.Contains(low, string(os.PathSeparator)+"isos"+string(os.PathSeparator)) {
+			m.ejectStoppedVMCDROMPaths(targetPath)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 		return
 	}
@@ -420,6 +472,159 @@ func (m *Manager) handleImageDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "deleting", "async": true, "operation": op})
+}
+
+func (m *Manager) forceDetachDiskByHostPath(cleanAbs, actor string) error {
+	cleanAbs = filepath.Clean(cleanAbs)
+	type folderWrite struct {
+		vmDir string
+		cfg   *VMConfig
+	}
+	var writes []folderWrite
+	var logs []struct {
+		uuid   string
+		name   string
+		diskID string
+	}
+
+	m.mu.Lock()
+	for _, v := range m.vms {
+		if v == nil {
+			continue
+		}
+		m.runMu.RLock()
+		rs := m.running[v.UUID]
+		isVMRunning := rs != nil && (rs.Status == "running" || rs.Status == "paused" || rs.Status == "starting")
+		m.runMu.RUnlock()
+		if isVMRunning {
+			for _, d := range v.Hardware.Disks {
+				if hp, herr := m.resolveDiskHostPathLocked(v, d); herr == nil && filepath.Clean(hp) == cleanAbs {
+					m.mu.Unlock()
+					return fmt.Errorf("cannot force-detach disk %s while VM %q is running", d.ID, v.Name)
+				}
+			}
+			continue
+		}
+
+		detachedIDs := make(map[string]bool)
+		keptDisks := make([]VMDisk, 0, len(v.Hardware.Disks))
+		for _, d := range v.Hardware.Disks {
+			if hp, herr := m.resolveDiskHostPathLocked(v, d); herr == nil && filepath.Clean(hp) == cleanAbs {
+				detachedIDs[d.ID] = true
+				logs = append(logs, struct {
+					uuid   string
+					name   string
+					diskID string
+				}{uuid: v.UUID, name: v.Name, diskID: d.ID})
+				continue
+			}
+			keptDisks = append(keptDisks, d)
+		}
+		keptUnused := make([]VMUnusedDisk, 0, len(v.Hardware.UnusedDisks))
+		for _, u := range v.Hardware.UnusedDisks {
+			if hp, herr := m.resolveDiskHostPathLocked(v, VMDisk{ID: u.ID, StorageID: u.StorageID, VolumeRef: u.VolumeRef, CustomPath: u.CustomPath}); herr == nil && filepath.Clean(hp) == cleanAbs {
+				detachedIDs[u.ID] = true
+				logs = append(logs, struct {
+					uuid   string
+					name   string
+					diskID string
+				}{uuid: v.UUID, name: v.Name, diskID: u.ID})
+				continue
+			}
+			keptUnused = append(keptUnused, u)
+		}
+		if len(detachedIDs) == 0 {
+			continue
+		}
+		v.Hardware.Disks = keptDisks
+		v.Hardware.UnusedDisks = keptUnused
+		if len(v.Options.BootOrder) > 0 {
+			keptBoot := make([]VMBootEntry, 0, len(v.Options.BootOrder))
+			for _, be := range v.Options.BootOrder {
+				if !detachedIDs[be.Device] {
+					keptBoot = append(keptBoot, be)
+				}
+			}
+			v.Options.BootOrder = keptBoot
+		}
+		v.Lock = ""
+		v.Generation++
+		v.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if dir, err := m.resolveVMDirLocked(v); err == nil && dir != "" {
+			writes = append(writes, folderWrite{vmDir: dir, cfg: cloneVMConfig(v)})
+		}
+	}
+	var vmsCopy map[string]*VMConfig
+	if len(logs) > 0 {
+		vmsCopy = cloneVMsMap(m.vms)
+	}
+	m.mu.Unlock()
+
+	if len(logs) > 0 {
+		_ = m.store.SaveVMs(vmsCopy)
+		for _, fw := range writes {
+			_ = m.store.WriteFolderVMConfig(fw.vmDir, fw.cfg)
+		}
+		for _, item := range logs {
+			m.appendLog("Warning", actor, item.uuid, fmt.Sprintf("Force-detached disk %s from stopped VM %q for storage deletion.", item.diskID, item.name))
+		}
+	}
+	return nil
+}
+
+func (m *Manager) ejectStoppedVMCDROMPaths(deletedISOPath string) {
+	cleanISO := filepath.Clean(deletedISOPath)
+	type folderWrite struct {
+		vmDir string
+		cfg   *VMConfig
+	}
+	var writes []folderWrite
+	changed := false
+
+	m.mu.Lock()
+	for _, v := range m.vms {
+		if v == nil {
+			continue
+		}
+		m.runMu.RLock()
+		rs := m.running[v.UUID]
+		isVMRunning := rs != nil && (rs.Status == "running" || rs.Status == "paused" || rs.Status == "starting")
+		m.runMu.RUnlock()
+		if isVMRunning {
+			continue
+		}
+		vmChanged := false
+		for i := range v.Hardware.CDROMs {
+			if v.Hardware.CDROMs[i].ISOPath == "" {
+				continue
+			}
+			if resolved, err := m.resolveCDROMHostPathLocked(v.Hardware.CDROMs[i]); err == nil && filepath.Clean(resolved) == cleanISO {
+				v.Hardware.CDROMs[i].StorageID = ""
+				v.Hardware.CDROMs[i].ISOPath = ""
+				vmChanged = true
+			}
+		}
+		if vmChanged {
+			v.Generation++
+			v.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			if dir, err := m.resolveVMDirLocked(v); err == nil && dir != "" {
+				writes = append(writes, folderWrite{vmDir: dir, cfg: cloneVMConfig(v)})
+			}
+			changed = true
+		}
+	}
+	var vmsCopy map[string]*VMConfig
+	if changed {
+		vmsCopy = cloneVMsMap(m.vms)
+	}
+	m.mu.Unlock()
+
+	if changed {
+		_ = m.store.SaveVMs(vmsCopy)
+		for _, fw := range writes {
+			_ = m.store.WriteFolderVMConfig(fw.vmDir, fw.cfg)
+		}
+	}
 }
 
 // StartDeleteImageOperation enqueues an asynchronous deletion task for an ISO or unattached/orphan disk image.
@@ -438,7 +643,8 @@ func (m *Manager) StartDeleteImageOperation(cleanAbs, storageID, actor string) (
 	low := strings.ToLower(cleanAbs)
 	kind := "disk_delete"
 	targetType := "disk"
-	if strings.HasSuffix(low, ".iso") || strings.Contains(low, string(os.PathSeparator)+"isos"+string(os.PathSeparator)) {
+	isISO := strings.HasSuffix(low, ".iso") || strings.Contains(low, string(os.PathSeparator)+"isos"+string(os.PathSeparator))
+	if isISO {
 		kind = "iso_delete"
 		targetType = "image"
 	}
@@ -448,6 +654,9 @@ func (m *Manager) StartDeleteImageOperation(cleanAbs, storageID, actor string) (
 		m.updateOperation(opID, fmt.Sprintf("Deleting %s", base), 30, -1, -1, -1, -1, cleanAbs)
 		if err := os.Remove(cleanAbs); err != nil && !os.IsNotExist(err) {
 			return "", err
+		}
+		if isISO {
+			m.ejectStoppedVMCDROMPaths(cleanAbs)
 		}
 		m.appendLog("Warning", actor, "", fmt.Sprintf("Deleted storage object %s.", base))
 		return fmt.Sprintf("Deleted %s", base), nil

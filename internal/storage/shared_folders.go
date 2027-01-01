@@ -1141,6 +1141,7 @@ func (m *Manager) invalidateUsageCache(root string) {
 		delete(m.sfUsageCache, root)
 	}
 	m.sfCacheMu.Unlock()
+	m.invalidateDirSizeCache(root)
 }
 
 func scanFolderUIDUsage(root string) (totalBytes uint64, recycleBytes uint64, byUID map[string]uint64) {

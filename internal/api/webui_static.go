@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"io/fs"
 	"net/http"
 	"path"
@@ -13,6 +14,34 @@ func setNoCacheHeaders(h http.Header) {
 	h.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	h.Set("Pragma", "no-cache")
 	h.Set("Expires", "0")
+}
+
+func injectCSPNonceIntoHTML(data []byte, nonce string) []byte {
+	if nonce == "" || len(data) == 0 {
+		return data
+	}
+	meta := []byte(`<meta name="puqnas-csp-nonce" content="` + nonce + `" />`)
+	lower := bytes.ToLower(data)
+	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
+		out := make([]byte, 0, len(data)+len(meta)+1)
+		out = append(out, data[:idx]...)
+		out = append(out, meta...)
+		out = append(out, '\n')
+		out = append(out, data[idx:]...)
+		return out
+	}
+	headBlock := append([]byte("<head>"), meta...)
+	headBlock = append(headBlock, []byte("</head>")...)
+	for _, marker := range [][]byte{[]byte("<body"), []byte("</html>")} {
+		if idx := bytes.Index(lower, marker); idx >= 0 {
+			out := make([]byte, 0, len(data)+len(headBlock))
+			out = append(out, data[:idx]...)
+			out = append(out, headBlock...)
+			out = append(out, data[idx:]...)
+			return out
+		}
+	}
+	return append(headBlock, data...)
 }
 
 // newWebUIStaticHandler serves embedded Web UI assets with strict no-cache for HTML/SPA entrypoints
@@ -49,7 +78,14 @@ func newWebUIStaticHandler(staticFS fs.FS) http.Handler {
 		}
 
 		if isEntry && (cleanPath == "/" || cleanPath == "/index.html" || strings.HasSuffix(cleanPath, ".html") || relPath != "site.webmanifest") {
-			if data, err := fs.ReadFile(staticFS, "index.html"); err == nil {
+			targetHTML := "index.html"
+			if strings.HasSuffix(cleanPath, ".html") && relPath != "" && relPath != "index.html" {
+				if st, err := fs.Stat(staticFS, relPath); err == nil && !st.IsDir() {
+					targetHTML = relPath
+				}
+			}
+			if data, err := fs.ReadFile(staticFS, targetHTML); err == nil {
+				data = injectCSPNonceIntoHTML(data, cspNonceFromContext(r.Context()))
 				setNoCacheHeaders(w.Header())
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusOK)

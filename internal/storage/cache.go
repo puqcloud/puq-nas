@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -560,8 +561,12 @@ func (m *Manager) CreateSSDCache(req SSDCacheRequest) (*SSDCacheStatus, error) {
 		latest.Caches = append(latest.Caches, rec)
 		return nil
 	}); err != nil {
-		_ = runCmd("", noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", vol.LVPath)
-		_ = runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", cacheVolPath)
+		if err := runCmd("", noUdevEnv, "lvm", "lvconvert", "-y", "--uncache", vol.LVPath); err != nil {
+			log.Printf("storage-cache: rollback lvconvert --uncache failed for %s: %v", vol.LVPath, err)
+		}
+		if err := runCmd("", noUdevEnv, "lvm", "lvremove", "-f", "-y", cacheVolPath); err != nil {
+			log.Printf("storage-cache: rollback lvremove failed for %s: %v", cacheVolPath, err)
+		}
 		cleanup()
 		return nil, err
 	}
@@ -1813,9 +1818,15 @@ func markMissingCacheSubLVsError(rec SSDCacheRecord, unpluggedDiskDev string) {
 			continue
 		}
 		errTable := fmt.Sprintf("0 %s error", tblFields[1])
-		_ = runCmd("", nil, "dmsetup", "load", dmName, "--table", errTable)
-		_ = runCmd("", nil, "dmsetup", "suspend", "--nolockfs", dmName)
-		_ = runCmd("", nil, "dmsetup", "resume", dmName)
+		if err := runCmd("", nil, "dmsetup", "load", dmName, "--table", errTable); err != nil {
+			log.Printf("storage-cache: dmsetup load failed for %s: %v", dmName, err)
+		}
+		if err := runCmd("", nil, "dmsetup", "suspend", "--nolockfs", dmName); err != nil {
+			log.Printf("storage-cache: dmsetup suspend failed for %s: %v", dmName, err)
+		}
+		if err := runCmd("", nil, "dmsetup", "resume", dmName); err != nil {
+			log.Printf("storage-cache: dmsetup resume failed for %s: %v", dmName, err)
+		}
 	}
 	if parentLV != "" {
 		dmParent := filepath.Join("/dev/mapper", vgDM+"-"+escapeDMName(parentLV))

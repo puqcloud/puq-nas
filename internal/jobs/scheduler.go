@@ -1028,8 +1028,11 @@ func defaultBuiltinTasks(now string, nodeID ...string) []ScheduledTask {
 			Enabled:       true,
 			SystemBuiltin: true,
 			Schedule: TaskSchedule{
-				Frequency: "daily",
-				StartTime: "03:30",
+				Frequency:         "daily",
+				StartTime:         "03:30",
+				RepeatWithinDay:   true,
+				RepeatIntervalMin: 360,
+				LastRunTime:       "23:59",
 			},
 			TargetID:  "all",
 			CreatedAt: now,

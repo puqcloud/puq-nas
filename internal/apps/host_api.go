@@ -7,17 +7,22 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/backupprovider"
 	"github.com/puqcloud/puq-nas/internal/docker"
+	"github.com/puqcloud/puq-nas/internal/runtime"
+	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
 // HostAPIServer serves /internal/app-api/v1/* over a per-app host.sock with Bearer token & permission checks.
@@ -84,6 +89,7 @@ func (s *HostAPIServer) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/app-api/v1/tray/invalidate", s.withAuth("desktop.tray", s.handleTrayInvalidate))
 	mux.HandleFunc("POST /internal/app-api/v1/notifications", s.withAuth("notifications.send", s.handleNotification))
+	mux.HandleFunc("GET /internal/app-api/v1/users", s.withAuth("users.read", s.handleUsersList))
 	mux.HandleFunc("GET /internal/app-api/v1/users/current", s.withAuth("users.read", s.handleCurrentUser))
 	mux.HandleFunc("GET /internal/app-api/v1/users/{uid}/mounts", s.withAuth("shares.read", s.handleUserMounts))
 	mux.HandleFunc("GET /internal/app-api/v1/storage/status", s.withAuth("nas.storage.read", s.handleStorageStatus))
@@ -98,6 +104,7 @@ func (s *HostAPIServer) buildMux() http.Handler {
 	mux.HandleFunc("GET /internal/app-api/v1/tasks", s.withAuth("scheduler.manage", s.handleSDKTasksList))
 	mux.HandleFunc("POST /internal/app-api/v1/tasks", s.withAuth("scheduler.manage", s.handleSDKTaskUpsert))
 	mux.HandleFunc("PATCH /internal/app-api/v1/tasks/{id}", s.withAuth("scheduler.manage", s.handleSDKTaskPatch))
+	mux.HandleFunc("DELETE /internal/app-api/v1/tasks/{id}", s.withAuth("scheduler.manage", s.handleSDKTaskDelete))
 	mux.HandleFunc("POST /internal/app-api/v1/tasks/{id}/cancel", s.withAuth("scheduler.manage", s.handleSDKTaskCancel))
 	mux.HandleFunc("POST /internal/app-api/v1/tasks/{id}/log", s.withAuth("scheduler.manage", s.handleSDKTaskLog))
 	mux.HandleFunc("GET /internal/app-api/v1/schedules", s.withAuth("scheduler.manage", s.handleSDKSchedulesList))
@@ -105,9 +112,15 @@ func (s *HostAPIServer) buildMux() http.Handler {
 	mux.HandleFunc("DELETE /internal/app-api/v1/schedules/{name}", s.withAuth("scheduler.manage", s.handleSDKScheduleDelete))
 	mux.HandleFunc("POST /internal/app-api/v1/schedules/{name}/run", s.withAuth("scheduler.manage", s.handleSDKScheduleRun))
 	mux.HandleFunc("POST /internal/app-api/v1/schedules/{name}/cancel", s.withAuth("scheduler.manage", s.handleSDKScheduleCancel))
+	mux.HandleFunc("POST /internal/app-api/v1/storage/register-path", s.withAuth("", s.handleStorageRegisterPath))
 	if s.mgr != nil {
 		bpHandler := backupprovider.NewHandler(s.mgr.BackupProviderService(), backupprovider.ModeHostSock)
-		mux.Handle("/internal/app-api/v1/backup-provider/", s.withAuth("backup.provider", bpHandler.ServeHTTP))
+		mux.Handle("/internal/app-api/v1/backup-provider/", s.withAuth("backup.provider", func(w http.ResponseWriter, r *http.Request) {
+			if destRoot := strings.TrimSpace(r.URL.Query().Get("dest_root")); strings.HasPrefix(destRoot, "/mnt/volumes/") {
+				s.mgr.RecordAppExternalPath(s.appID, destRoot, "backup_storage", "Backup Storage Destination")
+			}
+			bpHandler.ServeHTTP(w, r)
+		}))
 	}
 	return mux
 }
@@ -131,6 +144,21 @@ func (s *HostAPIServer) withAuth(requiredPerm string, next http.HandlerFunc) htt
 		}
 		next(w, r)
 	}
+}
+
+func (s *HostAPIServer) handleStorageRegisterPath(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path  string `json:"path"`
+		Label string `json:"label"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil || strings.TrimSpace(body.Path) == "" {
+		writeAppError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	if s.mgr != nil {
+		s.mgr.RecordAppExternalPath(s.appID, body.Path, "config_path", body.Label)
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *HostAPIServer) handleTrayInvalidate(w http.ResponseWriter, _ *http.Request) {
@@ -177,11 +205,233 @@ func (s *HostAPIServer) handleCurrentUser(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *HostAPIServer) handleUsersList(w http.ResponseWriter, _ *http.Request) {
+	usersOut := []map[string]any{}
+	if s.mgr != nil && s.mgr.systemClient != nil {
+		if uRaw, err := s.mgr.systemClient.ReadVaultFile("users.json"); err == nil {
+			var uCfg runtime.UsersConfig
+			if json.Unmarshal(uRaw, &uCfg) == nil {
+				for _, u := range uCfg.Users {
+					if strings.EqualFold(u.Username, "guest") || u.Username == "" {
+						continue
+					}
+					isAdmin := strings.EqualFold(u.Role, "admin")
+					for _, g := range u.Groups {
+						if strings.EqualFold(g, "administrators") || strings.EqualFold(g, "admin") {
+							isAdmin = true
+							break
+						}
+					}
+					usersOut = append(usersOut, map[string]any{
+						"uid":      strconv.Itoa(u.UID),
+						"gid":      1001,
+						"username": u.Username,
+						"is_admin": isAdmin,
+					})
+				}
+			}
+		}
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"users": usersOut})
+}
+
 func (s *HostAPIServer) handleUserMounts(w http.ResponseWriter, r *http.Request) {
+	uid := strings.TrimSpace(r.PathValue("uid"))
+	reqUsername := strings.TrimSpace(r.URL.Query().Get("username"))
+	mounts := []map[string]any{}
+	roots := []map[string]any{}
+	homeEnabled := false
+	resolvedUsername := reqUsername
+	numericUID := 0
+
+	if s.mgr != nil {
+		if app, ok := s.mgr.GetInstalled(s.appID); ok && app != nil && app.Manifest.FolderAccess != nil {
+			for _, sf := range app.Manifest.FolderAccess.SharedFolders {
+				hostPath := strings.TrimSpace(app.SharedFolderMounts[sf.ID])
+				if hostPath == "" {
+					continue
+				}
+				mounts = append(mounts, map[string]any{
+					"id":             sf.ID,
+					"label":          sf.Label,
+					"container_path": sf.ContainerPath,
+					"mode":           sf.Mode,
+				})
+			}
+
+			if (app.Manifest.FolderAccess.MountUserHome || app.Manifest.FolderAccess.MountUserPermittedShares) && s.mgr.systemClient != nil {
+				var user runtime.IdentityUser
+				userFound := false
+				if uRaw, err := s.mgr.systemClient.ReadVaultFile("users.json"); err == nil {
+					var uCfg runtime.UsersConfig
+					if json.Unmarshal(uRaw, &uCfg) == nil {
+						for _, u := range uCfg.Users {
+							if (uid != "" && strconv.Itoa(u.UID) == uid) ||
+								(reqUsername != "" && strings.EqualFold(u.Username, reqUsername)) ||
+								(uid != "" && strings.EqualFold(u.Username, uid)) {
+								user = u
+								userFound = true
+								break
+							}
+						}
+					}
+				}
+				if userFound {
+					numericUID = user.UID
+					resolvedUsername = user.Username
+				} else if n, perr := strconv.Atoi(uid); perr == nil && n > 0 {
+					numericUID = n
+				}
+
+				isAdmin := userFound && strings.EqualFold(user.Role, "admin")
+				var userGroups []runtime.IdentityGroup
+				if userFound {
+					if gRaw, gErr := s.mgr.systemClient.ReadVaultFile("groups.json"); gErr == nil {
+						var gCfg runtime.GroupsConfig
+						if json.Unmarshal(gRaw, &gCfg) == nil {
+							gSet := make(map[string]bool, len(user.Groups))
+							for _, gn := range user.Groups {
+								gSet[strings.ToLower(gn)] = true
+								if strings.EqualFold(gn, "administrators") || strings.EqualFold(gn, "admin") {
+									isAdmin = true
+								}
+							}
+							for _, g := range gCfg.Groups {
+								if gSet[strings.ToLower(g.Name)] {
+									userGroups = append(userGroups, g)
+								}
+							}
+						}
+					}
+				}
+
+				locs, lErr := s.mgr.FetchStorageLocations(r.Context())
+				if lErr == nil {
+					volByID := make(map[string]storage.StorageLocationVolumeView, len(locs.Volumes))
+					for _, v := range locs.Volumes {
+						if v.Mounted && strings.TrimSpace(v.MountPath) != "" {
+							volByID[v.VolumeID] = v
+						}
+					}
+
+					if app.Manifest.FolderAccess.MountUserHome {
+						uhEnabled := locs.UserHomeEnabled
+						homeVolID := ""
+						for _, role := range locs.Roles {
+							if role.Role == storage.RoleUserHome {
+								if role.UserHomeEnabled {
+									uhEnabled = true
+								}
+								homeVolID = role.VolumeID
+								break
+							}
+						}
+						if uhEnabled && homeVolID != "" && resolvedUsername != "" && !strings.EqualFold(resolvedUsername, "guest") {
+							if v, vok := volByID[homeVolID]; vok {
+								homeEnabled = true
+								homeHostDir := filepath.Join(filepath.Clean(v.MountPath), "@homes", resolvedUsername)
+								if _, stErr := os.Stat(homeHostDir); os.IsNotExist(stErr) {
+									if os.MkdirAll(homeHostDir, 0o755) == nil && numericUID > 0 {
+										_ = os.Chown(homeHostDir, numericUID, 1001)
+									}
+								}
+								var homeQuota uint64
+								if userFound {
+									homeQuota = runtime.ResolveEffectiveQuota(user, userGroups, "user_home").EffectiveBytes
+								}
+								volFree := statfsFreeBytes(homeHostDir)
+								roots = append(roots, map[string]any{
+									"id":             "home",
+									"name":           "home",
+									"kind":           "user_home",
+									"virtual_path":   "/home",
+									"container_path": fmt.Sprintf("/puq/volumes/%s/homes/%s", v.VolumeID, resolvedUsername),
+									"mode":           "rw",
+									"quota_bytes":    homeQuota,
+									"free_bytes":     volFree,
+								})
+							}
+						}
+					}
+
+					if app.Manifest.FolderAccess.MountUserPermittedShares {
+						if sfRaw, sErr := s.mgr.systemClient.ReadVaultFile("shared-folders.json"); sErr == nil {
+							var sfCfg storage.SharedFoldersConfig
+							if json.Unmarshal(sfRaw, &sfCfg) == nil {
+								for _, sf := range sfCfg.Folders {
+									v, vok := volByID[sf.VolumeID]
+									if !vok {
+										continue
+									}
+									perm := runtime.FolderPermNoAccess
+									hasExplicit := userFound && user.FolderPerms[sf.ID] != ""
+									if !hasExplicit && userFound {
+										for _, g := range userGroups {
+											if g.FolderPerms[sf.ID] != "" {
+												hasExplicit = true
+												break
+											}
+										}
+									}
+									if hasExplicit {
+										perm = runtime.ResolveFolderPermission(user, userGroups, sf.ID)
+									} else if isAdmin {
+										perm = runtime.FolderPermReadWrite
+									}
+									if perm != runtime.FolderPermReadWrite && perm != runtime.FolderPermReadOnly {
+										continue
+									}
+									shareHostDir := filepath.Join(filepath.Clean(v.MountPath), "@shares", sf.Name)
+									if fi, stErr := os.Stat(shareHostDir); stErr != nil || !fi.IsDir() {
+										continue
+									}
+									mode := "ro"
+									if perm == runtime.FolderPermReadWrite {
+										mode = "rw"
+									}
+									var effQuota uint64
+									if userFound {
+										effQuota = runtime.ResolveEffectiveQuota(user, userGroups, "share:"+sf.ID).EffectiveBytes
+									}
+									if sf.QuotaBytes > 0 && (effQuota == 0 || sf.QuotaBytes < effQuota) {
+										effQuota = sf.QuotaBytes
+									}
+									volFree := statfsFreeBytes(shareHostDir)
+									roots = append(roots, map[string]any{
+										"id":             "share:" + sf.ID,
+										"name":           sf.Name,
+										"kind":           "shared_folder",
+										"virtual_path":   "/" + sf.Name,
+										"container_path": fmt.Sprintf("/puq/volumes/%s/shares/%s", v.VolumeID, sf.Name),
+										"mode":           mode,
+										"quota_bytes":    effQuota,
+										"free_bytes":     volFree,
+									})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	writeAppJSON(w, http.StatusOK, map[string]any{
-		"uid":    r.PathValue("uid"),
-		"mounts": []any{},
+		"uid":          uid,
+		"username":     resolvedUsername,
+		"numeric_uid":  numericUID,
+		"numeric_gid":  1001,
+		"home_enabled": homeEnabled,
+		"mounts":       mounts,
+		"roots":        roots,
 	})
+}
+
+func statfsFreeBytes(path string) uint64 {
+	var st syscall.Statfs_t
+	if syscall.Statfs(path, &st) == nil && st.Bsize > 0 {
+		return st.Bavail * uint64(st.Bsize)
+	}
+	return 0
 }
 
 func (s *HostAPIServer) handleStorageStatus(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +448,12 @@ func (s *HostAPIServer) handleDisplaySwitch(w http.ResponseWriter, r *http.Reque
 		Connector string `json:"connector"`
 		Mode      string `json:"mode"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeAppError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+	}
 	res, err := s.mgr.SwitchAppDisplay(s.appID, body.Connector, body.Mode)
 	if err != nil {
 		writeAppError(w, http.StatusBadRequest, err.Error())

@@ -464,6 +464,11 @@ const optDraftSMBIOS = ref({
 })
 const optionsAdvancedOpen = ref(false)
 const optionsDirty = ref(false)
+const bootOrderTouched = ref(false)
+
+function defaultBootOrderEnabled(dev: string): boolean {
+  return !dev.startsWith('net')
+}
 
 function syncOptionsFormFromDraft() {
   if (!draft.value) return
@@ -480,9 +485,10 @@ function syncOptionsFormFromDraft() {
   )
   const seen = new Set(existing.map((b) => b.device))
   for (const dev of allDevs) {
-    if (!seen.has(dev)) existing.push({ device: dev, enabled: existing.length === 0 })
+    if (!seen.has(dev)) existing.push({ device: dev, enabled: defaultBootOrderEnabled(dev) })
   }
   optDraftBootOrder.value = existing
+  bootOrderTouched.value = false
   optDraftHotplug.value = draft.value.options.hotplug?.length ? [...draft.value.options.hotplug] : ['disk', 'network', 'usb']
   optDraftLocalTimeRTC.value =
     draft.value.options.local_time_rtc === true ? 'yes' : draft.value.options.local_time_rtc === false ? 'no' : 'default'
@@ -661,20 +667,41 @@ const isPaused = computed(() => {
 
 const activeLock = computed(() => vmView.value?.active_lock || vmView.value?.config?.lock || draft.value?.lock || '')
 
+const effectiveDetailStatus = computed(() => {
+  const ops = vmActiveTasks.value
+  if (ops.some((o) => o.kind === 'vm_delete')) return 'deleting'
+  if (ops.some((o) => o.kind === 'vm_backup' || o.kind === 'vm_backup_stream')) return 'backing_up'
+  if (ops.some((o) => o.kind === 'vm_restore')) return 'restoring'
+  if (ops.some((o) => o.kind === 'vm_clone')) return 'cloning'
+  if (ops.some((o) => o.kind === 'vm_migrate' || o.kind === 'vm_storage_move')) return 'migrating'
+  const st = vmView.value?.status || 'loading'
+  if (
+    (st === 'backing_up' || st === 'restoring' || st === 'cloning' || st === 'migrating' || st === 'deleting') &&
+    vmTaskStore.state.loaded &&
+    !vmView.value?.config?.lock &&
+    !vmView.value?.active_lock
+  ) {
+    return vmView.value?.power_state || 'stopped'
+  }
+  return st
+})
+
 const isVMLockedForEdit = computed(() =>
   Boolean(activeLock.value) ||
-  vmView.value?.status === 'backing_up' ||
-  vmView.value?.status === 'restoring' ||
-  vmView.value?.status === 'cloning' ||
-  vmActiveTasks.value.some((o) => o.kind === 'vm_backup' || o.kind === 'vm_restore' || o.kind === 'vm_clone' || o.kind === 'vm_storage_move')
+  effectiveDetailStatus.value === 'backing_up' ||
+  effectiveDetailStatus.value === 'restoring' ||
+  effectiveDetailStatus.value === 'cloning' ||
+  effectiveDetailStatus.value === 'migrating' ||
+  effectiveDetailStatus.value === 'deleting'
 )
 
 const lockStatusBannerText = computed(() => {
-  const st = vmView.value?.status || ''
+  const st = effectiveDetailStatus.value
   const lk = activeLock.value
   if (st === 'backing_up' || lk === 'backup') return 'Backup is in progress. Editing and power actions are locked until backup finishes.'
   if (st === 'restoring' || lk === 'restore') return 'Restore is in progress. Editing and power actions are locked until restore finishes.'
   if (st === 'cloning' || lk === 'cloning') return 'Cloning is in progress. Editing and power actions are locked until cloning finishes.'
+  if (st === 'migrating' || lk === 'migrating') return 'Migration is in progress. Editing and power actions are locked until migration finishes.'
   if (lk) return `Operation "${lk}" is in progress. Editing is temporarily locked.`
   return ''
 })
@@ -1574,6 +1601,14 @@ async function saveCDModal() {
   const item = { ...cdForm.value }
   if (idx >= 0) next.hardware.cdroms[idx] = item
   else next.hardware.cdroms.push(item)
+  if (item.iso_path && item.role === 'boot' && Array.isArray(next.options.boot_order) && next.options.boot_order.length > 0) {
+    const bootEntry = next.options.boot_order.find((b) => b.device === item.slot)
+    if (bootEntry) {
+      bootEntry.enabled = true
+    } else {
+      next.options.boot_order.push({ device: item.slot, enabled: true })
+    }
+  }
   if (await saveDraft(next, 'CD/DVD drive updated.')) {
     cdModalOpen.value = false
   }
@@ -1832,9 +1867,10 @@ function openEditOption(key: OptionRowKey) {
     ]
     const seen = new Set(existing.map((b) => b.device))
     for (const dev of allDevs) {
-      if (!seen.has(dev)) existing.push({ device: dev, enabled: existing.length === 0 })
+      if (!seen.has(dev)) existing.push({ device: dev, enabled: defaultBootOrderEnabled(dev) })
     }
     optDraftBootOrder.value = existing
+    bootOrderTouched.value = true
   }
   if (key === 'hotplug') {
     optDraftHotplug.value = draft.value.options.hotplug?.length ? [...draft.value.options.hotplug] : ['disk', 'network', 'usb']
@@ -1865,6 +1901,7 @@ function moveBootOrderRow(idx: number, delta: number) {
   const [item] = arr.splice(idx, 1)
   arr.splice(next, 0, item)
   optDraftBootOrder.value = arr
+  bootOrderTouched.value = true
 }
 
 async function saveOptionsForm() {
@@ -1874,7 +1911,12 @@ async function saveOptionsForm() {
   if (optDraftName.value.trim()) {
     next.name = resolvedOptionsVMName.value
   }
-  next.options.boot_order = optDraftBootOrder.value
+  const hasExplicitBootOrder = Boolean(draft.value.options.boot_order && draft.value.options.boot_order.length > 0)
+  if (editOptionModal.value === 'boot_order' || bootOrderTouched.value || hasExplicitBootOrder) {
+    next.options.boot_order = optDraftBootOrder.value
+  } else {
+    next.options.boot_order = draft.value.options.boot_order
+  }
   next.options.hotplug = [...optDraftHotplug.value]
   next.options.local_time_rtc = optDraftLocalTimeRTC.value === 'default' ? undefined : optDraftLocalTimeRTC.value === 'yes'
   next.options.smbios = { ...optDraftSMBIOS.value }
@@ -2496,18 +2538,20 @@ onBeforeUnmount(() => {
         <span
           class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
           :class="
-            vmView?.status === 'backing_up'
+            effectiveDetailStatus === 'backing_up'
               ? 'bg-indigo-500/20 text-indigo-300'
-              : vmView?.status === 'restoring'
+              : effectiveDetailStatus === 'restoring'
                 ? 'bg-amber-500/20 text-amber-300'
-                : vmView?.status === 'cloning'
+                : effectiveDetailStatus === 'cloning'
                   ? 'bg-cyan-500/20 text-cyan-300'
-                  : vmView?.status === 'running'
-                    ? 'bg-emerald-500/20 text-emerald-400'
-                    : 'bg-slate-500/20 text-slate-400'
+                  : effectiveDetailStatus === 'deleting'
+                    ? 'bg-rose-500/20 text-rose-400'
+                    : effectiveDetailStatus === 'running'
+                      ? 'bg-emerald-500/20 text-emerald-400'
+                      : 'bg-slate-500/20 text-slate-400'
           "
         >
-          {{ (vmView?.status || 'loading').replace('_', ' ') }}
+          {{ effectiveDetailStatus.replace('_', ' ') }}
         </span>
         <PuqLoader v-if="loading" variant="spinner" size="xs" />
         <button

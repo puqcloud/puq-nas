@@ -3,8 +3,10 @@
 package secrets
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -65,14 +67,32 @@ func NewStoreWithVault(path string, readHook func() ([]byte, error), writeHook f
 		data:      make(map[string]string),
 	}
 	if readHook != nil {
-		if raw, err := readHook(); err == nil && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &s.data)
+		raw, err := readHook()
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("read secrets vault: %w", err)
+			}
 			return s, nil
 		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if uerr := json.Unmarshal(raw, &s.data); uerr != nil {
+				return nil, fmt.Errorf("parse secrets vault JSON: %w", uerr)
+			}
+		}
+		return s, nil
 	}
 	if clean != "" && clean != "." {
-		if raw, err := os.ReadFile(clean); err == nil && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &s.data)
+		raw, err := os.ReadFile(clean)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("read secrets file: %w", err)
+			}
+			return s, nil
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if uerr := json.Unmarshal(raw, &s.data); uerr != nil {
+				return nil, fmt.Errorf("parse secrets JSON: %w", uerr)
+			}
 		}
 	}
 	return s, nil

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/boot"
+	"github.com/puqcloud/puq-nas/internal/events"
 	"github.com/puqcloud/puq-nas/internal/installer"
 	"github.com/puqcloud/puq-nas/internal/runtime"
 	"github.com/puqcloud/puq-nas/internal/svc"
@@ -342,5 +343,31 @@ func TestEmailValidationAdmin2FAAndHTTPTOTPLogin(t *testing.T) {
 	}
 	if recNoTotpAfter := doReq("", http.MethodPost, "/api/v1/auth/login", `{"username":"bob","password":"StrongVault99!"}`); recNoTotpAfter.Code != http.StatusOK {
 		t.Fatalf("login without TOTP after disable expected 200, got %d: %s", recNoTotpAfter.Code, recNoTotpAfter.Body.String())
+	}
+}
+
+func TestNonAdminVersionHealthzAndSSEFilter(t *testing.T) {
+	filter := buildPublicSSEFilter(runtime.ValidatedSession{
+		Username: "test",
+		UID:      1001,
+		IsAdmin:  false,
+	})
+
+	if _, ok := filter(events.Event{Type: "system.update", Payload: map[string]any{"version": "0.17.1013"}}); ok {
+		t.Fatal("expected system.update to be dropped for non-admin")
+	}
+	if _, ok := filter(events.Event{Type: "docker.tasks", Payload: map[string]any{"id": "d1"}}); ok {
+		t.Fatal("expected docker.tasks to be dropped for non-admin without Container Manager")
+	}
+	if _, ok := filter(events.Event{Type: "job.updated", Payload: map[string]any{"id": "j1", "owner": "admin"}}); ok {
+		t.Fatal("expected foreign job.updated to be dropped for non-admin")
+	}
+	if _, ok := filter(events.Event{Type: "job.updated", Payload: map[string]any{"id": "j2", "owner": "test"}}); !ok {
+		t.Fatal("expected own job.updated to pass for non-admin")
+	}
+	if ev, ok := filter(events.Event{Type: "sessions.changed", Payload: map[string]any{"user": "admin"}}); !ok {
+		t.Fatal("expected sessions.changed to pass with nil payload")
+	} else if ev.Payload != nil {
+		t.Fatalf("expected sessions.changed payload redacted to nil, got %+v", ev.Payload)
 	}
 }

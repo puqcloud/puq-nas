@@ -1887,8 +1887,18 @@ func (m *Manager) listUserImagesWithRows(ctx context.Context, rows []docker.Cont
 	if !hasRows {
 		rows, _ = m.engine.ListContainers(ctx, true, "")
 	}
+	m.mu.RLock()
+	installedSet := make(map[string]bool, len(m.installed))
+	for id := range m.installed {
+		installedSet[id] = true
+	}
+	m.mu.RUnlock()
+
 	usedImgIDs := make(map[string]bool)
 	for _, c := range rows {
+		if isOrphanedAppOrBuildContainer(c, installedSet) {
+			continue
+		}
 		usedImgIDs[c.ImageID] = true
 	}
 
@@ -1903,6 +1913,10 @@ func (m *Manager) listUserImagesWithRows(ctx context.Context, rows []docker.Cont
 			r, t := splitImageTag(im.RepoTags[0])
 			repo, tag = r, t
 		}
+		inUse := usedImgIDs[im.ID]
+		if rows == nil {
+			inUse = im.Containers > 0
+		}
 		out = append(out, CMImageRow{
 			ID:         im.ID,
 			ShortID:    strings.TrimPrefix(im.ID, "sha256:")[:min(12, len(strings.TrimPrefix(im.ID, "sha256:")))],
@@ -1911,7 +1925,7 @@ func (m *Manager) listUserImagesWithRows(ctx context.Context, rows []docker.Cont
 			RepoTags:   im.RepoTags,
 			Size:       im.Size,
 			Created:    im.Created,
-			InUse:      usedImgIDs[im.ID] || im.Containers > 0,
+			InUse:      inUse,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1965,17 +1979,29 @@ func (m *Manager) RemoveUserImage(ctx context.Context, idOrRef string, force boo
 		return errors.New("Docker Engine is not available")
 	}
 	imgs := m.ListUserImages(ctx)
-	allowed := false
-	for _, im := range imgs {
+	var matched *CMImageRow
+	for i := range imgs {
+		im := &imgs[i]
 		if im.ID == idOrRef || im.ShortID == idOrRef || (im.Repository+":"+im.Tag) == idOrRef {
-			allowed = true
+			matched = im
 			break
 		}
 	}
-	if !allowed {
+	if matched == nil {
 		return errors.New("image not found or protected by App Center")
 	}
-	if err := m.engine.RemoveImage(ctx, idOrRef, force); err != nil {
+	if !matched.InUse {
+		for _, c := range m.findOrphanedAppAndBuildContainers(ctx) {
+			if c.ImageID == matched.ID || c.Image == matched.ID || strings.HasPrefix(matched.ID, c.Image) {
+				_ = m.engine.RemoveContainer(ctx, c.ID, true)
+			}
+		}
+	}
+	if !matched.InUse && len(matched.RepoTags) >= 1 && (matched.ID == idOrRef || matched.ShortID == idOrRef) {
+		if err := removeUnusedDockerImage(ctx, m.engine, matched.ID, matched.RepoTags); err != nil {
+			return err
+		}
+	} else if err := m.engine.RemoveImage(ctx, idOrRef, force); err != nil {
 		return err
 	}
 	m.InvalidateCMCaches()
@@ -1987,6 +2013,9 @@ func (m *Manager) RemoveUserImage(ctx context.Context, idOrRef string, force boo
 func (m *Manager) PruneUserImages(ctx context.Context, actor string) (docker.ImagePruneResult, error) {
 	if m.engine == nil {
 		return docker.ImagePruneResult{}, errors.New("Docker Engine is not available")
+	}
+	for _, c := range m.findOrphanedAppAndBuildContainers(ctx) {
+		_ = m.engine.RemoveContainer(ctx, c.ID, true)
 	}
 	res, err := m.engine.PruneImages(ctx, true)
 	if err != nil {
@@ -2018,25 +2047,46 @@ func (m *Manager) PruneUserImages(ctx context.Context, actor string) (docker.Ima
 		}
 	}
 
-	for _, im := range m.ListUserImages(ctx) {
-		if im.InUse {
-			continue
-		}
-		keep := false
-		for _, t := range im.RepoTags {
-			if referenced[t] {
-				keep = true
-				break
+	for pass := 0; pass < 2; pass++ {
+		var candidates []CMImageRow
+		for _, im := range m.ListUserImages(ctx) {
+			if im.InUse {
+				continue
+			}
+			keep := false
+			for _, t := range im.RepoTags {
+				if referenced[t] {
+					keep = true
+					break
+				}
+			}
+			if !keep {
+				candidates = append(candidates, im)
 			}
 		}
-		if keep {
-			continue
+		if len(candidates) == 0 {
+			break
 		}
-		if rErr := m.engine.RemoveImage(ctx, im.ID, false); rErr == nil {
-			res.ImagesDeleted = append(res.ImagesDeleted, map[string]string{"Deleted": im.ShortID})
-			if im.Size > 0 {
-				res.SpaceReclaimed += uint64(im.Size)
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Created > candidates[j].Created
+		})
+		madeProgress := false
+		for _, im := range candidates {
+			if rErr := removeUnusedDockerImage(ctx, m.engine, im.ID, im.RepoTags); rErr == nil {
+				madeProgress = true
+				res.ImagesDeleted = append(res.ImagesDeleted, map[string]string{"Deleted": im.ShortID})
+				if im.Size > 0 {
+					res.SpaceReclaimed += uint64(im.Size)
+				}
 			}
+		}
+		if pRes, pErr := m.engine.PruneImages(ctx, true); pErr == nil && len(pRes.ImagesDeleted) > 0 {
+			res.ImagesDeleted = append(res.ImagesDeleted, pRes.ImagesDeleted...)
+			res.SpaceReclaimed += pRes.SpaceReclaimed
+			madeProgress = true
+		}
+		if !madeProgress {
+			break
 		}
 	}
 

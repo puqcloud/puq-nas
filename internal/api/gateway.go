@@ -389,16 +389,28 @@ func (g *Gateway) handlePublicHealthz(w http.ResponseWriter, r *http.Request) {
 			defer func() { _ = res.Body.Close() }()
 			raw, readErr := io.ReadAll(io.LimitReader(res.Body, 64*1024))
 			if readErr == nil && len(raw) > 0 {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.WriteHeader(res.StatusCode)
-				_, _ = w.Write(raw)
-				return
+				var up map[string]any
+				if json.Unmarshal(raw, &up) == nil {
+					sanitized := map[string]any{
+						"status": up["status"],
+					}
+					if v, ok := up["stage"]; ok {
+						sanitized["stage"] = v
+					}
+					if v, ok := up["locked"]; ok {
+						sanitized["locked"] = v
+					}
+					if v, ok := up["boot_id"]; ok {
+						sanitized["boot_id"] = v
+					}
+					writeJSON(w, res.StatusCode, sanitized)
+					return
+				}
 			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":           "ok",
-		"service":          "gateway",
 		"system_available": false,
 		"boot_id":          g.bootID,
 	})
@@ -612,7 +624,7 @@ func (g *Gateway) handlePublicEvents(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := g.startSessionWatchdog(tok, vs.Username, clientIP, "", cancel)
 	defer stop()
-	g.events.ServeSSE(w, r.WithContext(ctx))
+	g.events.ServeSSEWithFilter(w, r.WithContext(ctx), buildPublicSSEFilter(vs))
 }
 
 func (g *Gateway) fetchCorePowerPreflight() storage.PowerPreflight {
@@ -799,6 +811,9 @@ func (g *Gateway) handlePublicAppProxy(appsProxy *httputil.ReverseProxy) http.Ha
 		}
 		if len(vs.Groups) > 0 {
 			r.Header.Set("X-PUQ-Groups", strings.Join(vs.Groups, ","))
+		}
+		if nonce := cspNonceFromContext(r.Context()); nonce != "" {
+			r.Header.Set("X-PUQ-CSP-Nonce", nonce)
 		}
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			if !isAllowedWebSocketOrigin(r) {

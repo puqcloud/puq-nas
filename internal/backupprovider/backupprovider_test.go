@@ -894,3 +894,226 @@ func TestBackupStreamVMMAndCMLifecycle(t *testing.T) {
 		t.Fatalf("expected CM backup stream callbacks begin=%v progress=%v finish=%v", cmBegin, cmProgress, cmFinish)
 	}
 }
+
+func TestListShareTargetsIncludesHomesAndSubpathBrowsePrepare(t *testing.T) {
+	tmp := t.TempDir()
+	homesDir := filepath.Join(tmp, "@homes")
+	aliceDir := filepath.Join(homesDir, "alice")
+	if err := os.MkdirAll(filepath.Join(aliceDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliceDir, "docs", "note.txt"), []byte("hello-home"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shareDir := filepath.Join(tmp, "BC-DIRECT")
+	if err := os.MkdirAll(shareDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/storage/shared-folders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"folders": []map[string]any{
+					{
+						"id":             "sf-bc-direct",
+						"name":           "BC-DIRECT",
+						"volume_id":      "vol-1",
+						"mount_path":     tmp,
+						"subvolume_path": shareDir,
+						"status":         "ready",
+					},
+				},
+			})
+		case "/api/v1/storage/locations":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user_home_enabled": true,
+				"roles": []map[string]any{
+					{
+						"role":              "user_home",
+						"volume_id":         "vol-1",
+						"mount_path":        tmp,
+						"full_path":         homesDir,
+						"status":            "ready",
+						"user_home_enabled": true,
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer storageSrv.Close()
+
+	svc := NewService(ServiceConfig{
+		StorageClient: &http.Client{Transport: roundTripRewrite{base: storageSrv.URL}},
+	})
+
+	targets, code, err := svc.ListTargets(context.Background(), ProviderShares, 0, false)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("ListTargets failed: code=%d err=%v", code, err)
+	}
+	var foundHomes bool
+	for _, tg := range targets {
+		if tg.TargetID == "share-homes" && tg.Name == "homes" {
+			foundHomes = true
+		}
+	}
+	if !foundHomes {
+		t.Fatalf("expected share-homes target in %+v", targets)
+	}
+
+	entries, bcode, berr := svc.BrowseTargetTree(context.Background(), ProviderShares, "homes/alice", "", 0)
+	if berr != nil || bcode != http.StatusOK {
+		t.Fatalf("BrowseTargetTree(homes/alice) failed: code=%d err=%v", bcode, berr)
+	}
+	if len(entries) != 1 || entries[0].Name != "docs" || !entries[0].IsDir {
+		t.Fatalf("unexpected entries for homes/alice: %+v", entries)
+	}
+
+	prep, pcode, _, perr := svc.PrepareSnapshot(context.Background(), PrepareRequest{
+		Provider: ProviderShares,
+		TargetID: "homes/alice",
+	}, 0)
+	if perr != nil || pcode != http.StatusCreated {
+		t.Fatalf("PrepareSnapshot(homes/alice) failed: code=%d err=%v", pcode, perr)
+	}
+	if prep.ManifestPreview["subpath"] != "alice" {
+		t.Fatalf("expected subpath=alice in manifest, got %+v", prep.ManifestPreview)
+	}
+	idx, ierr := svc.IndexSnapshot(context.Background(), prep.SnapshotRef)
+	if ierr != nil {
+		t.Fatalf("IndexSnapshot failed: %v", ierr)
+	}
+	if len(idx) != 2 || idx[0].Path != "docs" || idx[1].Path != "docs/note.txt" {
+		t.Fatalf("expected docs and docs/note.txt in subpath snapshot, got %+v", idx)
+	}
+	_ = svc.CommitOrReleaseSnapshot(context.Background(), prep.SnapshotRef, CommitReleaseRequest{Action: "abort"})
+}
+
+func TestStreamSnapshotSelectionMultiPath(t *testing.T) {
+	destRoot := t.TempDir()
+	testDestRootOverride = destRoot
+	t.Cleanup(func() { testDestRootOverride = "" })
+	snapDir := filepath.Join(destRoot, "jobs", "job-1", "versions", "v1")
+	if err := os.MkdirAll(filepath.Join(snapDir, "BC-DIRECT", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "BC-DIRECT", "a.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "BC-DIRECT", "sub", "b.txt"), []byte("beta"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "BC-DIRECT", "skip.txt"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err := StreamSnapshotSelection(destRoot, "job-1", "v1", "BC-DIRECT", []string{"BC-DIRECT/a.txt", "BC-DIRECT/sub"}, true, &buf)
+	if err != nil {
+		t.Fatalf("StreamSnapshotSelection failed: %v", err)
+	}
+
+	tr := tar.NewReader(&buf)
+	got := map[string]string{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar read error: %v", err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			data, _ := io.ReadAll(tr)
+			got[hdr.Name] = string(data)
+		}
+	}
+	if got["a.txt"] != "alpha" || got["sub/b.txt"] != "beta" {
+		t.Fatalf("unexpected tar contents: %+v", got)
+	}
+	if _, exists := got["skip.txt"]; exists {
+		t.Fatalf("unexpected skip.txt in selection tar: %+v", got)
+	}
+}
+
+func TestParallelAdaptiveChunkDeltaAndLiveGrowingFileTar(t *testing.T) {
+	if adaptiveDeltaChunkSize(1<<30) != 1<<20 {
+		t.Fatalf("expected 1 MiB chunk for 1 GiB")
+	}
+	if adaptiveDeltaChunkSize(16<<30) != 4<<20 {
+		t.Fatalf("expected 4 MiB chunk for 16 GiB")
+	}
+	if adaptiveDeltaChunkSize(80<<30) != 8<<20 {
+		t.Fatalf("expected 8 MiB chunk for 80 GiB")
+	}
+
+	tmp := t.TempDir()
+	// Verify parallel hashFileChunksBase64 matches sequential SHA-256 across 5 chunks
+	bigFile := filepath.Join(tmp, "disk.img")
+	payload := make([]byte, 4*1024*1024+12345)
+	for i := range payload {
+		payload[i] = byte((i * 31) ^ (i >> 8))
+	}
+	if err := os.WriteFile(bigFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b64, err := hashFileChunksBase64(bigFile, 1<<20)
+	if err != nil {
+		t.Fatalf("hashFileChunksBase64 failed: %v", err)
+	}
+	if len(b64) == 0 {
+		t.Fatal("expected non-empty hashes")
+	}
+
+	// Verify PlanBtrfsDelta migrates single-VM root into vmm-<uuid> subprefix without re-copying
+	destRoot := t.TempDir()
+	testDestRootOverride = destRoot
+	t.Cleanup(func() { testDestRootOverride = "" })
+	ctx := context.Background()
+	if _, err := BeginBtrfsRun(ctx, destRoot, "job-vm", "run-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	run1Dir := filepath.Join(destRoot, ".in-progress", "job-vm", "run-1")
+	if err := os.MkdirAll(filepath.Join(run1Dir, "disks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run1Dir, "vm.json"), []byte(`{"uuid":"1111-2222"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run1Dir, "disks", "d0.qcow2"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FinalizeBtrfsRun(ctx, destRoot, "job-vm", "run-1", "v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := BeginBtrfsRun(ctx, destRoot, "job-vm", "run-2", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	stDisk, err := os.Stat(filepath.Join(destRoot, "jobs", "job-vm", "versions", "v1", "disks", "d0.qcow2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stVM, err := os.Stat(filepath.Join(destRoot, "jobs", "job-vm", "versions", "v1", "vm.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanBtrfsDelta(ctx, BtrfsDeltaPlanRequest{
+		DestRoot:  destRoot,
+		JobID:     "job-vm",
+		RunID:     "run-2",
+		Subprefix: "vmm-1111-2222",
+		Entries: []SnapshotIndexEntry{
+			{Path: "vm.json", Type: "reg", Size: stVM.Size(), MtimeSec: stVM.ModTime().Unix(), MtimeNsec: int64(stVM.ModTime().Nanosecond())},
+			{Path: "disks/d0.qcow2", Type: "reg", Size: stDisk.Size(), MtimeSec: stDisk.ModTime().Unix(), MtimeNsec: int64(stDisk.ModTime().Nanosecond())},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanBtrfsDelta migration failed: %v", err)
+	}
+	if len(plan.NeedFullFiles) != 0 || len(plan.NeedDeltaFiles) != 0 || plan.UnchangedFiles != 2 {
+		t.Fatalf("expected 0 transfers after 1->N VM migration, got %+v", plan)
+	}
+}

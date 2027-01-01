@@ -2208,7 +2208,7 @@ func (m *Manager) Handler() http.Handler {
 			rs := m.running[vmUUID]
 			m.runMu.RUnlock()
 			if rs != nil && rs.QMP != nil {
-				_, _ = rs.QMP.Execute(r.Context(), "change", map[string]any{"device": "drive-cloudinit", "target": isoPath, "arg": "raw"})
+				_ = qmpChangeCDROM(r.Context(), rs.QMP, "cloudinit0", isoPath)
 			}
 		}
 		m.appendLog("Information", user, vmUUID, fmt.Sprintf("Updated Cloud-Init configuration for %q.", cfgCopy.Name))
@@ -2289,7 +2289,7 @@ func (m *Manager) Handler() http.Handler {
 			rs := m.running[vmUUID]
 			m.runMu.RUnlock()
 			if rs != nil && rs.QMP != nil {
-				_, _ = rs.QMP.Execute(r.Context(), "change", map[string]any{"device": "drive-cloudinit", "target": isoPath, "arg": "raw"})
+				_ = qmpChangeCDROM(r.Context(), rs.QMP, "cloudinit0", isoPath)
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"iso_path": isoPath})

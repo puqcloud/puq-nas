@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -247,11 +248,15 @@ func (m *Manager) saveCMStoragesToVault() {
 	m.cmMu.RUnlock()
 
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	if raw, err := json.MarshalIndent(list, "", "  "); err == nil {
-		_ = m.systemClient.WriteVaultFile(cmStoragesVaultFile, append(raw, '\n'))
+	if raw, err := json.MarshalIndent(list, "", "  "); err != nil {
+		log.Printf("puqnas-apps: marshal CM storages failed: %v", err)
+	} else if werr := m.systemClient.WriteVaultFile(cmStoragesVaultFile, append(raw, '\n')); werr != nil {
+		log.Printf("puqnas-apps: write CM storages vault failed: %v", werr)
 	}
-	if rawSec, err := json.MarshalIndent(secDoc, "", "  "); err == nil {
-		_ = m.systemClient.WriteVaultFile(cmStorageSecretsVaultFile, append(rawSec, '\n'))
+	if rawSec, err := json.MarshalIndent(secDoc, "", "  "); err != nil {
+		log.Printf("puqnas-apps: marshal CM storage secrets failed: %v", err)
+	} else if werr := m.systemClient.WriteVaultFile(cmStorageSecretsVaultFile, append(rawSec, '\n')); werr != nil {
+		log.Printf("puqnas-apps: write CM storage secrets vault failed: %v", werr)
 	}
 }
 
@@ -1507,8 +1512,29 @@ func (m *Manager) RelocateUserProjectWithProgress(
 		onProgress("Checking storage capacity...", 5)
 	}
 	projBytes := dirSizeBytes(proj.Path)
+	type vdMovePlan struct {
+		ID            string
+		OrigStorageID string
+		OrigVolumeID  string
+	}
+	var vdPlans []vdMovePlan
+	var vdBytes uint64
+	if includeVolumes {
+		m.cmMu.RLock()
+		for vid, v := range m.cmVDisks {
+			if v.ProjectID == proj.ID || strings.EqualFold(v.ProjectName, proj.Name) {
+				vdPlans = append(vdPlans, vdMovePlan{
+					ID:            vid,
+					OrigStorageID: v.StorageID,
+					OrigVolumeID:  v.VolumeID,
+				})
+				vdBytes += v.QuotaBytes
+			}
+		}
+		m.cmMu.RUnlock()
+	}
 	if _, _, freeBytes, ok := cmCachedStatfs(pool.Path, 2*time.Second); ok {
-		if freeBytes < projBytes+64*1024*1024 {
+		if freeBytes < projBytes+vdBytes+64*1024*1024 {
 			return CMProject{}, fmt.Errorf("insufficient free space on %s", pool.Name)
 		}
 	}
@@ -1551,26 +1577,38 @@ func (m *Manager) RelocateUserProjectWithProgress(
 	}
 
 	// Relocate associated Quota Volumes if requested.
-	if includeVolumes {
-		m.cmMu.RLock()
-		var vdIDs []string
-		for vid, v := range m.cmVDisks {
-			if v.ProjectID == proj.ID || strings.EqualFold(v.ProjectName, proj.Name) {
-				vdIDs = append(vdIDs, vid)
-			}
-		}
-		m.cmMu.RUnlock()
-		for idx, vid := range vdIDs {
+	if includeVolumes && len(vdPlans) > 0 {
+		var moved []vdMovePlan
+		for idx, plan := range vdPlans {
 			if onProgress != nil {
-				onProgress(fmt.Sprintf("Moving quota volume %d/%d...", idx+1, len(vdIDs)), 55+float64(idx*25)/float64(max(1, len(vdIDs))))
+				onProgress(fmt.Sprintf("Moving quota volume %d/%d...", idx+1, len(vdPlans)), 55+float64(idx*25)/float64(max(1, len(vdPlans))))
 			}
-			if _, merr := m.MoveQuotaVolumeWithProgress(ctx, vid, MoveQuotaVolumeRequest{
+			if _, merr := m.MoveQuotaVolumeWithProgress(ctx, plan.ID, MoveQuotaVolumeRequest{
 				ProjectName: proj.Name,
 				StorageID:   pool.ID,
 			}, actor, nil); merr != nil {
 				_ = os.RemoveAll(stageProjDir)
-				return CMProject{}, fmt.Errorf("relocate quota volume %s: %w", vid, merr)
+				var rollbackErrs []string
+				for rIdx := len(moved) - 1; rIdx >= 0; rIdx-- {
+					prev := moved[rIdx]
+					if _, rerr := m.MoveQuotaVolumeWithProgress(context.Background(), prev.ID, MoveQuotaVolumeRequest{
+						ProjectName: proj.Name,
+						StorageID:   prev.OrigStorageID,
+						VolumeID:    prev.OrigVolumeID,
+					}, actor, nil); rerr != nil {
+						m.appendCMLogScoped("ERROR", actor, proj.Name, "", "Rollback quota volume %s failed: %v", prev.ID, rerr)
+						rollbackErrs = append(rollbackErrs, fmt.Sprintf("%s: %v", prev.ID, rerr))
+					}
+				}
+				if wasRunning && m.engine != nil {
+					_ = m.engine.ComposeStream(context.Background(), composeProjectName(proj.Name), proj.ComposeFile, proj.EnvFile, nil, nil, "up", "-d", "--remove-orphans")
+				}
+				if len(rollbackErrs) > 0 {
+					return CMProject{}, fmt.Errorf("relocate quota volume %s: %w (rollback errors: %s)", plan.ID, merr, strings.Join(rollbackErrs, "; "))
+				}
+				return CMProject{}, fmt.Errorf("relocate quota volume %s: %w", plan.ID, merr)
 			}
+			moved = append(moved, plan)
 		}
 	}
 

@@ -363,3 +363,75 @@ func TestFileManagerRemoteNFSScopes(t *testing.T) {
 		t.Fatalf("expected read-only remote share to reject mkdir, got %v", err)
 	}
 }
+
+func TestAdminVolumeRootsAdvancedMode(t *testing.T) {
+	volMount := t.TempDir()
+	m, _, _, _ := newTestSharedFolderManager(t, volMount)
+	for _, d := range []string{
+		filepath.Join(volMount, "@shares/Docs"),
+		filepath.Join(volMount, "@puq-system"),
+		filepath.Join(volMount, "@old-orphan"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(volMount, "@old-orphan/junk.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default roots should NOT include volume_root
+	defRoots, err := m.ListAccessibleRoots("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range defRoots {
+		if r.Kind == RootKindVolumeRoot {
+			t.Fatalf("default ListAccessibleRoots must not include volume_root")
+		}
+	}
+
+	// With includeVolumeRoots=true, admin sees /_volumes/vol-1
+	advRoots, err := m.ListAccessibleRootsWithOptions("admin", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundVol := false
+	for _, r := range advRoots {
+		if r.Kind == RootKindVolumeRoot && r.VirtualPath == "/_volumes/vol-1" {
+			foundVol = true
+		}
+	}
+	if !foundVol {
+		t.Fatalf("expected /_volumes/vol-1 volume_root for admin, got %+v", advRoots)
+	}
+
+	// Admin can list @ folders and inspect size via GetFileProperties
+	_, ents, err := m.ListDirectory("admin", "/_volumes/vol-1", "")
+	if err != nil || len(ents) < 3 {
+		t.Fatalf("expected >= 3 entries in /_volumes/vol-1, got %+v err=%v", ents, err)
+	}
+	props, err := m.GetFileProperties("admin", "/_volumes/vol-1/@old-orphan")
+	if err != nil || props.SizeBytes != 2048 {
+		t.Fatalf("expected 2048 bytes for @old-orphan, got %+v err=%v", props, err)
+	}
+
+	// @puq-system root deletion is blocked
+	if _, err := m.StartFileTask("admin", StartFileTaskRequest{
+		Kind: TaskKindDelete, Sources: []string{"/_volumes/vol-1/@puq-system"}, Permanent: true,
+	}); err == nil {
+		t.Fatal("expected @puq-system deletion to be rejected")
+	}
+
+	// Admin can delete @old-orphan
+	task, err := m.StartFileTask("admin", StartFileTaskRequest{
+		Kind: TaskKindDelete, Sources: []string{"/_volumes/vol-1/@old-orphan"}, Permanent: true,
+	})
+	if err != nil {
+		t.Fatalf("StartFileTask delete @old-orphan: %v", err)
+	}
+	waitFileTask(t, m, "admin", task.ID)
+	if _, statErr := os.Stat(filepath.Join(volMount, "@old-orphan")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected @old-orphan to be deleted (task=%+v)", task)
+	}
+}

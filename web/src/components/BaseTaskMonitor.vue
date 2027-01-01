@@ -13,10 +13,14 @@ const props = withDefaults(
   defineProps<{
     open?: boolean
     initialZone?: TaskZone
+    isAdmin?: boolean
+    effectiveAppPerms?: Record<string, string>
   }>(),
   {
     open: true,
     initialZone: 'all',
+    isAdmin: true,
+    effectiveAppPerms: undefined,
   },
 )
 
@@ -35,7 +39,7 @@ watch(
   },
 )
 
-const ZONES: Array<{ id: TaskZone; label: string }> = [
+const ALL_ZONES: Array<{ id: TaskZone; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'vmm', label: 'VMM' },
   { id: 'containers', label: 'Containers' },
@@ -45,6 +49,18 @@ const ZONES: Array<{ id: TaskZone; label: string }> = [
   { id: 'backup', label: 'Backup' },
   { id: 'system', label: 'System' },
 ]
+
+const ZONES = computed(() => {
+  if (props.isAdmin) return ALL_ZONES
+  const perms = props.effectiveAppPerms || {}
+  return ALL_ZONES.filter((z) => {
+    if (z.id === 'all' || z.id === 'apps' || z.id === 'files') return true
+    if (z.id === 'vmm') return perms.virtual_machine_manager === 'allow'
+    if (z.id === 'containers') return perms.container_manager === 'allow'
+    if (z.id === 'storage') return perms.storage_manager === 'allow'
+    return false
+  })
+})
 
 const filteredTasks = computed(() =>
   activeZone.value === 'all'

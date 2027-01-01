@@ -164,6 +164,8 @@ const poolSettingsModal = ref<{
 // Usage Details modal.
 const usageModal = ref<{ volume: VolumeView; usage: VolumeUsageInfo } | null>(null)
 const showUsageRaw = ref(false)
+const showUsageSubvolumes = ref(false)
+const usageSubvolFilter = ref('')
 
 // Btrfs Data Deduplication modal.
 const volumeDedupModal = ref<{ volume: VolumeView; report: VolumeDedupReport | null; loading: boolean; error: string | null } | null>(null)
@@ -867,13 +869,16 @@ function focusVolumeInTree(vol: VolumeView) {
 }
 
 function formatSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 Bytes'
-  const mib = 1024 * 1024
+  if (!bytes || bytes <= 0) return '0 B'
+  const kib = 1024
+  const mib = kib * 1024
   const gib = mib * 1024
   const tib = gib * 1024
   if (bytes >= tib) return `${(bytes / tib).toFixed(2)} TiB`
   if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`
-  return `${Math.round(bytes / mib)} MiB`
+  if (bytes >= mib) return `${(bytes / mib).toFixed(bytes < 10 * mib ? 1 : 0)} MiB`
+  if (bytes >= kib) return `${Math.max(1, Math.round(bytes / kib))} KiB`
+  return `${bytes} B`
 }
 
 function formatRAIDLabel(raidType: string): string {
@@ -5045,15 +5050,15 @@ onBeforeUnmount(() => {
 
     <!-- MODAL: BTRFS USAGE DETAILS (WITH SVG DONUT CHART) -->
     <div v-if="usageModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[1px] p-4" @click.self="usageModal = null">
-      <div class="w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
-        <header class="puq-wizard-header flex items-center justify-between px-5 py-3.5">
+      <div class="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+        <header class="puq-wizard-header flex-shrink-0 flex items-center justify-between px-5 py-3.5">
           <div>
             <div class="text-[11px] text-white/85">Btrfs Space Analyzer</div>
             <h3 class="text-sm font-semibold">Usage Details — {{ usageModal.volume.name }}</h3>
           </div>
           <button type="button" class="text-white/80 hover:text-white cursor-pointer" @click="usageModal = null"><X class="h-4 w-4" /></button>
         </header>
-        <div class="p-5 space-y-4 text-xs">
+        <div class="p-5 space-y-4 text-xs overflow-y-auto flex-1 min-h-0">
           <div v-if="usageDonut" class="flex flex-col sm:flex-row items-center gap-6 rounded-xl border p-4" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);">
             <svg viewBox="0 0 110 110" class="h-32 w-32 shrink-0 -rotate-90">
               <circle cx="55" cy="55" r="44" fill="none" stroke="rgba(148,163,184,0.28)" stroke-width="14" />
@@ -5071,16 +5076,58 @@ onBeforeUnmount(() => {
               <div class="flex items-center justify-between"><span class="inline-flex items-center gap-2"><span class="h-2.5 w-2.5 rounded-full bg-slate-400/50" /> Available Free</span><span class="font-mono font-semibold">{{ formatSize(usageDonut.freeEst) }}</span></div>
               <div class="border-t pt-1.5 flex items-center justify-between text-[11px]" style="border-color: var(--puq-border); color: var(--puq-text-muted);">
                 <span>Subvolumes</span>
-                <span class="font-mono">{{ usageModal.usage.subvolumes.join(', ') || 'root' }}</span>
+                <span class="font-mono font-semibold">{{ usageModal.usage.top_level_subvolumes?.length ?? usageModal.usage.subvolumes.length }} top-level ({{ usageModal.usage.snapshot_count ?? 0 }} snapshots)</span>
               </div>
             </div>
           </div>
 
-          <button type="button" class="text-[11px] text-[#0077e6] underline cursor-pointer" @click="showUsageRaw = !showUsageRaw">
-            {{ showUsageRaw ? 'Hide raw btrfs output' : 'Show raw btrfs filesystem usage' }}
-          </button>
+          <div v-if="usageModal.usage.categories?.length" class="rounded-xl border p-4 space-y-2.5" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);">
+            <div class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--puq-text-muted);">Space Breakdown by Consumer</div>
+            <div v-for="cat in usageModal.usage.categories" :key="cat.name" class="space-y-1">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="font-medium">{{ cat.label }} <span v-if="cat.subvolume" class="font-mono opacity-60">({{ cat.subvolume }})</span></span>
+                <span class="font-mono font-semibold">{{ formatSize(cat.bytes) }}</span>
+              </div>
+              <div class="h-1.5 w-full rounded-full overflow-hidden bg-slate-400/20">
+                <div class="h-full rounded-full bg-[#0077e6]" :style="{ width: `${Math.min(100, Math.max(2, Math.round((cat.bytes / Math.max(1, usageModal.usage.device_size_bytes)) * 100)))}%` }" />
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-4">
+            <button type="button" class="text-[11px] text-[#0077e6] underline cursor-pointer" @click="showUsageSubvolumes = !showUsageSubvolumes">
+              {{ showUsageSubvolumes ? 'Hide subvolumes' : `Show all subvolumes (${usageModal.usage.subvolumes.length})` }}
+            </button>
+            <button type="button" class="text-[11px] text-[#0077e6] underline cursor-pointer" @click="showUsageRaw = !showUsageRaw">
+              {{ showUsageRaw ? 'Hide raw btrfs output' : 'Show raw btrfs filesystem usage' }}
+            </button>
+          </div>
+
+          <div v-if="showUsageSubvolumes" class="space-y-2">
+            <input
+              v-model="usageSubvolFilter"
+              type="text"
+              placeholder="Filter subvolumes..."
+              class="w-full rounded-lg border px-2.5 py-1.5 text-[11px] bg-transparent outline-none"
+              style="border-color: var(--puq-border);"
+            />
+            <div class="max-h-48 overflow-y-auto rounded-lg border p-2.5 space-y-1 font-mono text-[11px]" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);">
+              <div
+                v-for="sub in usageModal.usage.subvolumes.filter((s) => !usageSubvolFilter.trim() || s.toLowerCase().includes(usageSubvolFilter.trim().toLowerCase()))"
+                :key="sub"
+                class="truncate"
+                :title="sub"
+              >
+                {{ sub }}
+              </div>
+              <div v-if="usageModal.usage.subvolumes.length === 0" class="opacity-60">No nested subvolumes</div>
+            </div>
+          </div>
+
           <pre v-if="showUsageRaw" class="max-h-44 overflow-auto rounded-lg border p-3 text-[11px] font-mono" style="background-color: var(--puq-bg-muted); border-color: var(--puq-border);">{{ usageModal.usage.raw_output }}</pre>
-          <div class="flex justify-end"><ActionButton @click="usageModal = null">Close</ActionButton></div>
+        </div>
+        <div class="flex-shrink-0 flex justify-end px-5 py-3 border-t" style="border-color: var(--puq-border);">
+          <ActionButton @click="usageModal = null">Close</ActionButton>
         </div>
       </div>
     </div>

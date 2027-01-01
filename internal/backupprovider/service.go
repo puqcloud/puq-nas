@@ -386,7 +386,172 @@ func (s *Service) listShareTargets(ctx context.Context, ownerUID uint32) ([]Targ
 			},
 		})
 	}
+
+	if homeTarget, herr := s.buildUserHomeTarget(ctx, ownerUID); herr == nil && homeTarget != nil {
+		out = append(out, *homeTarget)
+	}
 	return out, nil
+}
+
+func (s *Service) buildUserHomeTarget(ctx context.Context, ownerUID uint32) (*Target, error) {
+	if s.cfg.StorageClient == nil {
+		return nil, nil
+	}
+	var res *http.Response
+	var err error
+	for _, locPath := range []string{"/internal/v1/storage/locations", "/api/v1/storage/locations"} {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix"+locPath, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		setInternalAdminHeaders(req)
+		res, err = s.cfg.StorageClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode == http.StatusNotFound {
+			_ = res.Body.Close()
+			res = nil
+			continue
+		}
+		break
+	}
+	if res == nil {
+		return nil, nil
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode >= 300 {
+		return nil, nil
+	}
+	var loc struct {
+		UserHomeEnabled bool `json:"user_home_enabled"`
+		Roles           []struct {
+			Role            string `json:"role"`
+			VolumeID        string `json:"volume_id"`
+			MountPath       string `json:"mount_path"`
+			FullPath        string `json:"full_path"`
+			UsedBytes       uint64 `json:"used_bytes"`
+			Status          string `json:"status"`
+			UserHomeEnabled bool   `json:"user_home_enabled"`
+		} `json:"roles"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&loc); err != nil {
+		return nil, err
+	}
+	for _, r := range loc.Roles {
+		if r.Role != "user_home" {
+			continue
+		}
+		if !loc.UserHomeEnabled && !r.UserHomeEnabled {
+			return nil, nil
+		}
+		homesPath := strings.TrimSpace(r.FullPath)
+		if homesPath == "" && strings.TrimSpace(r.MountPath) != "" {
+			homesPath = filepath.Join(strings.TrimSpace(r.MountPath), "@homes")
+		}
+		if homesPath == "" {
+			return nil, nil
+		}
+		st, serr := os.Stat(homesPath)
+		if serr != nil || !st.IsDir() {
+			return nil, nil
+		}
+		if ownerUID == 0 {
+			sz := int64(r.UsedBytes)
+			if sz <= 0 {
+				sz = dirSizeBounded(homesPath, 4000)
+			}
+			return &Target{
+				TargetID:         "share-homes",
+				Provider:         ProviderShares,
+				Kind:             "share",
+				Name:             "homes",
+				VolumeID:         r.VolumeID,
+				SizeBytes:        sz,
+				OwnerUID:         0,
+				BtrfsCapable:     isBtrfsPath(homesPath),
+				ConsistencyModes: []ConsistencyMode{ModeSnapshot, ModeCrash},
+				Metadata: map[string]any{
+					"folder_id":    "homes",
+					"mount_path":   homesPath,
+					"volume_mount": r.MountPath,
+					"status":       r.Status,
+					"is_homes":     true,
+				},
+			}, nil
+		}
+
+		users, uerr := s.ListNASUsers(ctx)
+		if uerr != nil {
+			return nil, nil
+		}
+		var username string
+		for _, u := range users {
+			uidVal, _ := u["uid"].(uint32)
+			if uidVal == ownerUID {
+				username, _ = u["username"].(string)
+				break
+			}
+		}
+		username = strings.TrimSpace(username)
+		if username == "" {
+			return nil, nil
+		}
+		userHomePath, rerr := fsutil.ResolveUnderRoot(homesPath, username)
+		if rerr != nil {
+			return nil, nil
+		}
+		ust, ustatErr := os.Stat(userHomePath)
+		if ustatErr != nil || !ust.IsDir() {
+			return nil, nil
+		}
+		return &Target{
+			TargetID:         "share-home-" + username,
+			Provider:         ProviderShares,
+			Kind:             "share",
+			Name:             "home",
+			VolumeID:         r.VolumeID,
+			SizeBytes:        dirSizeBounded(userHomePath, 4000),
+			OwnerUID:         ownerUID,
+			BtrfsCapable:     isBtrfsPath(homesPath),
+			ConsistencyModes: []ConsistencyMode{ModeSnapshot, ModeCrash},
+			Metadata: map[string]any{
+				"folder_id":    "home-" + username,
+				"mount_path":   userHomePath,
+				"volume_mount": r.MountPath,
+				"status":       r.Status,
+				"is_homes":     true,
+				"username":     username,
+			},
+		}, nil
+	}
+	return nil, nil
+}
+
+func resolveShareOrTarget(targets []Target, rawID string) (*Target, string) {
+	trimmed := strings.TrimSpace(rawID)
+	for i := range targets {
+		if targets[i].TargetID == trimmed {
+			cp := targets[i]
+			return &cp, ""
+		}
+	}
+	for i := range targets {
+		if targets[i].Name == trimmed || strings.TrimPrefix(targets[i].TargetID, "share-") == trimmed {
+			cp := targets[i]
+			return &cp, ""
+		}
+	}
+	cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+trimmed)), "/")
+	if head, sub, ok := strings.Cut(cleaned, "/"); ok && head != "" && sub != "" {
+		for i := range targets {
+			if targets[i].TargetID == head || targets[i].Name == head || strings.TrimPrefix(targets[i].TargetID, "share-") == head {
+				cp := targets[i]
+				return &cp, sub
+			}
+		}
+	}
+	return nil, ""
 }
 
 func (s *Service) listVMMTargets(ctx context.Context, includeBackups bool) ([]Target, error) {
@@ -712,22 +877,27 @@ func (s *Service) BrowseTargetTree(ctx context.Context, provider ProviderType, t
 	if err != nil {
 		return nil, code, err
 	}
+	target, extraSub := resolveShareOrTarget(targets, targetID)
 	var rootPath string
-	for _, t := range targets {
-		if t.TargetID == targetID {
-			for _, k := range []string{"mount_path", "slot_path", "path"} {
-				if v, ok := t.Metadata[k].(string); ok && strings.TrimSpace(v) != "" {
-					rootPath = v
-					break
-				}
+	if target != nil {
+		for _, k := range []string{"mount_path", "slot_path", "path"} {
+			if v, ok := target.Metadata[k].(string); ok && strings.TrimSpace(v) != "" {
+				rootPath = v
+				break
 			}
-			break
 		}
 	}
 	if rootPath == "" {
 		return nil, http.StatusNotFound, fmt.Errorf("browsable target %q not found", targetID)
 	}
 	targetDir := filepath.Clean(rootPath)
+	if extraSub != "" {
+		resolvedExtra, rerr := fsutil.ResolveUnderRoot(targetDir, extraSub)
+		if rerr != nil {
+			return nil, http.StatusBadRequest, rerr
+		}
+		targetDir = resolvedExtra
+	}
 	cleanSub := strings.TrimPrefix(filepath.Clean("/"+relSub), "/")
 	if cleanSub != "" && cleanSub != "." {
 		resolved, rerr := fsutil.ResolveUnderRoot(targetDir, cleanSub)
@@ -868,14 +1038,7 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 	if err != nil {
 		return PrepareResponse{}, code, ErrCodeRBACDenied, err
 	}
-	var target *Target
-	for i := range targets {
-		if targets[i].TargetID == req.TargetID {
-			cp := targets[i]
-			target = &cp
-			break
-		}
-	}
+	target, targetSubpath := resolveShareOrTarget(targets, req.TargetID)
 	if target == nil {
 		return PrepareResponse{}, http.StatusNotFound, ErrCodeNotFound, fmt.Errorf("target %q not found", req.TargetID)
 	}
@@ -917,11 +1080,18 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 		if srcPath == "" {
 			return PrepareResponse{}, http.StatusBadRequest, ErrCodeNotFound, errors.New("source path missing")
 		}
+		if targetSubpath != "" {
+			subSrc, rerr := fsutil.ResolveUnderRoot(srcPath, targetSubpath)
+			if rerr != nil {
+				return PrepareResponse{}, http.StatusBadRequest, ErrCodeNotFound, rerr
+			}
+			srcPath = subSrc
+		}
 		if err := checkPreflightSpace(srcPath, target.SizeBytes); err != nil {
 			return PrepareResponse{}, http.StatusInsufficientStorage, ErrCodeEnospcPreflight, err
 		}
 		ps.SourcePath = srcPath
-		if target.BtrfsCapable {
+		if target.BtrfsCapable && targetSubpath == "" {
 			stageBase := s.cfg.StagingRoot
 			if target.VolumeID != "" {
 				volRoot := filepath.Join("/mnt/volumes", target.VolumeID)
@@ -931,7 +1101,33 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 			}
 			_ = os.MkdirAll(stageBase, 0o755)
 			snapDir := filepath.Join(stageBase, snapRef)
-			if _, berr := sysexec.Run(ctx, 30*time.Second, "btrfs", "subvolume", "snapshot", "-r", srcPath, snapDir); berr == nil {
+			isHomesRoot, _ := target.Metadata["is_homes"].(bool)
+			if isHomesRoot && ownerUID == 0 {
+				if merr := os.MkdirAll(snapDir, 0o755); merr == nil {
+					if ents, rerr := os.ReadDir(srcPath); rerr == nil {
+						for _, ent := range ents {
+							if !ent.IsDir() {
+								continue
+							}
+							childSrc := filepath.Join(srcPath, ent.Name())
+							childDst := filepath.Join(snapDir, ent.Name())
+							if _, berr := sysexec.Run(ctx, 30*time.Second, "btrfs", "subvolume", "snapshot", "-r", childSrc, childDst); berr != nil {
+								_, _ = sysexec.Run(ctx, 2*time.Minute, "cp", "-a", "--reflink=auto", childSrc, childDst)
+							}
+						}
+					}
+					ps.StagingSnap = snapDir
+					ps.FormatHint = "delta_stream"
+					ps.Cleanup = func(c context.Context) {
+						if ents, rerr := os.ReadDir(snapDir); rerr == nil {
+							for _, ent := range ents {
+								_ = removeBtrfsSubvolOrDir(c, filepath.Join(snapDir, ent.Name()))
+							}
+						}
+						_ = os.RemoveAll(snapDir)
+					}
+				}
+			} else if _, berr := sysexec.Run(ctx, 30*time.Second, "btrfs", "subvolume", "snapshot", "-r", srcPath, snapDir); berr == nil {
 				ps.StagingSnap = snapDir
 				ps.FormatHint = "btrfs_send"
 				ps.Cleanup = func(c context.Context) {
@@ -973,7 +1169,13 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 				}
 				_ = os.MkdirAll(stageBase, 0o755)
 				snapDir := filepath.Join(stageBase, snapRef)
-				if _, rerr := sysexec.Run(ctx, 30*time.Second, "cp", "-a", "--reflink=always", ps.SourcePath, snapDir); rerr == nil {
+				stagedOK := false
+				if _, berr := sysexec.Run(ctx, 2*time.Minute, "btrfs", "subvolume", "snapshot", "-r", ps.SourcePath, snapDir); berr == nil {
+					stagedOK = true
+				} else if _, rerr := sysexec.Run(ctx, 10*time.Minute, "cp", "-a", "--reflink=always", ps.SourcePath, snapDir); rerr == nil {
+					stagedOK = true
+				}
+				if stagedOK {
 					ps.StagingSnap = snapDir
 					if ps.VMQGAFrozen && s.cfg.VMClient != nil {
 						treq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/api/v1/vms/"+url.PathEscape(vmUUID)+"/qga/fsthaw", nil)
@@ -984,7 +1186,7 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 						ps.VMQGAFrozen = false
 					}
 				} else {
-					_ = os.RemoveAll(snapDir)
+					_ = removeBtrfsSubvolOrDir(ctx, snapDir)
 				}
 			}
 			ps.Cleanup = func(c context.Context) {
@@ -1009,6 +1211,30 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 		} else {
 			p, _ := target.Metadata["path"].(string)
 			ps.SourcePath = p
+			if isBtrfsPath(ps.SourcePath) {
+				stageBase := s.cfg.StagingRoot
+				if target.VolumeID != "" {
+					volRoot := filepath.Join("/mnt/volumes", target.VolumeID)
+					if st, serr := os.Stat(volRoot); serr == nil && st.IsDir() {
+						stageBase = filepath.Join(volRoot, ".puq-bp-staging")
+					}
+				}
+				_ = os.MkdirAll(stageBase, 0o755)
+				snapDir := filepath.Join(stageBase, snapRef)
+				if _, berr := sysexec.Run(ctx, 2*time.Minute, "btrfs", "subvolume", "snapshot", "-r", ps.SourcePath, snapDir); berr == nil {
+					ps.StagingSnap = snapDir
+					ps.Cleanup = func(c context.Context) {
+						_ = removeBtrfsSubvolOrDir(c, snapDir)
+					}
+				} else if _, rerr := sysexec.Run(ctx, 10*time.Minute, "cp", "-a", "--reflink=always", ps.SourcePath, snapDir); rerr == nil {
+					ps.StagingSnap = snapDir
+					ps.Cleanup = func(c context.Context) {
+						_ = os.RemoveAll(snapDir)
+					}
+				} else {
+					_ = os.RemoveAll(snapDir)
+				}
+			}
 		}
 	}
 
@@ -1028,10 +1254,14 @@ func (s *Service) PrepareSnapshot(ctx context.Context, req PrepareRequest, owner
 		"kind":      target.Kind,
 		"volume_id": target.VolumeID,
 	}
-	for _, k := range []string{"vm_uuid", "mount_path", "path", "project_id", "project_uuid", "slot_path", "app_id", "slot_id"} {
+	for _, k := range []string{"vm_uuid", "mount_path", "path", "project_id", "project_uuid", "slot_path", "app_id", "slot_id", "storage_id", "storage_name", "pool_id", "pool_name", "os_type", "vm_dir", "is_homes"} {
 		if v, ok := target.Metadata[k]; ok {
 			manifest[k] = v
 		}
+	}
+	if targetSubpath != "" {
+		manifest["subpath"] = targetSubpath
+		manifest["mount_path"] = ps.SourcePath
 	}
 	if v, ok := target.Metadata["vm_uuid"].(string); ok && v != "" {
 		manifest["original_uuid"] = v
@@ -1299,10 +1529,11 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 			}
 		}
 	}
-	var streamDone, lastReportBytes int64
+	var streamDone, deltaSentBytes, lastReportBytes int64
 	lastReportAt := time.Now()
-	reportStream := func(rel string, delta int64) {
-		streamDone += delta
+	reportStream := func(rel string, scannedDelta, sentDelta int64) {
+		streamDone += scannedDelta
+		deltaSentBytes += sentDelta
 		if ps.ExternalOpID == "" {
 			return
 		}
@@ -1316,7 +1547,15 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 			if pct > 96 {
 				pct = 96
 			}
-			s.updateBackupStreamOp(ctx, ps, "Backing up "+filepath.Base(rel), pct, streamDone, max(streamTotal, ps.TotalBytes), "")
+			phase := "Backing up " + filepath.Base(rel)
+			if len(req.DeltaFiles) > 0 {
+				phase = fmt.Sprintf("Delta %s (%s transferred)", filepath.Base(rel), formatHumanBytes(deltaSentBytes))
+			}
+			doneBytes := streamDone
+			if len(req.DeltaFiles) > 0 {
+				doneBytes = deltaSentBytes
+			}
+			s.updateBackupStreamOp(ctx, ps, phase, pct, doneBytes, max(streamTotal, ps.TotalBytes), "")
 		}
 	}
 
@@ -1362,15 +1601,16 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 				return werr
 			}
 			maybeFlush(int64(len(data)))
-			reportStream(rel, int64(len(data)))
+			reportStream(rel, int64(len(data)), int64(len(data)))
 			return nil
 		}
 
+		declaredSize := st.Size()
 		if werr := writeDeltaFrame(out, deltaFrameHeader{
 			Op:        "file_begin",
 			Path:      filepath.ToSlash(rel),
 			Mode:      uint32(st.Mode().Perm()),
-			Size:      st.Size(),
+			Size:      declaredSize,
 			MtimeSec:  st.ModTime().Unix(),
 			MtimeNsec: int64(st.ModTime().Nanosecond()),
 		}, nil); werr != nil {
@@ -1378,23 +1618,25 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 		}
 
 		var off int64
-		for {
+		for off < declaredSize {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			nr, rerr := io.ReadFull(f, chunkBuf[:chunkSize])
+			want := min(chunkSize, declaredSize-off)
+			nr, rerr := io.ReadFull(f, chunkBuf[:want])
 			if nr > 0 {
 				chunk := chunkBuf[:nr]
 				idx := int(off / chunkSize)
 				matched := false
 				if idx < len(parentHashes) {
-					if int64(nr) == chunkSize || st.Size() == parentSize {
+					if int64(nr) == chunkSize || declaredSize == parentSize {
 						sum := sha256.Sum256(chunk)
 						if sum == parentHashes[idx] {
 							matched = true
 						}
 					}
 				}
+				var sent int64
 				if !matched {
 					if nr >= 4096 && isAllZeroChunk(chunk) {
 						if werr := writeDeltaFrame(out, deltaFrameHeader{
@@ -1414,11 +1656,12 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 						}, chunk); werr != nil {
 							return werr
 						}
-						maybeFlush(int64(nr))
+						sent = int64(nr)
+						maybeFlush(sent)
 					}
 				}
 				off += int64(nr)
-				reportStream(rel, int64(nr))
+				reportStream(rel, int64(nr), sent)
 			}
 			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
 				break
@@ -1427,12 +1670,15 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 				return rerr
 			}
 		}
+		if off < declaredSize {
+			declaredSize = off
+		}
 
 		if werr := writeDeltaFrame(out, deltaFrameHeader{
 			Op:        "file_end",
 			Path:      filepath.ToSlash(rel),
 			Mode:      uint32(st.Mode().Perm()),
-			Size:      st.Size(),
+			Size:      declaredSize,
 			MtimeSec:  st.ModTime().Unix(),
 			MtimeNsec: int64(st.ModTime().Nanosecond()),
 		}, nil); werr != nil {
@@ -1471,8 +1717,28 @@ func (s *Service) ExportDeltaStream(ctx context.Context, snapRef string, req Exp
 		_ = gw.Flush()
 	}
 	_ = rc.Flush()
-	s.updateBackupStreamOp(ctx, ps, "Finalizing backup snapshot...", 97, max(streamDone, streamTotal), max(streamTotal, ps.TotalBytes), "")
+	finPhase := "Finalizing backup snapshot..."
+	finDone := max(streamDone, streamTotal)
+	if len(req.DeltaFiles) > 0 {
+		finPhase = fmt.Sprintf("Finalizing delta snapshot (%s transferred)...", formatHumanBytes(deltaSentBytes))
+		finDone = deltaSentBytes
+	}
+	s.updateBackupStreamOp(ctx, ps, finPhase, 97, finDone, max(streamTotal, ps.TotalBytes), "")
 	return nil
+}
+
+func formatHumanBytes(b int64) string {
+	if b < 1024 {
+		return fmt.Sprintf("%d B", b)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	v := float64(b) / 1024.0
+	idx := 0
+	for v >= 1024 && idx < len(units)-1 {
+		v /= 1024.0
+		idx++
+	}
+	return fmt.Sprintf("%.1f %s", v, units[idx])
 }
 
 // ExportStream streams btrfs send or tar+sha256 delta stream directly to w.
@@ -1586,8 +1852,15 @@ func (s *Service) ExportStream(ctx context.Context, snapRef, format string, w ht
 			if oerr != nil {
 				return oerr
 			}
-			for {
-				nr, rerr := f.Read(copyBuf)
+			// Guard against live-growing files causing archive/tar: write too long
+			declared := info.Size()
+			var remaining int64 = declared
+			for remaining > 0 {
+				toRead := int64(len(copyBuf))
+				if remaining < toRead {
+					toRead = remaining
+				}
+				nr, rerr := f.Read(copyBuf[:toRead])
 				if nr > 0 {
 					if _, werr := tw.Write(copyBuf[:nr]); werr != nil {
 						_ = f.Close()
@@ -1595,15 +1868,29 @@ func (s *Service) ExportStream(ctx context.Context, snapRef, format string, w ht
 					}
 					bytesSinceFlush += int64(nr)
 					streamDone += int64(nr)
+					remaining -= int64(nr)
 					flushStreams(rel)
 				}
 				if rerr != nil {
-					_ = f.Close()
 					if errors.Is(rerr, io.EOF) {
 						break
 					}
+					_ = f.Close()
 					return rerr
 				}
+			}
+			_ = f.Close()
+			// If a live file shrank after Stat(), pad remaining declared tar bytes with zeros so the tar stream stays valid.
+			for remaining > 0 {
+				pad := int64(len(copyBuf))
+				if remaining < pad {
+					pad = remaining
+				}
+				clear(copyBuf[:pad])
+				if _, werr := tw.Write(copyBuf[:pad]); werr != nil {
+					return werr
+				}
+				remaining -= pad
 			}
 			flushStreams(rel)
 		}

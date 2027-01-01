@@ -704,7 +704,7 @@ func (m *Manager) StartMoveVMStorageOperation(vmUUID, targetStorageID string, mo
 				curRS := m.running[vmUUID]
 				m.runMu.RUnlock()
 				if curRS != nil && curRS.QMP != nil {
-					_, _ = curRS.QMP.Execute(opCtx, "change", map[string]any{"device": "drive-cloudinit", "target": ciPath, "arg": "raw"})
+					_ = qmpChangeCDROM(opCtx, curRS.QMP, "cloudinit0", ciPath)
 				}
 			}
 		}

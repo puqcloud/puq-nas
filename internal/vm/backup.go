@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -259,8 +260,26 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 	if rs != nil {
 		switch mode {
 		case "stop":
-			_ = m.shutdownVMInternal(ctx, vmUUID, false, actor)
-			time.Sleep(2 * time.Second)
+			if err := m.shutdownVMInternal(ctx, vmUUID, false, actor); err != nil {
+				return VMBackupRecord{}, fmt.Errorf("stop VM before backup: %w", err)
+			}
+			deadline := time.Now().Add(90 * time.Second)
+			for {
+				m.runMu.RLock()
+				stillRunning := m.running[vmUUID] != nil
+				m.runMu.RUnlock()
+				if !stillRunning {
+					break
+				}
+				if time.Now().After(deadline) {
+					return VMBackupRecord{}, fmt.Errorf("timed out waiting for VM %s to stop before backup", vmUUID)
+				}
+				select {
+				case <-ctx.Done():
+					return VMBackupRecord{}, ctx.Err()
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
 			for id, src := range diskPaths {
 				stagedDisks[id] = src
 			}
@@ -497,10 +516,14 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 	renamed = true
 
 	if strings.TrimSpace(notes) != "" {
-		_ = os.WriteFile(outPath+".notes", []byte(strings.TrimSpace(notes)+"\n"), 0o644)
+		if werr := os.WriteFile(outPath+".notes", []byte(strings.TrimSpace(notes)+"\n"), 0o644); werr != nil {
+			log.Printf("puqnas-vm: write backup notes failed (%s): %v", outPath+".notes", werr)
+		}
 	}
 	if protected {
-		_ = os.WriteFile(outPath+".protected", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+		if werr := os.WriteFile(outPath+".protected", []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); werr != nil {
+			return VMBackupRecord{}, fmt.Errorf("write backup protection marker: %w", werr)
+		}
 	}
 
 	st, _ := os.Stat(outPath)
@@ -517,7 +540,9 @@ func (m *Manager) createVMBackupInternal(ctx context.Context, vmUUID, storageID,
 		Format:    ext,
 		CreatedAt: createdAt,
 	}, "", "  ")
-	_ = os.WriteFile(outPath+".meta.json", metaBytes, 0o644)
+	if werr := os.WriteFile(outPath+".meta.json", metaBytes, 0o644); werr != nil {
+		log.Printf("puqnas-vm: write backup metadata failed (%s): %v", outPath+".meta.json", werr)
+	}
 
 	if maxKeep > 0 {
 		pruneVMBackupsForVM(cleanDir, vmUUID, cfgCopy.VMID, maxKeep)
@@ -1933,6 +1958,28 @@ func (m *Manager) reconcileStuckVMLocksAndTempFiles() {
 	}
 	if anyChanged {
 		_ = m.store.SaveVMs(vmsCopy)
+	}
+
+	// Remove stale .migrating and .vm.json.tmp markers left in VM folders after interrupted restores/moves.
+	m.mu.RLock()
+	var dsRoots []string
+	for _, ds := range m.datastores {
+		if ds != nil && ds.Enabled && ds.Type != "pbs" && strings.TrimSpace(ds.Path) != "" {
+			dsRoots = append(dsRoots, filepath.Clean(ds.Path))
+		}
+	}
+	m.mu.RUnlock()
+	for _, root := range dsRoots {
+		if vmEnts, err := os.ReadDir(filepath.Join(root, "vms")); err == nil {
+			for _, ent := range vmEnts {
+				if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+					continue
+				}
+				subDir := filepath.Join(root, "vms", ent.Name())
+				_ = os.Remove(filepath.Join(subDir, ".migrating"))
+				_ = os.Remove(filepath.Join(subDir, ".vm.json.tmp"))
+			}
+		}
 	}
 	_ = m.scanStorageCleanup(true)
 }

@@ -237,7 +237,7 @@ func (s *Server) handlePersonalQuotaGet(w http.ResponseWriter, r *http.Request) 
 			vName = volNames[sf.VolumeID]
 		}
 		rows = append(rows, PersonalQuotaRow{
-			VolumeID:         sf.VolumeID,
+			VolumeID:         func() string { if info.IsAdmin { return sf.VolumeID }; return "" }(),
 			VolumeName:       vName,
 			ShareID:          sf.ID,
 			ShareName:        sf.Name,
@@ -255,7 +255,7 @@ func (s *Server) handlePersonalQuotaGet(w http.ResponseWriter, r *http.Request) 
 		var homeUsed uint64
 		if roots, rErr := s.storage.ListAccessibleRoots(target.Username); rErr == nil {
 			for _, rtRoot := range roots {
-				if rtRoot.Kind == "home" {
+				if rtRoot.Kind == "user_home" {
 					homeUsed = rtRoot.UsedBytes
 					break
 				}
@@ -267,15 +267,19 @@ func (s *Server) handlePersonalQuotaGet(w http.ResponseWriter, r *http.Request) 
 				if uq.EffectiveBytes == 0 {
 					uq = runtime.ResolveEffectiveQuota(*target, uGroups, loc.VolumeID)
 				}
+				folderUsed := loc.UsedBytes
+				if !info.IsAdmin {
+					folderUsed = homeUsed
+				}
 				rows = append(rows, PersonalQuotaRow{
-					VolumeID:         loc.VolumeID,
+					VolumeID:         func() string { if info.IsAdmin { return loc.VolumeID }; return "" }(),
 					VolumeName:       volNames[loc.VolumeID],
 					ShareID:          "user_home",
 					ShareName:        "home (" + target.Username + ")",
 					Kind:             "user_home",
 					Permission:       runtime.FolderPermReadWrite,
 					FolderQuotaBytes: 0,
-					FolderUsedBytes:  loc.UsedBytes,
+					FolderUsedBytes:  folderUsed,
 					UserQuotaBytes:   uq.EffectiveBytes,
 					UserUsedBytes:    homeUsed,
 				})
@@ -290,7 +294,7 @@ func (s *Server) handlePersonalQuotaGet(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		rows = append(rows, PersonalQuotaRow{
-			VolumeID:         v.ID,
+			VolumeID:         func() string { if info.IsAdmin { return v.ID }; return "" }(),
 			VolumeName:       v.Name,
 			ShareName:        v.Name + " (Volume Limit)",
 			Kind:             "volume",

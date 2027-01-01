@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/backupprovider"
@@ -230,6 +231,7 @@ type Manager struct {
 
 	cfg           AppsConfig
 	installed     map[string]*InstalledApp
+	storageLedger map[string]*AppStorageLedgerEntry
 	runtimes      map[string]*activeAppRuntime
 	userInstances map[string]*userInstanceRuntime
 	instLockMu    sync.Mutex
@@ -364,6 +366,7 @@ func NewManager(systemSock, storageSock, gatewaySock, runBaseDir, seedDir string
 		seedDir:      seedDir,
 		appLogDir:    appLogDir,
 		installed:     make(map[string]*InstalledApp),
+		storageLedger: make(map[string]*AppStorageLedgerEntry),
 		runtimes:      make(map[string]*activeAppRuntime),
 		userInstances: make(map[string]*userInstanceRuntime),
 		instLocks:     make(map[string]*sync.Mutex),
@@ -1007,6 +1010,7 @@ func (m *Manager) ReconcileEngineFromLocations(ctx context.Context, volumeID str
 	if err != nil {
 		return err
 	}
+	m.reconcileStaleDefaultAppsVolume(locs)
 	var chosen *storage.StorageLocationVolumeView
 	for i := range locs.Volumes {
 		if locs.Volumes[i].VolumeID == volumeID {
@@ -1096,10 +1100,47 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	m.UnmountAllQuotaVolumes(ctx)
 }
 
+// reconcileStaleDefaultAppsVolume clears DefaultAppsVolumeID if active mounted
+// storage volumes exist and none of the known volumes match the saved ID
+// (for example after the previously selected volume was deleted).
+func (m *Manager) reconcileStaleDefaultAppsVolume(locs storage.StorageLocationsOverview) {
+	if len(locs.Volumes) == 0 {
+		return
+	}
+	hasMounted := false
+	found := false
+	m.mu.RLock()
+	prefVolID := strings.TrimSpace(m.cfg.DefaultAppsVolumeID)
+	m.mu.RUnlock()
+	if prefVolID == "" {
+		return
+	}
+	for _, v := range locs.Volumes {
+		if v.Mounted {
+			hasMounted = true
+		}
+		if v.VolumeID == prefVolID {
+			found = true
+		}
+	}
+	if !hasMounted || found {
+		return
+	}
+	m.mu.Lock()
+	if strings.TrimSpace(m.cfg.DefaultAppsVolumeID) == prefVolID {
+		m.cfg.DefaultAppsVolumeID = ""
+		m.mu.Unlock()
+		m.saveConfigToVault()
+		return
+	}
+	m.mu.Unlock()
+}
+
 // EngineOverview returns Docker Engine status, configured volume, and eligible volumes.
 func (m *Manager) EngineOverview(ctx context.Context) map[string]any {
 	st := m.daemon.Status(ctx)
 	locs, _ := m.FetchStorageLocations(ctx)
+	m.reconcileStaleDefaultAppsVolume(locs)
 	m.mu.RLock()
 	cfg := m.cfg
 	m.mu.RUnlock()
@@ -1117,6 +1158,7 @@ func (m *Manager) ConfigureEngineVolume(ctx context.Context, volumeID string) (d
 	if err != nil {
 		return m.daemon.Status(ctx), err
 	}
+	m.reconcileStaleDefaultAppsVolume(locs)
 	var chosen *storage.StorageLocationVolumeView
 	for i := range locs.Volumes {
 		if locs.Volumes[i].VolumeID == volumeID {
@@ -1568,6 +1610,7 @@ func (m *Manager) InstallArchive(ctx context.Context, archiveBytes []byte, actor
 	defer unlock()
 
 	m.startOpProgress(pkg.Manifest.ID, pkg.Manifest.Name, "install", 6, "validating", "Validating uploaded package and permissions...")
+	m.appendOpLog(pkg.Manifest.ID, "Validated uploaded archive %s v%s (mode=%s)", pkg.Manifest.ID, pkg.Manifest.Version, pkg.Manifest.ExecutionMode)
 	opCtx, cancelOp := m.beginCancellableOp(ctx, pkg.Manifest.ID)
 	defer cancelOp()
 	ctx = opCtx
@@ -1712,6 +1755,7 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 	}
 
 	m.updateOpProgress(mf.ID, "storage_slots", "Provisioning encrypted Btrfs storage subvolumes and network ports...", 4, 6, 75, "", 0, 0, true)
+	m.appendOpLog(mf.ID, "Provisioning storage slots (%d) and allocating network ports (%d)...", len(mf.StorageSlots), len(mf.Ports))
 	locs, err := m.FetchStorageLocations(ctx)
 	if err != nil {
 		err = fmt.Errorf("query storage locations: %w", err)
@@ -1782,6 +1826,7 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 	runAfter := req.RunAfterInstall == nil || *req.RunAfterInstall
 	if runAfter {
 		m.updateOpProgress(app.ID, "starting_containers", "Creating and starting Docker containers...", 5, 6, 86, "", 0, 0, true)
+		m.appendOpLog(app.ID, "Deploying and starting container stack (ports=%d, gpus=%d)...", len(assignedPorts), len(validatedGPUs))
 		if err := m.deployAndStartApp(ctx, app); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				m.cleanupCancelledInstall(app.ID)
@@ -1801,10 +1846,13 @@ func (m *Manager) installParsedPackage(ctx context.Context, pkg *ParsedPackage, 
 	}
 
 	m.updateOpProgress(app.ID, "healthcheck", "Finalizing health checks and endpoint permissions...", 6, 6, 95, "", 0, 0, true)
+	m.appendOpLog(app.ID, "Container stack state=%s health=%s; saving vault and endpoint permissions", app.Status, app.Health)
 	m.mu.Lock()
 	m.installed[app.ID] = app
 	m.mu.Unlock()
 	m.saveInstalledToVault()
+	m.syncInstalledAppFootprint(app)
+	m.saveStorageLedgerToVault()
 	m.recordKnownAppImages(app)
 	m.ensureAppEndpointPermsSeeded(app)
 	m.appendAppLog(app.ID, "INFO", "Installed application %s v%s (mode=%s)", app.ID, app.Version, app.Manifest.ExecutionMode)
@@ -1895,27 +1943,55 @@ func (m *Manager) checkAppStorageOperational(ctx context.Context, app *Installed
 	return nil
 }
 
+func (m *Manager) hasParentOpRunning(appID, childOp string) bool {
+	op, ok := m.GetOperationProgress(appID)
+	return ok && op.State == "running" && op.Operation != "" && op.Operation != childOp
+}
+
 // StartApp starts an installed app stack.
 func (m *Manager) StartApp(ctx context.Context, appID string) (PublicAppView, error) {
 	app, ok := m.GetInstalled(appID)
 	if !ok {
 		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
 	}
+	parentActive := m.hasParentOpRunning(appID, "start")
+	if !parentActive {
+		m.startOpProgress(appID, app.Name, "start", 4, "checking", "Checking storage and Docker Engine...")
+	}
+	m.appendOpLog(appID, "Checking backing storage and Docker Engine before start...")
 	if err := m.checkAppStorageOperational(ctx, app); err != nil {
+		if !parentActive {
+			m.failOpProgress(appID, err)
+		}
 		return m.toPublicView(ctx, app), err
 	}
 	if err := m.ensureDockerReady(ctx); err != nil {
+		if !parentActive {
+			m.failOpProgress(appID, err)
+		}
 		return PublicAppView{}, err
+	}
+	if !parentActive {
+		m.updateOpProgress(appID, "starting", "Starting application containers...", 3, 4, 60, "", 0, 0, true)
+	} else {
+		m.appendOpLog(appID, "Starting application containers...")
 	}
 	if err := m.deployAndStartApp(ctx, app); err != nil {
 		app.Status = "error"
 		app.LastError = err.Error()
 		m.updateStoredApp(app)
 		m.appendAppLog(app.ID, "ERROR", "Start failed for %s: %v", app.ID, err)
+		if !parentActive {
+			m.failOpProgress(appID, err)
+		}
 		return m.toPublicView(ctx, app), err
 	}
 	m.updateStoredApp(app)
 	m.appendAppLog(app.ID, "INFO", "Started application %s (health=%s)", app.ID, app.Health)
+	m.appendOpLog(app.ID, "Started application %s (health=%s)", app.ID, app.Health)
+	if !parentActive {
+		m.completeOpProgress(appID, "Application started.")
+	}
 	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "started"})
 	return m.toPublicView(ctx, app), nil
 }
@@ -1926,11 +2002,19 @@ func (m *Manager) StopApp(ctx context.Context, appID string) (PublicAppView, err
 	if !ok {
 		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
 	}
+	parentActive := m.hasParentOpRunning(appID, "stop")
+	if !parentActive {
+		m.startOpProgress(appID, app.Name, "stop", 3, "stopping", "Stopping application containers...")
+	}
+	m.appendOpLog(appID, "Stopping application %s (mode=%s)...", app.Name, app.Manifest.ExecutionMode)
 	if app.Manifest.ExecutionMode == "per-user-instance" {
 		m.StopAllUserInstances(ctx, appID, false)
 	} else {
 		paths := m.RuntimePathsFor(appID)
 		_ = m.engine.ComposeStop(ctx, "puqapp-"+appID, paths.ComposeFile)
+	}
+	if !parentActive {
+		m.updateOpProgress(appID, "cleanup", "Stopping application runtime sockets...", 2, 3, 70, "", 0, 0, true)
 	}
 	_ = DisableAppSchedules(appID, filepath.Join(m.RuntimePathsFor(appID).BaseDir, "sdk"))
 	m.stopAppRuntime(ctx, appID)
@@ -1939,16 +2023,33 @@ func (m *Manager) StopApp(ctx context.Context, appID string) (PublicAppView, err
 	app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	m.updateStoredApp(app)
 	m.appendAppLog(app.ID, "INFO", "Stopped application %s", app.ID)
+	m.appendOpLog(app.ID, "Stopped application %s", app.ID)
+	if !parentActive {
+		m.completeOpProgress(appID, "Application stopped.")
+	}
 	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "stopped"})
 	return m.toPublicView(ctx, app), nil
 }
 
 // RestartApp restarts an installed app stack.
 func (m *Manager) RestartApp(ctx context.Context, appID string) (PublicAppView, error) {
+	app, ok := m.GetInstalled(appID)
+	if !ok {
+		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
+	}
+	m.startOpProgress(appID, app.Name, "restart", 4, "stopping", "Stopping application containers...")
 	if _, err := m.StopApp(ctx, appID); err != nil {
+		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
-	return m.StartApp(ctx, appID)
+	m.updateOpProgress(appID, "starting", "Starting application containers...", 3, 4, 60, "", 0, 0, true)
+	view, err := m.StartApp(ctx, appID)
+	if err != nil {
+		m.failOpProgress(appID, err)
+		return view, err
+	}
+	m.completeOpProgress(appID, "Application restarted.")
+	return view, nil
 }
 
 // UpdateAppPorts reallocates host ports, updates context.json, recreates compose, and fires port.changed.
@@ -1957,21 +2058,25 @@ func (m *Manager) UpdateAppPorts(ctx context.Context, appID string, requested ma
 	if !ok {
 		return PublicAppView{}, fmt.Errorf("app %q not found", appID)
 	}
+	m.startOpProgress(appID, app.Name, "update_ports", 3, "allocating", "Validating and allocating host ports...")
 	owned := make(map[string]int, len(app.AssignedPorts))
 	for k, ap := range app.AssignedPorts {
 		owned[k] = ap.HostPort
 	}
 	assigned, err := AllocateAppPortsWithOwned(app.Manifest.Ports, requested, m.collectUsedPorts(appID), owned)
 	if err != nil {
+		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
 	app.AssignedPorts = assigned
 	app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	if app.Status == "running" {
+		m.updateOpProgress(appID, "restarting", "Recreating containers with updated ports...", 2, 3, 60, "", 0, 0, true)
 		if err := m.deployAndStartApp(ctx, app); err != nil {
 			app.LastError = err.Error()
 			m.updateStoredApp(app)
+			m.failOpProgress(appID, err)
 			return PublicAppView{}, err
 		}
 		paths := m.RuntimePathsFor(appID)
@@ -1981,6 +2086,7 @@ func (m *Manager) UpdateAppPorts(ctx context.Context, appID string, requested ma
 	}
 	m.updateStoredApp(app)
 	m.appendAppLog(app.ID, "INFO", "Updated host ports for %s: %v", app.ID, assigned)
+	m.completeOpProgress(appID, "Host ports updated.")
 	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "ports_updated"})
 	return m.toPublicView(ctx, app), nil
 }
@@ -2024,25 +2130,30 @@ func (m *Manager) UpdateAppGPUs(ctx context.Context, appID string, requestedGPUs
 	if !ok {
 		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
 	}
+	m.startOpProgress(appID, app.Name, "update_gpus", 2, "applying", "Updating GPU passthrough configuration...")
 	normalized, err := ValidateAndNormalizeCDIDevices(requestedGPUs)
 	if err != nil {
+		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
 	app.AssignedGPUs = normalized
 	app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	if app.Status == "running" {
+		m.appendOpLog(appID, "Recreating containers with GPUs: %v", normalized)
 		if app.Manifest.ExecutionMode == "per-user-instance" {
 			m.StopAllUserInstances(ctx, appID, false)
 		}
 		if err := m.deployAndStartApp(ctx, app); err != nil {
 			app.LastError = err.Error()
 			m.updateStoredApp(app)
+			m.failOpProgress(appID, err)
 			return PublicAppView{}, err
 		}
 	}
 	m.updateStoredApp(app)
 	m.appendAppLog(app.ID, "INFO", "Updated assigned GPUs for %s: %v", app.ID, normalized)
+	m.completeOpProgress(appID, "GPU assignments updated.")
 	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "gpus_updated"})
 	return m.toPublicView(ctx, app), nil
 }
@@ -2187,6 +2298,7 @@ func (m *Manager) UninstallApp(ctx context.Context, appID string, deleteData boo
 	}
 	if m.engine != nil {
 		if ctrs, err := m.engine.ListContainers(ctx, true, "puqnas.app_id="+appID); err == nil {
+			m.appendOpLog(appID, "Removing %d container(s) for %s...", len(ctrs), appID)
 			for _, c := range ctrs {
 				_ = m.engine.RemoveContainer(ctx, c.ID, true)
 			}
@@ -2205,17 +2317,33 @@ func (m *Manager) UninstallApp(ctx context.Context, appID string, deleteData boo
 			if vol.MountPath != "" {
 				appSubvol := filepath.Join(vol.MountPath, "@puq-apps", appID)
 				if _, err := os.Stat(appSubvol); err == nil {
+					m.appendOpLog(appID, "Deleting Btrfs application subvolume %s", appSubvol)
 					removeSubvolumeOrDir(appSubvol)
+				}
+				if matches, _ := filepath.Glob(filepath.Join(vol.MountPath, "@puq-apps", ".snapshots", appID+"-pre-*")); len(matches) > 0 {
+					for _, snapPath := range matches {
+						removeSubvolumeOrDir(snapPath)
+					}
 				}
 			}
 		}
 		for _, hp := range app.SlotVolumes {
-			_ = os.RemoveAll(hp)
+			removeSubvolumeOrDir(hp)
 		}
+		m.mu.RLock()
+		if le := m.storageLedger[appID]; le != nil {
+			for _, tp := range le.Paths {
+				if tp.Deletable && isAllowedDeletableAppPath(appID, tp.HostPath) {
+					removeSubvolumeOrDir(tp.HostPath)
+				}
+			}
+		}
+		m.mu.RUnlock()
 	} else {
 		m.updateOpProgress(appID, "removing_data", "Preserving persistent application data subvolumes...", 3, 4, 80, "", 0, 0, true)
 	}
 
+	m.markAppUninstalledInLedger(app, deleteData)
 	m.updateOpProgress(appID, "finalizing", "Updating application catalog and permissions...", 4, 4, 95, "", 0, 0, true)
 	m.mu.Lock()
 	delete(m.installed, appID)
@@ -2285,11 +2413,15 @@ func (m *Manager) deployAndStartAppWithOpts(ctx context.Context, app *InstalledA
 		return fmt.Errorf("write context.json: %w", err)
 	}
 
-	if _, err := RenderComposeJSON(app, paths, app.SlotVolumes, tz); err != nil {
+	prevComposeRaw, _ := os.ReadFile(paths.ComposeFile)
+	extraBinds := m.resolveFolderAccessBinds(ctx, app)
+	nextComposeRaw, err := RenderComposeJSONWithExtraBinds(app, paths, app.SlotVolumes, tz, "", extraBinds)
+	if err != nil {
 		return fmt.Errorf("render compose.generated.json: %w", err)
 	}
+	composeUnchanged := len(prevComposeRaw) > 0 && bytes.Equal(prevComposeRaw, nextComposeRaw)
 
-	if adoptIfHealthy && len(app.Compose.Services) > 0 && m.engine != nil {
+	if adoptIfHealthy && composeUnchanged && len(app.Compose.Services) > 0 && m.engine != nil {
 		if runningCtrs, lerr := m.engine.ListContainers(ctx, false, "puqnas.app_id="+app.ID); lerr == nil && len(runningCtrs) == len(app.Compose.Services) {
 			if ok, _ := NewAppSocketClient(paths.AppSocket).Health(ctx); ok {
 				app.Status = "running"
@@ -2352,7 +2484,10 @@ func (m *Manager) ListActiveSDKSchedules() []AppSDKSchedule {
 	globalAppSDKStore.mu.Lock()
 	for _, a := range appsList {
 		sdkDir := filepath.Join(m.RuntimePathsFor(a.ID).BaseDir, "sdk")
-		scheds := loadAppSchedulesFile(sdkDir, a.ID)
+		scheds, err := loadAppSchedulesFile(sdkDir, a.ID)
+		if err != nil {
+			continue
+		}
 		for _, sc := range scheds {
 			if sc.Enabled {
 				out = append(out, sc)
@@ -2447,6 +2582,7 @@ func (m *Manager) ensureDockerReady(ctx context.Context) error {
 }
 
 func (m *Manager) resolveSlotPaths(specs []StorageSlotSpec, requested map[string]string, locs storage.StorageLocationsOverview, appID string) (map[string]string, map[string]string, error) {
+	m.reconcileStaleDefaultAppsVolume(locs)
 	volByID := make(map[string]storage.StorageLocationVolumeView, len(locs.Volumes))
 	var defaultVol *storage.StorageLocationVolumeView
 	for i := range locs.Volumes {
@@ -2524,6 +2660,43 @@ func (m *Manager) pickDefaultVolume(ctx context.Context) (storage.StorageLocatio
 		}
 	}
 	return storage.StorageLocationVolumeView{}, errors.New("no mounted volume found")
+}
+
+// resolveFolderAccessBinds builds host bind mounts for mount_user_home and mount_user_permitted_shares.
+func (m *Manager) resolveFolderAccessBinds(ctx context.Context, app *InstalledApp) []string {
+	if app == nil || app.Manifest.FolderAccess == nil {
+		return nil
+	}
+	fa := app.Manifest.FolderAccess
+	if !fa.MountUserHome && !fa.MountUserPermittedShares {
+		return nil
+	}
+	locs, err := m.FetchStorageLocations(ctx)
+	if err != nil {
+		return nil
+	}
+	var binds []string
+	for _, v := range locs.Volumes {
+		if !v.Mounted || strings.TrimSpace(v.MountPath) == "" {
+			continue
+		}
+		cleanMount := filepath.Clean(v.MountPath)
+		if !strings.HasPrefix(cleanMount, "/mnt/volumes/") {
+			continue
+		}
+		if fa.MountUserHome {
+			homesDir := filepath.Join(cleanMount, "@homes")
+			_ = os.MkdirAll(homesDir, 0o755)
+			binds = append(binds, fmt.Sprintf("%s:/puq/volumes/%s/homes:rw", homesDir, v.VolumeID))
+		}
+		if fa.MountUserPermittedShares {
+			sharesDir := filepath.Join(cleanMount, "@shares")
+			_ = os.MkdirAll(sharesDir, 0o755)
+			binds = append(binds, fmt.Sprintf("%s:/puq/volumes/%s/shares:rw", sharesDir, v.VolumeID))
+		}
+	}
+	sort.Strings(binds)
+	return binds
 }
 
 // FetchStorageLocations queries storage.sock for volumes and configured roles.
@@ -2738,6 +2911,8 @@ func (m *Manager) loadFromVault() {
 			m.mu.Unlock()
 		}
 	}
+	m.loadStorageLedgerFromVault()
+	m.syncAllInstalledFootprints()
 }
 
 func (m *Manager) saveConfigToVault() {
@@ -2769,8 +2944,10 @@ func (m *Manager) saveInstalledToVault() {
 func (m *Manager) updateStoredApp(app *InstalledApp) {
 	m.mu.Lock()
 	m.installed[app.ID] = app
+	m.syncInstalledAppFootprintLocked(app)
 	m.mu.Unlock()
 	m.saveInstalledToVault()
+	m.saveStorageLedgerToVault()
 }
 
 func (m *Manager) collectUsedPorts(excludeAppID string) map[int]string {
@@ -2991,25 +3168,30 @@ func (m *Manager) UpdateAppConfig(ctx context.Context, appID string, values map[
 	if len(app.Manifest.ConfigSchema) == 0 {
 		return PublicAppView{}, errors.New("application does not declare configurable config_schema settings")
 	}
+	m.startOpProgress(appID, app.Name, "configure", 2, "validating", "Validating and applying configuration...")
 	normalized, err := NormalizeAndValidateConfigValues(app.Manifest.ConfigSchema, values, app.ConfigValues)
 	if err != nil {
+		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
 	}
 	app.ConfigValues = normalized
 	app.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	if app.Status == "running" {
+		m.appendOpLog(appID, "Recreating containers with updated configuration...")
 		if app.Manifest.ExecutionMode == "per-user-instance" {
 			m.StopAllUserInstances(ctx, appID, false)
 		}
 		if err := m.deployAndStartApp(ctx, app); err != nil {
 			app.LastError = err.Error()
 			m.updateStoredApp(app)
+			m.failOpProgress(appID, err)
 			return m.toPublicView(ctx, app), err
 		}
 	}
 	m.updateStoredApp(app)
 	m.appendAppLog(app.ID, "INFO", "Updated application configuration for %s", app.ID)
+	m.completeOpProgress(appID, "Application configuration updated.")
 	m.PublishEvent("apps.changed", map[string]string{"app_id": app.ID, "action": "config_updated"})
 	return m.toPublicView(ctx, app), nil
 }
@@ -3159,11 +3341,39 @@ func ensureSubvol(path string) error {
 }
 
 func removeSubvolumeOrDir(path string) {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return
+	}
 	if btrfsBin, err := exec.LookPath("btrfs"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if exec.CommandContext(ctx, btrfsBin, "subvolume", "delete", "--", path).Run() == nil {
-			return
+		var subvols []string
+		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || !d.IsDir() {
+				return nil
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				return nil
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ino == 256 {
+				subvols = append(subvols, p)
+			}
+			return nil
+		})
+		sort.Slice(subvols, func(i, j int) bool {
+			di := strings.Count(subvols[i], string(os.PathSeparator))
+			dj := strings.Count(subvols[j], string(os.PathSeparator))
+			if di != dj {
+				return di > dj
+			}
+			return len(subvols[i]) > len(subvols[j])
+		})
+		for _, sv := range subvols {
+			ctx1, cancel1 := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = exec.CommandContext(ctx1, btrfsBin, "property", "set", "-ts", sv, "ro", "false").Run()
+			cancel1()
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = exec.CommandContext(ctx2, btrfsBin, "subvolume", "delete", "--", sv).Run()
+			cancel2()
 		}
 	}
 	_ = os.RemoveAll(path)

@@ -714,14 +714,88 @@ func (m *Manager) VolumeUsage(volID string) (*VolumeUsageInfo, error) {
 	subOut, _ := runCmdOutput("btrfs", "subvolume", "list", vol.MountPath)
 
 	info := parseBtrfsUsageText(volID, raw, subOut)
+	info.Categories = collectVolumeUsageCategories(vol.MountPath)
 	return &info, nil
+}
+
+func collectVolumeUsageCategories(mountPath string) []VolumeUsageCategory {
+	if strings.TrimSpace(mountPath) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(mountPath)
+	if err != nil {
+		return nil
+	}
+	labelForDir := func(name string) (string, string) {
+		switch {
+		case name == "@shares":
+			return "shares", "Shared Folders"
+		case name == "@homes":
+			return "homes", "Home Folders"
+		case name == "@puq-apps":
+			return "apps", "Applications & App Data"
+		case name == "@puq-docker" || name == "@docker":
+			return "docker", "Docker Engine & Images"
+		case name == "@puq-docker-user":
+			return "docker_user", "Container Manager Stacks"
+		case name == "@puq-vms" || name == "@vms":
+			return "vms", "Virtual Machines (Default)"
+		case strings.HasPrefix(name, "@puq-vms-"):
+			suffix := strings.TrimPrefix(name, "@puq-vms-")
+			return "vms_" + suffix, "Virtual Machines (" + suffix + ")"
+		case name == "@puq-backups":
+			return "puq_backups", "Backup Storage (@puq-backups)"
+		case name == "@puq-system":
+			return "system", "System Packages & Metadata"
+		case name == "@puq-logs":
+			return "logs", "System & Service Logs"
+		case name == "@puq-temp" || name == "@backup-staging":
+			return "temp", "Temporary Staging"
+		case name == "@puq-san":
+			return "san", "iSCSI / SAN Storage"
+		case name == "@snapshots":
+			return "snapshots", "Volume Snapshots"
+		default:
+			return "dir_" + name, "Volume Directory"
+		}
+	}
+	var cats []VolumeUsageCategory
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if name == "." || name == ".." || name == "lost+found" {
+			continue
+		}
+		p := filepath.Join(mountPath, name)
+		used := roleDirUsageCached(p)
+		if used == 0 {
+			continue
+		}
+		catKey, catLabel := labelForDir(name)
+		cats = append(cats, VolumeUsageCategory{
+			Name:      catKey,
+			Label:     catLabel,
+			Bytes:     used,
+			Subvolume: name,
+		})
+	}
+	sort.Slice(cats, func(i, j int) bool {
+		if cats[i].Bytes != cats[j].Bytes {
+			return cats[i].Bytes > cats[j].Bytes
+		}
+		return cats[i].Name < cats[j].Name
+	})
+	return cats
 }
 
 func parseBtrfsUsageText(volID, usageRaw, subRaw string) VolumeUsageInfo {
 	info := VolumeUsageInfo{
-		VolumeID:   volID,
-		Subvolumes: []string{},
-		RawOutput:  usageRaw,
+		VolumeID:           volID,
+		Subvolumes:         []string{},
+		TopLevelSubvolumes: []string{},
+		RawOutput:          usageRaw,
 	}
 	for _, line := range strings.Split(usageRaw, "\n") {
 		trim := strings.TrimSpace(line)
@@ -748,6 +822,12 @@ func parseBtrfsUsageText(volID, usageRaw, subRaw string) VolumeUsageInfo {
 			sub := strings.TrimSpace(trim[idx+6:])
 			if sub != "" {
 				info.Subvolumes = append(info.Subvolumes, sub)
+				if !strings.Contains(sub, "/") {
+					info.TopLevelSubvolumes = append(info.TopLevelSubvolumes, sub)
+				}
+				if strings.Contains(sub, "/versions/") || strings.HasPrefix(sub, "@snapshots/") {
+					info.SnapshotCount++
+				}
 			}
 		}
 	}

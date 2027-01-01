@@ -80,6 +80,11 @@ func (h *Hub) Publish(eventType string, payload any) {
 
 // ServeSSE streams real-time Event frames to an authenticated browser EventSource client.
 func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request) {
+	h.ServeSSEWithFilter(w, r, nil)
+}
+
+// ServeSSEWithFilter streams real-time Event frames filtered and optionally redacted per caller.
+func (h *Hub) ServeSSEWithFilter(w http.ResponseWriter, r *http.Request, filter func(Event) (Event, bool)) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -112,6 +117,13 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		case evt, open := <-ch:
 			if !open {
 				return
+			}
+			if filter != nil {
+				filtered, keep := filter(evt)
+				if !keep {
+					continue
+				}
+				evt = filtered
 			}
 			raw, err := json.Marshal(evt)
 			if err != nil {

@@ -55,7 +55,13 @@ import type {
   RuntimeState,
 } from '../desktop/types'
 
-const props = defineProps<{ state: RuntimeState }>()
+const props = defineProps<{ state: RuntimeState; initialSection?: string }>()
+
+function normalizeVirtualTarget(raw?: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  return trimmed.startsWith('/') ? trimmed : '/' + trimmed
+}
 
 // Navigation & roots
 const roots = ref<FileRoot[]>([])
@@ -124,13 +130,25 @@ const contextMenu = reactive<{
   treeItem: null,
 })
 
-// Settings (Smart Drag & Drop + hidden files)
+// Settings (Smart Drag & Drop + hidden files + admin volume roots)
 type DropPolicy = 'overwrite' | 'skip' | 'keep_both' | 'ask'
 const smartDropPolicy = ref<DropPolicy>(
   (localStorage.getItem('puqnas_fm_drop_policy') as DropPolicy) || 'ask'
 )
 const showSystemFiles = ref(localStorage.getItem('puqnas_fm_show_system') === 'true')
+const isAdminUser = computed(() => Boolean(props.state?.is_admin || props.state?.role === 'admin'))
+const showAdminVolumeRoots = ref(localStorage.getItem('puqnas_fm_admin_volumes') === 'true')
 const showSettingsModal = ref(false)
+const calculatedDirSizes = ref<Record<string, number>>({})
+const calculatingSizes = ref(false)
+const calculatingSinglePath = ref<Record<string, boolean>>({})
+let dirSizeAbort: AbortController | null = null
+
+function rootsApiUrl(): string {
+  return isAdminUser.value && showAdminVolumeRoots.value
+    ? '/api/v1/storage/files/roots?include_volumes=1'
+    : '/api/v1/storage/files/roots'
+}
 
 // System-level Upload / Download / Background task store
 const fileTaskStore = useFileTaskStore()
@@ -302,6 +320,12 @@ const breadcrumbs = computed(() => {
   }))
 })
 
+function entryEffectiveSize(e: FileEntry): number {
+  if (!e.is_dir) return e.size_bytes
+  const calc = calculatedDirSizes.value[e.path]
+  return calc !== undefined ? calc : -1
+}
+
 const visibleEntries = computed(() => {
   let list = showSystemFiles.value ? entries.value.slice() : entries.value.filter((e) => !e.is_system)
   list.sort((a, b) => {
@@ -310,7 +334,7 @@ const visibleEntries = computed(() => {
     if (sortBy.value === 'name') {
       cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
     } else if (sortBy.value === 'size') {
-      cmp = a.size_bytes - b.size_bytes
+      cmp = entryEffectiveSize(a) - entryEffectiveSize(b)
     } else if (sortBy.value === 'type') {
       cmp = a.file_type.localeCompare(b.file_type)
     } else {
@@ -365,6 +389,8 @@ function rootIcon(kind: string) {
       return Server
     case 'external':
       return Usb
+    case 'volume_root':
+      return HardDrive
     default:
       return HardDrive
   }
@@ -443,7 +469,7 @@ function closeAllDropdowns() {
 
 async function refreshRootQuotas() {
   try {
-    const data = await apiJson<{ roots: FileRoot[] }>('/api/v1/storage/files/roots')
+    const data = await apiJson<{ roots: FileRoot[] }>(rootsApiUrl())
     roots.value = data.roots ?? []
     if (currentRoot.value) {
       const updated = roots.value.find((r) => r.virtual_path === currentRoot.value?.virtual_path)
@@ -459,7 +485,7 @@ async function loadRoots(preservePath = false) {
   loadingRoots.value = true
   listError.value = ''
   try {
-    const data = await apiJson<{ roots: FileRoot[] }>('/api/v1/storage/files/roots')
+    const data = await apiJson<{ roots: FileRoot[] }>(rootsApiUrl())
     roots.value = data.roots ?? []
     for (const r of roots.value) {
       if (!treeNodes[r.virtual_path]) {
@@ -481,6 +507,18 @@ async function loadRoots(preservePath = false) {
     }
     if (preservePath && currentPath.value) {
       await navigateTo(currentPath.value, false)
+    } else if (props.initialSection) {
+      const target = normalizeVirtualTarget(props.initialSection)
+      await navigateTo(target, true)
+      if (listError.value) {
+        const parts = target.split('/').filter(Boolean)
+        if (parts.length > 1) {
+          await navigateTo('/' + parts[0], true)
+        }
+        if (listError.value) {
+          await navigateTo(roots.value[0].virtual_path, true)
+        }
+      }
     } else {
       await navigateTo(roots.value[0].virtual_path, true)
     }
@@ -523,6 +561,12 @@ async function navigateTo(path: string, recordHistory = true) {
         historyStack.value.push(data.path)
         historyIndex.value = historyStack.value.length - 1
       }
+    }
+    if (data.root?.kind !== 'volume_root') {
+      void autoCalculateVisibleDirSizes(true)
+    } else if (dirSizeAbort) {
+      dirSizeAbort.abort()
+      dirSizeAbort = null
     }
   } catch (err: any) {
     listError.value = err?.message || 'Failed to list folder.'
@@ -1353,10 +1397,90 @@ function copyAccessLink() {
   }, 2000)
 }
 
+async function calculateSingleDirSize(entry: FileEntry) {
+  if (!entry.is_dir || calculatingSinglePath.value[entry.path]) return
+  calculatingSinglePath.value = { ...calculatingSinglePath.value, [entry.path]: true }
+  try {
+    const qs = new URLSearchParams({ path: entry.path })
+    const data = await apiJson<FileProperties>(`/api/v1/storage/files/properties?${qs.toString()}`)
+    calculatedDirSizes.value = { ...calculatedDirSizes.value, [entry.path]: data.size_bytes ?? 0 }
+  } catch {
+    // ignore
+  } finally {
+    const next = { ...calculatingSinglePath.value }
+    delete next[entry.path]
+    calculatingSinglePath.value = next
+  }
+}
+
+async function calculateCurrentFolderSizes() {
+  const dirs = visibleEntries.value.filter((e) => e.is_dir)
+  if (!dirs.length || calculatingSizes.value) return
+  calculatingSizes.value = true
+  try {
+    const queue = dirs.slice()
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const next = queue.shift()
+        if (next) await calculateSingleDirSize(next)
+      }
+    })
+    await Promise.all(workers)
+  } finally {
+    calculatingSizes.value = false
+  }
+}
+
+async function autoCalculateVisibleDirSizes(forceRefresh = false) {
+  const dirs = entries.value.filter((e) => e.is_dir && !e.is_system)
+  if (dirs.length === 0) return
+  if (dirSizeAbort) {
+    dirSizeAbort.abort()
+    dirSizeAbort = null
+  }
+  const targetDirs = forceRefresh
+    ? dirs
+    : dirs.filter((d) => calculatedDirSizes.value[d.path] === undefined)
+  if (targetDirs.length === 0) return
+
+  const ctrl = new AbortController()
+  dirSizeAbort = ctrl
+  const busyMap: Record<string, boolean> = { ...calculatingSinglePath.value }
+  for (const d of targetDirs) busyMap[d.path] = true
+  calculatingSinglePath.value = busyMap
+
+  try {
+    const res = await fetch('/api/v1/storage/files/dir-sizes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: targetDirs.map((d) => d.path) }),
+      signal: ctrl.signal,
+    })
+    if (!res.ok) return
+    const data = (await res.json()) as { sizes?: Record<string, number> }
+    if (data?.sizes) {
+      calculatedDirSizes.value = { ...calculatedDirSizes.value, ...data.sizes }
+    }
+  } catch {
+    // ignore aborted/transient dir size computation
+  } finally {
+    if (dirSizeAbort === ctrl) dirSizeAbort = null
+    const nextBusy = { ...calculatingSinglePath.value }
+    for (const d of targetDirs) delete nextBusy[d.path]
+    calculatingSinglePath.value = nextBusy
+  }
+}
+
 function saveSettings() {
+  const prevVolRoots = localStorage.getItem('puqnas_fm_admin_volumes') === 'true'
   localStorage.setItem('puqnas_fm_drop_policy', smartDropPolicy.value)
   localStorage.setItem('puqnas_fm_show_system', String(showSystemFiles.value))
+  localStorage.setItem('puqnas_fm_admin_volumes', String(showAdminVolumeRoots.value))
   showSettingsModal.value = false
+  if (prevVolRoots !== showAdminVolumeRoots.value) {
+    const onVolRoot = currentRoot.value?.kind === 'volume_root'
+    void loadRoots(!onVolRoot || showAdminVolumeRoots.value)
+  }
 }
 
 onMounted(() => {
@@ -1364,9 +1488,23 @@ onMounted(() => {
   window.addEventListener('click', closeAllDropdowns)
 })
 
+watch(
+  () => props.initialSection,
+  (next) => {
+    const target = normalizeVirtualTarget(next)
+    if (target && roots.value.length > 0 && target !== currentPath.value) {
+      void navigateTo(target, true)
+    }
+  }
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeAllDropdowns)
   if (searchTimer) window.clearTimeout(searchTimer)
+  if (dirSizeAbort) {
+    dirSizeAbort.abort()
+    dirSizeAbort = null
+  }
 })
 </script>
 
@@ -1851,6 +1989,10 @@ onBeforeUnmount(() => {
                   v-if="item.root?.kind === 'remote'"
                   class="ml-auto shrink-0 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] font-semibold uppercase text-sky-300"
                 >NFS</span>
+                <span
+                  v-else-if="item.root?.kind === 'volume_root'"
+                  class="ml-auto shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold uppercase text-amber-300"
+                >ROOT</span>
                 <Lock
                   v-if="item.root?.permission === 'read_only'"
                   class="shrink-0 h-3 w-3 text-amber-400"
@@ -1921,6 +2063,23 @@ onBeforeUnmount(() => {
 
         <!-- List View -->
         <div v-else-if="viewMode === 'list'" class="min-h-0 flex-1 overflow-auto">
+          <div
+            v-if="currentRoot?.kind === 'volume_root'"
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+          >
+            <span>
+              <strong>Admin Advanced Mode:</strong> Viewing raw volume root (<code>{{ currentRoot.real_path }}</code>). System <code>@*</code> subvolumes can be inspected, moved, or deleted.
+            </span>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+              :disabled="calculatingSizes"
+              @click="calculateCurrentFolderSizes"
+            >
+              <PuqLoader v-if="calculatingSizes" variant="spinner" class="h-3 w-3" />
+              <span>{{ calculatingSizes ? 'Calculating...' : 'Calculate Folder Sizes' }}</span>
+            </button>
+          </div>
           <table class="w-full border-collapse text-left text-xs">
             <thead class="puq-table-head sticky top-0 z-10 border-b border-slate-800 text-[11px] uppercase">
               <tr>
@@ -1994,7 +2153,19 @@ onBeforeUnmount(() => {
                   </div>
                 </td>
                 <td class="px-3 py-2 text-right font-mono text-slate-400">
-                  {{ entry.is_dir ? '--' : formatBytes(entry.size_bytes) }}
+                  <template v-if="!entry.is_dir">{{ formatBytes(entry.size_bytes) }}</template>
+                  <template v-else-if="calculatedDirSizes[entry.path] !== undefined">
+                    <span class="text-slate-200">{{ formatBytes(calculatedDirSizes[entry.path]) }}</span>
+                  </template>
+                  <button
+                    v-else
+                    type="button"
+                    class="rounded px-1.5 py-0.5 text-[10px] text-sky-400 hover:bg-sky-500/15"
+                    @click.stop="calculateSingleDirSize(entry)"
+                  >
+                    <PuqLoader v-if="calculatingSinglePath[entry.path]" variant="spinner" class="inline h-3 w-3" />
+                    <span v-else>Calculate</span>
+                  </button>
                 </td>
                 <td class="px-3 py-2 text-slate-400">{{ entry.file_type }}</td>
                 <td class="px-3 py-2 text-slate-400">{{ formatDate(entry.modified_at) }}</td>
@@ -2053,7 +2224,13 @@ onBeforeUnmount(() => {
               />
               <span class="w-full truncate text-xs font-medium text-slate-200">{{ entry.name }}</span>
               <span class="mt-0.5 text-[10px] text-slate-500">
-                {{ entry.is_dir ? entry.file_type : formatBytes(entry.size_bytes) }}
+                {{
+                  entry.is_dir
+                    ? (calculatedDirSizes[entry.path] !== undefined
+                        ? formatBytes(calculatedDirSizes[entry.path])
+                        : entry.file_type)
+                    : formatBytes(entry.size_bytes)
+                }}
               </span>
             </div>
           </div>
@@ -3004,11 +3181,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="border-t border-slate-800 pt-3">
+          <div class="border-t border-slate-800 pt-3 space-y-2.5">
             <label class="flex cursor-pointer items-center gap-2 text-slate-300">
               <input v-model="showSystemFiles" type="checkbox" class="rounded" />
               <span>Show system folders (#recycle, @eaDir, hidden items)</span>
             </label>
+            <div v-if="isAdminUser" class="space-y-1">
+              <label class="flex cursor-pointer items-center gap-2 text-amber-300 font-medium">
+                <input v-model="showAdminVolumeRoots" type="checkbox" class="rounded" />
+                <span>Show volume roots &amp; system @ folders (Advanced Admin Mode)</span>
+              </label>
+              <p class="pl-5 text-[11px] text-slate-400">
+                Shows raw mounted volume roots (/@puq-apps, /@puq-backups, /@puq-docker, /@puq-vms, etc.) so administrators can inspect folder sizes, move, or delete unwanted directories.
+              </p>
+            </div>
           </div>
         </div>
         <div class="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">

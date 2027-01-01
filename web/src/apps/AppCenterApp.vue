@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { pushSuccess } from '../desktop/useToastStore'
+import { pushSuccess, pushToast } from '../desktop/useToastStore'
 import {
   AlertTriangle,
   Box,
@@ -280,7 +280,45 @@ interface PruneScheduleTask {
   running?: boolean
 }
 
-type NavTab = 'installed' | 'all' | 'beta' | 'community' | 'images'
+interface AppGarbageItem {
+  id: string
+  app_id: string
+  kind: string
+  reason: string
+  slot_id?: string
+  label: string
+  host_path: string
+  volume_id?: string
+  volume_name?: string
+  size_bytes: number
+  subvolume_count: number
+  deletable: boolean
+  protected_note?: string
+  mod_time?: string
+}
+
+interface AppGarbageGroup {
+  app_id: string
+  app_name: string
+  developer?: string
+  last_version?: string
+  app_installed: boolean
+  uninstalled_at?: string
+  reclaimable_bytes: number
+  reclaimable_count: number
+  items: AppGarbageItem[]
+}
+
+interface AppGarbageOverview {
+  groups: AppGarbageGroup[]
+  orphan_apps_count: number
+  reclaimable_items_count: number
+  reclaimable_bytes: number
+  protected_refs_count: number
+  tracked_apps_count: number
+}
+
+type NavTab = 'installed' | 'all' | 'beta' | 'community' | 'images' | 'garbage'
 interface NavState {
   tab: NavTab
   detailId: string | null
@@ -288,6 +326,7 @@ interface NavState {
 
 const props = defineProps<{
   isAdmin: boolean
+  initialSection?: string
   effectiveAppPerms?: Record<string, string>
   userPrefs?: UserPreferences | null
   onSaveUserPrefs?: (overrides: Partial<UserPreferences>) => Promise<void>
@@ -366,6 +405,19 @@ function goForward() {
   navIndex.value += 1
   detailMenuOpen.value = false
 }
+
+watch(
+  () => props.initialSection,
+  (sec) => {
+    const raw = (sec || '').trim().toLowerCase()
+    if (!raw) return
+    const mapped = raw === 'updates' ? 'installed' : raw
+    if (['installed', 'all', 'beta', 'community', 'images', 'garbage'].includes(mapped)) {
+      navigateTo(mapped as NavTab, null)
+    }
+  },
+  { immediate: true },
+)
 
 // Filters & Sorting
 const searchQuery = ref('')
@@ -529,6 +581,7 @@ interface LocationRoleSummary {
   label: string
   subvolume: string
   status: string
+  volume_id?: string
 }
 
 const availableGPUs = ref<AppGPUTargetItem[]>([])
@@ -560,6 +613,22 @@ const imagesOverview = ref<AppImagesOverview>({
   reclaimable_bytes: 0,
 })
 const imagesLoading = ref(false)
+const garbageOverview = ref<AppGarbageOverview>({
+  groups: [],
+  orphan_apps_count: 0,
+  reclaimable_items_count: 0,
+  reclaimable_bytes: 0,
+  protected_refs_count: 0,
+  tracked_apps_count: 0,
+})
+const garbageLoading = ref(false)
+const garbageConfirmModal = ref<{
+  title: string
+  label: string
+  itemIds?: string[]
+  appIds?: string[]
+  all?: boolean
+} | null>(null)
 const pruneNotice = ref<string | null>(null)
 watch(pruneNotice, (v) => {
   if (v) {
@@ -590,6 +659,80 @@ const availableCategories = computed(() => {
     if (c.category) cats.add(c.category)
   }
   return Array.from(cats).sort()
+})
+
+function activeAppOp(appId?: string | null): AppOperationProgress | null {
+  const id = (appId || '').trim()
+  if (!id) return null
+  const op = opProgressByApp.value[id]
+  if (op && op.state === 'running') return op
+  if (installingAppId.value === id) {
+    return {
+      app_id: id,
+      operation: 'install',
+      state: 'running',
+      stage: 'validating',
+      message: 'Installing application...',
+      percent: 5,
+      step_index: 1,
+      step_total: 6,
+      can_cancel: true,
+      updated_at: new Date().toISOString(),
+    }
+  }
+  return null
+}
+
+function appOpStatusLabel(op: AppOperationProgress): string {
+  switch (op.operation) {
+    case 'install': return 'Installing'
+    case 'uninstall': return 'Uninstalling'
+    case 'update': return 'Updating'
+    case 'start': return 'Starting'
+    case 'stop': return 'Stopping'
+    case 'restart': return 'Restarting'
+    case 'repair': return 'Repairing'
+    case 'move_storage': return 'Moving Storage'
+    case 'rollback': return 'Rolling Back'
+    case 'configure':
+    case 'update_ports':
+    case 'update_gpus':
+    case 'update_hardware':
+      return 'Applying Settings'
+    default:
+      return op.operation ? op.operation.replace(/_/g, ' ') : 'Working'
+  }
+}
+
+function appOpTextClass(op: AppOperationProgress): string {
+  if (op.operation === 'uninstall') return 'text-rose-500'
+  if (op.operation === 'update') return 'text-emerald-600'
+  if (op.operation === 'stop' || op.operation === 'repair' || op.operation === 'rollback') return 'text-amber-600'
+  return 'text-[#0077e6]'
+}
+
+function appOpBarClass(op: AppOperationProgress): string {
+  if (op.operation === 'uninstall') return 'bg-rose-500'
+  if (op.operation === 'update') return 'bg-emerald-600'
+  if (op.operation === 'stop' || op.operation === 'repair' || op.operation === 'rollback') return 'bg-amber-500'
+  return 'bg-[#0077e6]'
+}
+
+const installingPlaceholderApps = computed(() => {
+  const installedIds = new Set(installedApps.value.map((a) => a.id))
+  const out: Array<{ id: string; name: string; icon_url?: string; has_icon?: boolean; op: AppOperationProgress }> = []
+  for (const op of Object.values(opProgressByApp.value)) {
+    if (op.state !== 'running' || op.operation !== 'install' || installedIds.has(op.app_id)) continue
+    const cat = catalogApps.value.find((c) => c.id === op.app_id)
+    out.push({
+      id: op.app_id,
+      name: cat?.name || op.app_name || op.app_id,
+      icon_url: cat?.icon_url,
+      has_icon: cat?.has_icon,
+      op,
+    })
+  }
+  return out
 })
 
 const filteredInstalled = computed(() => {
@@ -784,6 +927,7 @@ async function loadAll(quiet = false) {
       reqs.push(fetch('/api/v1/apps/images', { cache: 'no-store' }))
       reqs.push(fetch('/api/v1/apps/gpus', { cache: 'no-store' }))
       reqs.push(fetch('/api/v1/apps/operations', { cache: 'no-store' }))
+      reqs.push(fetch('/api/v1/apps/garbage', { cache: 'no-store' }))
     }
     const results = await Promise.all(reqs)
     if (results[0].ok) {
@@ -827,13 +971,16 @@ async function loadAll(quiet = false) {
     }
     if (props.isAdmin && results[6]?.ok) {
       const data = (await results[6].json()) as { operations?: AppOperationProgress[] }
-      const nextOps = { ...opProgressByApp.value }
+      const nextOps: Record<string, AppOperationProgress> = {}
       for (const op of data.operations || []) {
         if (op.state === 'running') {
           nextOps[op.app_id] = op
         }
       }
       opProgressByApp.value = nextOps
+    }
+    if (props.isAdmin && results[7]?.ok) {
+      garbageOverview.value = (await results[7].json()) as AppGarbageOverview
     }
     emit('apps-updated')
   } catch (err) {
@@ -901,8 +1048,38 @@ function openManualInstallWizard() {
   wizardOpen.value = true
 }
 
+function resolveDefaultAppsVolumeId(): string {
+  const validIds = new Set(volumes.value.map((v) => v.volume_id))
+  const candidates = [
+    settings.value.default_apps_volume_id,
+    locationRoles.value.find((r) => r.role === 'default_apps')?.volume_id,
+    engine.value?.volume_id,
+    volumes.value[0]?.volume_id,
+  ]
+  for (const id of candidates) {
+    const trimmed = (id || '').trim()
+    if (trimmed && validIds.has(trimmed)) {
+      return trimmed
+    }
+  }
+  return ''
+}
+
+watch(volumes, () => {
+  if (!wizardOpen.value) return
+  const defVol = resolveDefaultAppsVolumeId()
+  if (!defVol) return
+  const validIds = new Set(volumes.value.map((v) => v.volume_id))
+  for (const s of wizardManifest.value?.storage_slots || []) {
+    const cur = (wizardSlotVolumes.value[s.id] || '').trim()
+    if (!cur || !validIds.has(cur)) {
+      wizardSlotVolumes.value[s.id] = defVol
+    }
+  }
+})
+
 function initWizardDefaults() {
-  const defVol = settings.value.default_apps_volume_id || volumes.value[0]?.volume_id || ''
+  const defVol = resolveDefaultAppsVolumeId()
   const sv: Record<string, string> = {}
   for (const s of wizardManifest.value?.storage_slots || []) {
     sv[s.id] = defVol
@@ -1604,8 +1781,10 @@ function openSettingsDialog() {
   settingsTab.value = 'general'
   selectedSourceIdx.value = null
   sourceEditor.value = null
+  const validIds = new Set(volumes.value.map((v) => v.volume_id))
+  const savedVol = (settings.value.default_apps_volume_id || '').trim()
   draftSettings.value = {
-    default_apps_volume_id: settings.value.default_apps_volume_id || volumes.value[0]?.volume_id || '',
+    default_apps_volume_id: savedVol && validIds.has(savedVol) ? savedVol : '',
     notify_email: settings.value.notify_email,
     notify_desktop: settings.value.notify_desktop,
     show_beta_packages: settings.value.show_beta_packages,
@@ -1964,8 +2143,77 @@ watch(detailInstalled, (app) => {
 watch(activeTab, (tab) => {
   if (tab === 'images' && props.isAdmin) {
     void loadImagesAndSchedule()
+  } else if (tab === 'garbage' && props.isAdmin) {
+    void loadGarbage()
   }
 })
+
+async function loadGarbage() {
+  if (!props.isAdmin) return
+  garbageLoading.value = true
+  errorMsg.value = null
+  try {
+    const res = await fetch('/api/v1/apps/garbage', { cache: 'no-store' })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+    garbageOverview.value = data as AppGarbageOverview
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Failed to scan orphaned app data'
+  } finally {
+    garbageLoading.value = false
+  }
+}
+
+async function confirmCleanGarbage() {
+  if (!garbageConfirmModal.value) return
+  const target = garbageConfirmModal.value
+  garbageConfirmModal.value = null
+  await withBusy('clean-garbage', async () => {
+    busyLabel.value = 'Cleaning orphaned application data...'
+    errorMsg.value = null
+    try {
+      const res = await fetch('/api/v1/apps/garbage/clean', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          item_ids: target.itemIds || [],
+          app_ids: target.appIds || [],
+          clean_all: Boolean(target.all),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pushSuccess(
+        `Removed ${data.removed_count ?? 0} orphaned path(s), reclaimed ${fmtBytes(data.reclaimed_bytes ?? 0)}.`,
+        'App Center',
+      )
+      await Promise.all([loadGarbage(), loadImagesAndSchedule()])
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to clean orphaned data'
+      errorMsg.value = msg
+      pushToast({ title: 'App Center', message: msg, kind: 'error' })
+    }
+  })
+}
+
+async function dismissGarbageRefs(itemIds: string[], appIds: string[]) {
+  await withBusy('dismiss-garbage', async () => {
+    errorMsg.value = null
+    try {
+      const res = await fetch('/api/v1/apps/garbage/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_ids: itemIds, app_ids: appIds }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      pushSuccess('Protected folder notice dismissed.', 'App Center')
+      await loadGarbage()
+    } catch (err) {
+      errorMsg.value = err instanceof Error ? err.message : 'Failed to dismiss notice'
+    }
+  })
+}
 
 function fmtBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -2027,9 +2275,11 @@ async function deleteAppImage(img: AppImageView) {
       const data = (await res.json()) as { error?: string }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       pruneNotice.value = `Deleted unused image ${img.repo_tags[0] || img.short_id}.`
-      await loadImagesAndSchedule()
+      await Promise.all([loadImagesAndSchedule(), loadGarbage()])
     } catch (err) {
-      errorMsg.value = err instanceof Error ? err.message : 'Failed to delete image'
+      const msg = err instanceof Error ? err.message : 'Failed to delete image'
+      errorMsg.value = msg
+      pushToast({ title: 'App Center', message: msg, kind: 'error' })
     } finally {
       busy.value = false
     }
@@ -2047,9 +2297,11 @@ async function pruneUnusedAppImages() {
       const data = (await res.json()) as { removed_count?: number; reclaimed_bytes?: number; error?: string }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
       pruneNotice.value = `Pruned ${data.removed_count ?? 0} unused PUQ App image(s), reclaimed ${fmtBytes(data.reclaimed_bytes)}.`
-      await loadImagesAndSchedule()
+      await Promise.all([loadImagesAndSchedule(), loadGarbage()])
     } catch (err) {
-      errorMsg.value = err instanceof Error ? err.message : 'Failed to prune images'
+      const msg = err instanceof Error ? err.message : 'Failed to prune images'
+      errorMsg.value = msg
+      pushToast({ title: 'App Center', message: msg, kind: 'error' })
     } finally {
       busy.value = false
     }
@@ -2119,6 +2371,46 @@ function appHostPortURL(hostPort: number): string {
 const showTaskMonitor = ref(false)
 let unsubAppsProgress: (() => void) | null = null
 let unsubAppsChanged: (() => void) | null = null
+let activeOpsPollTimer: number | null = null
+
+async function pollRunningAppOperations() {
+  if (!props.isAdmin) return
+  try {
+    const res = await fetch('/api/v1/apps/operations', { cache: 'no-store' })
+    if (!res.ok) return
+    const data = (await res.json()) as { operations?: AppOperationProgress[] }
+    const ops = data.operations || []
+    const prevRunning = Object.values(opProgressByApp.value).some((o) => o.state === 'running')
+    const nextOps: Record<string, AppOperationProgress> = {}
+    for (const op of ops) {
+      if (op.state === 'running') {
+        nextOps[op.app_id] = op
+      }
+    }
+    opProgressByApp.value = nextOps
+    const stillRunning = Object.keys(nextOps).length > 0
+    if (prevRunning && !stillRunning) {
+      await loadAll(true)
+    }
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+watch(
+  () => Object.values(opProgressByApp.value).some((o) => o.state === 'running'),
+  (hasRunning) => {
+    if (hasRunning && activeOpsPollTimer === null) {
+      activeOpsPollTimer = window.setInterval(() => {
+        void pollRunningAppOperations()
+      }, 1200)
+    } else if (!hasRunning && activeOpsPollTimer !== null) {
+      window.clearInterval(activeOpsPollTimer)
+      activeOpsPollTimer = null
+    }
+  },
+  { immediate: true },
+)
 
 onMounted(() => {
   void loadAll()
@@ -2129,6 +2421,9 @@ onMounted(() => {
       opProgressByApp.value = { ...opProgressByApp.value, [op.app_id]: op }
       if (repairingAppId.value === op.app_id && op.state === 'running') {
         busyLabel.value = `Repairing application (${op.percent}%) — ${op.message}`
+      }
+      if (op.state !== 'running') {
+        void loadAll(true)
       }
     }
   })
@@ -2143,6 +2438,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', closeMenusOnOutsideClick)
   if (unsubAppsProgress) unsubAppsProgress()
   if (unsubAppsChanged) unsubAppsChanged()
+  if (activeOpsPollTimer !== null) {
+    window.clearInterval(activeOpsPollTimer)
+    activeOpsPollTimer = null
+  }
 })
 </script>
 
@@ -2297,11 +2596,51 @@ onBeforeUnmount(() => {
             {{ imagesOverview.reclaimable_count }}
           </span>
         </button>
+
+        <button
+          v-if="isAdmin"
+          type="button"
+          class="w-full flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition cursor-pointer"
+          :class="activeTab === 'garbage' && !detailAppId ? 'bg-[#0077e6]/12 text-[#0077e6] font-semibold' : 'hover:bg-black/5'"
+          @click="navigateTo('garbage', null)"
+        >
+          <span class="flex items-center gap-2.5">
+            <HardDrive class="h-4 w-4 shrink-0" />
+            <span>Orphaned Data</span>
+          </span>
+          <span
+            v-if="garbageOverview.reclaimable_items_count > 0"
+            class="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+            title="Orphaned application directories on disk"
+          >
+            {{ garbageOverview.reclaimable_items_count }}
+          </span>
+        </button>
       </aside>
 
       <!-- Right Content Area -->
       <main class="flex-1 overflow-y-auto p-5 space-y-5">
         <InlineErrorAlert :message="errorMsg" />
+
+        <div
+          v-if="isAdmin && activeTab !== 'garbage' && !detailAppId && garbageOverview.reclaimable_items_count > 0"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs"
+        >
+          <div class="flex items-center gap-2.5 text-amber-700 dark:text-amber-300 min-w-0 flex-1">
+            <AlertTriangle class="h-4 w-4 shrink-0" />
+            <span>
+              <strong>{{ garbageOverview.orphan_apps_count }} uninstalled/stale app(s)</strong> left
+              <strong>{{ fmtBytes(garbageOverview.reclaimable_bytes) }}</strong> of orphaned data across {{ garbageOverview.reclaimable_items_count }} path(s) on disk.
+            </span>
+          </div>
+          <button
+            type="button"
+            class="rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-600 cursor-pointer"
+            @click="navigateTo('garbage', null)"
+          >
+            Review &amp; Clean
+          </button>
+        </div>
 
         <!-- Docker Engine starting status banner (when @puq-docker is already configured) -->
         <div
@@ -2371,8 +2710,23 @@ onBeforeUnmount(() => {
                 <h2 class="text-xl font-bold tracking-tight">
                   {{ detailInstalled?.name || detailCatalog?.name }}
                 </h2>
-                <div class="text-xs font-medium">
-                  <span v-if="installingAppId === detailAppId" class="text-[#0077e6]">Installing...</span>
+                <div class="text-xs font-medium space-y-1.5">
+                  <template v-if="activeAppOp(detailAppId)">
+                    <div class="flex items-center gap-2" :class="appOpTextClass(activeAppOp(detailAppId)!)">
+                      <PuqLoader variant="spinner" class="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {{ appOpStatusLabel(activeAppOp(detailAppId)!) }} ({{ activeAppOp(detailAppId)!.percent }}%)
+                        <template v-if="activeAppOp(detailAppId)!.message"> &mdash; {{ activeAppOp(detailAppId)!.message }}</template>
+                      </span>
+                    </div>
+                    <div class="h-1.5 w-64 max-w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                      <div
+                        class="h-full transition-all duration-300"
+                        :class="appOpBarClass(activeAppOp(detailAppId)!)"
+                        :style="{ width: `${Math.max(8, activeAppOp(detailAppId)!.percent)}%` }"
+                      />
+                    </div>
+                  </template>
                   <span v-else-if="detailInstalled?.storage_broken" class="text-rose-500 font-semibold">
                     {{ detailInstalled.storage_read_only ? 'Storage Read-Only' : 'Storage Broken' }}{{ detailInstalled.storage_error ? ` — ${detailInstalled.storage_error}` : '' }}
                   </span>
@@ -2387,7 +2741,29 @@ onBeforeUnmount(() => {
 
                 <!-- Action Split Button + Dropdown (ref-196) -->
                 <div class="relative inline-flex items-center pt-1" @click.stop>
-                  <template v-if="detailInstalled">
+                  <template v-if="activeAppOp(detailAppId)">
+                    <button
+                      type="button"
+                      disabled
+                      class="inline-flex items-center gap-1.5 rounded-full border px-4 py-1 text-xs font-medium opacity-75 cursor-not-allowed"
+                      :class="appOpTextClass(activeAppOp(detailAppId)!)"
+                      style="border-color: var(--puq-border-strong);"
+                    >
+                      <PuqLoader variant="spinner" class="h-3.5 w-3.5" />
+                      <span>{{ appOpStatusLabel(activeAppOp(detailAppId)!) }}...</span>
+                    </button>
+                    <button
+                      v-if="activeAppOp(detailAppId)!.can_cancel && isAdmin"
+                      type="button"
+                      :disabled="cancellingAppIds.includes(detailAppId!)"
+                      class="ml-1.5 rounded-full border px-4 py-1 text-xs font-medium hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+                      style="border-color: var(--puq-border-strong);"
+                      @click="cancelAppOperation(detailAppId!)"
+                    >
+                      {{ cancellingAppIds.includes(detailAppId!) ? 'Cancelling...' : 'Cancel' }}
+                    </button>
+                  </template>
+                  <template v-else-if="detailInstalled">
                     <button
                       v-if="detailInstalled.status === 'running' && primaryWindow(detailInstalled)"
                       type="button"
@@ -3005,13 +3381,41 @@ onBeforeUnmount(() => {
           <section class="space-y-2.5">
             <h3 class="text-xs font-medium" style="color: var(--puq-text-muted);">Installed</h3>
             <div
-              v-if="filteredInstalled.length === 0"
+              v-if="filteredInstalled.length === 0 && installingPlaceholderApps.length === 0"
               class="rounded-xl border p-8 text-center text-xs"
               style="border-color: var(--puq-border); color: var(--puq-text-muted);"
             >
               No PUQ Apps installed yet. Open <button type="button" class="text-[#0077e6] hover:underline cursor-pointer" @click="navigateTo('all', null)">All Packages</button> to install an application.
             </div>
             <div v-else class="grid border-t border-l rounded-xl overflow-hidden" style="grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); border-color: var(--puq-border);">
+              <div
+                v-for="item in installingPlaceholderApps"
+                :key="`inst-${item.id}`"
+                class="flex items-start gap-3.5 border-r border-b p-4 hover:bg-[#0077e6]/[0.04] transition cursor-pointer"
+                style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
+                @click="navigateTo('installed', item.id)"
+              >
+                <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border overflow-hidden" style="border-color: var(--puq-border);">
+                  <img v-if="item.has_icon" :src="item.icon_url" :alt="item.name" class="h-10 w-10 object-contain" />
+                  <Box v-else class="h-6 w-6 text-[#0077e6]" />
+                </div>
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="font-semibold text-xs leading-snug line-clamp-2 break-words">{{ item.name }}</div>
+                  <div class="space-y-1 pt-0.5">
+                    <div class="flex items-center justify-between gap-2 text-[10px] font-medium text-[#0077e6]">
+                      <span class="inline-flex items-center gap-1 truncate">
+                        <PuqLoader variant="spinner" class="h-3 w-3 shrink-0" />
+                        <span class="truncate">{{ appOpStatusLabel(item.op) }}</span>
+                      </span>
+                      <span class="font-mono shrink-0">{{ item.op.percent }}%</span>
+                    </div>
+                    <div class="text-[10px] truncate" style="color: var(--puq-text-muted);">{{ item.op.message }}</div>
+                    <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                      <div class="h-full bg-[#0077e6] transition-all duration-300" :style="{ width: `${Math.max(8, item.op.percent)}%` }" />
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div
                 v-for="app in filteredInstalled"
                 :key="app.id"
@@ -3035,13 +3439,17 @@ onBeforeUnmount(() => {
                       {{ getRepoBadge(app.source_type, app.source).label }}
                     </span>
                   </div>
-                  <div v-if="opProgressByApp[app.id]?.state === 'running'" class="space-y-1 pt-0.5">
-                    <div class="flex items-center justify-between gap-2 text-[10px] font-medium text-[#0077e6]">
-                      <span class="truncate">{{ opProgressByApp[app.id].message || opProgressByApp[app.id].operation }}</span>
-                      <span class="font-mono shrink-0">{{ opProgressByApp[app.id].percent }}%</span>
+                  <div v-if="activeAppOp(app.id)" class="space-y-1 pt-0.5">
+                    <div class="flex items-center justify-between gap-2 text-[10px] font-medium" :class="appOpTextClass(activeAppOp(app.id)!)">
+                      <span class="inline-flex items-center gap-1 truncate">
+                        <PuqLoader variant="spinner" class="h-3 w-3 shrink-0" />
+                        <span class="truncate">{{ appOpStatusLabel(activeAppOp(app.id)!) }}</span>
+                      </span>
+                      <span class="font-mono shrink-0">{{ activeAppOp(app.id)!.percent }}%</span>
                     </div>
+                    <div class="text-[10px] truncate" style="color: var(--puq-text-muted);">{{ activeAppOp(app.id)!.message }}</div>
                     <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
-                      <div class="h-full bg-[#0077e6] transition-all duration-300" :style="{ width: `${Math.max(8, opProgressByApp[app.id].percent)}%` }" />
+                      <div class="h-full transition-all duration-300" :class="appOpBarClass(activeAppOp(app.id)!)" :style="{ width: `${Math.max(8, activeAppOp(app.id)!.percent)}%` }" />
                     </div>
                   </div>
                   <div v-else class="flex flex-wrap items-center gap-1.5">
@@ -3300,6 +3708,161 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
+        <!-- ORPHANED APPLICATION DATA & STORAGE FOOTPRINT -->
+        <template v-else-if="activeTab === 'garbage' && isAdmin">
+          <div class="space-y-4 max-w-6xl">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-base font-bold">Orphaned Application Data &amp; Storage Footprint</h2>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">
+                  Monitors every application slot, snapshot, and configured path so leftover data from uninstalled or third-party apps can be safely reclaimed.
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-black/5 cursor-pointer"
+                  style="border-color: var(--puq-border-strong);"
+                  @click="loadGarbage"
+                >
+                  <PuqLoader v-if="garbageLoading" variant="spinner" class="h-3.5 w-3.5" />
+                  <RefreshCw v-else class="h-3.5 w-3.5" />
+                  Scan Volumes
+                </button>
+                <button
+                  type="button"
+                  :disabled="garbageOverview.reclaimable_items_count === 0 || isBusy('clean-garbage')"
+                  class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-45 cursor-pointer"
+                  @click="garbageConfirmModal = { title: 'Clean All Orphaned App Data', label: `all ${garbageOverview.reclaimable_items_count} orphaned directory/snapshot item(s) (${fmtBytes(garbageOverview.reclaimable_bytes)})`, all: true }"
+                >
+                  <PuqLoader v-if="isBusy('clean-garbage')" variant="spinner" class="h-3.5 w-3.5" />
+                  <Trash2 v-else class="h-3.5 w-3.5" />
+                  Clean All Orphaned Data ({{ garbageOverview.reclaimable_items_count }})
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="rounded-xl border p-3.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Orphaned Applications</div>
+                <div class="text-lg font-bold">{{ garbageOverview.orphan_apps_count }}</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">{{ garbageOverview.reclaimable_items_count }} reclaimable path(s)</div>
+              </div>
+              <div class="rounded-xl border p-3.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Reclaimable Space</div>
+                <div class="text-lg font-bold text-amber-600">{{ fmtBytes(garbageOverview.reclaimable_bytes) }}</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Shared folders (@shares/@homes) protected</div>
+              </div>
+              <div class="rounded-xl border p-3.5" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Monitored Apps in Ledger</div>
+                <div class="text-lg font-bold text-emerald-600">{{ garbageOverview.tracked_apps_count }}</div>
+                <div class="text-[11px]" style="color: var(--puq-text-muted);">Persistent footprint tracking active</div>
+              </div>
+            </div>
+
+            <div
+              v-if="garbageOverview.groups.length === 0"
+              class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-6 text-center text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              No orphaned application directories or leftover snapshots detected across mounted volumes.
+            </div>
+
+            <div v-else class="space-y-3">
+              <div
+                v-for="grp in garbageOverview.groups"
+                :key="grp.app_id"
+                class="rounded-xl border overflow-hidden"
+                style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b" style="border-color: var(--puq-border); background-color: var(--puq-bg-muted);">
+                  <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    <strong class="text-xs">{{ grp.app_name }}</strong>
+                    <span class="rounded px-1.5 py-0.5 text-[10px] font-mono bg-slate-500/15">{{ grp.app_id }}</span>
+                    <span v-if="grp.last_version" class="rounded px-1.5 py-0.5 text-[10px] bg-slate-500/15">v{{ grp.last_version }}</span>
+                    <span
+                      class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      :class="grp.app_installed ? 'bg-sky-500/15 text-sky-600' : 'bg-amber-500/15 text-amber-600'"
+                    >
+                      {{ grp.app_installed ? 'Installed — Stale Data' : 'Uninstalled' }}
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-2 text-xs">
+                    <span v-if="grp.reclaimable_count > 0" class="font-mono font-semibold text-amber-600">{{ fmtBytes(grp.reclaimable_bytes) }}</span>
+                    <button
+                      v-if="grp.reclaimable_count > 0"
+                      type="button"
+                      :disabled="isBusy('clean-garbage')"
+                      class="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-45 cursor-pointer"
+                      @click="garbageConfirmModal = { title: `Clean ${grp.app_name}`, label: `all ${grp.reclaimable_count} orphaned path(s) for ${grp.app_name} (${fmtBytes(grp.reclaimable_bytes)})`, appIds: [grp.app_id] }"
+                    >
+                      <Trash2 class="h-3 w-3" /> Clean App Data
+                    </button>
+                  </div>
+                </div>
+
+                <div class="divide-y" style="border-color: var(--puq-border);">
+                  <div v-for="item in grp.items" :key="item.id" class="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-medium">{{ item.label }}</span>
+                        <span class="rounded px-1.5 py-0.5 text-[10px] bg-slate-500/15">{{ item.kind }}</span>
+                        <span v-if="item.subvolume_count > 0" class="rounded px-1.5 py-0.5 text-[10px] bg-[#0077e6]/15 text-[#0077e6]">{{ item.subvolume_count }} Btrfs subvol(s)</span>
+                        <span v-if="!item.deletable" class="rounded px-1.5 py-0.5 text-[10px] bg-emerald-500/15 text-emerald-600">Protected Reference</span>
+                      </div>
+                      <div class="text-[11px] font-mono truncate" style="color: var(--puq-text-muted);" :title="item.host_path">
+                        {{ item.host_path }}
+                        <span v-if="item.volume_name || item.volume_id" class="font-sans"> · {{ item.volume_name || item.volume_id }}</span>
+                      </div>
+                      <div v-if="item.protected_note" class="text-[11px] text-emerald-600">{{ item.protected_note }}</div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <span v-if="item.deletable" class="font-mono font-semibold">{{ fmtBytes(item.size_bytes) }}</span>
+                      <button
+                        v-if="item.deletable"
+                        type="button"
+                        :disabled="isBusy('clean-garbage')"
+                        class="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
+                        style="border-color: var(--puq-border-strong);"
+                        @click="garbageConfirmModal = { title: 'Delete Orphaned Path', label: `${item.host_path} (${fmtBytes(item.size_bytes)})`, itemIds: [item.id] }"
+                      >
+                        <Trash2 class="h-3 w-3" /> Delete
+                      </button>
+                      <button
+                        v-else
+                        type="button"
+                        :disabled="isBusy('dismiss-garbage')"
+                        class="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-black/5 cursor-pointer disabled:opacity-45"
+                        style="border-color: var(--puq-border-strong);"
+                        @click="dismissGarbageRefs([item.id], [])"
+                      >
+                        Dismiss Notice
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="garbageConfirmModal" class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-[1px] p-4" @click.self="garbageConfirmModal = null">
+            <div class="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong); color: var(--puq-text);">
+              <header class="puq-wizard-header flex items-center justify-between px-5 py-3.5">
+                <h3 class="text-sm font-semibold">{{ garbageConfirmModal.title }}</h3>
+                <button type="button" class="text-white/80 hover:text-white cursor-pointer" @click="garbageConfirmModal = null"><X class="h-4 w-4" /></button>
+              </header>
+              <div class="p-5 space-y-4 text-xs">
+                <p style="color: var(--puq-text-muted);">
+                  Permanently delete <strong>{{ garbageConfirmModal.label }}</strong> (including any nested read-only Btrfs subvolumes)? This cannot be undone.
+                </p>
+                <div class="flex justify-end gap-2">
+                  <button type="button" class="rounded-lg border px-3 py-1.5 font-semibold cursor-pointer" style="border-color: var(--puq-border-strong);" @click="garbageConfirmModal = null">Cancel</button>
+                  <button type="button" class="rounded-lg bg-rose-600 px-4 py-1.5 font-semibold text-white hover:bg-rose-700 cursor-pointer" @click="confirmCleanGarbage">Delete Permanently</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+
         <!-- ALL PACKAGES / BETA / COMMUNITY VIEWS (ref-190, ref-191) -->
         <template v-else>
           <div class="flex flex-wrap items-center gap-2.5">
@@ -3363,7 +3926,32 @@ onBeforeUnmount(() => {
                     </span>
                   </div>
                   <div>
-                    <template v-if="pkg.installed">
+                    <template v-if="activeAppOp(pkg.id)">
+                      <div class="space-y-1">
+                        <div class="flex items-center justify-between gap-2 text-[10px] font-medium" :class="appOpTextClass(activeAppOp(pkg.id)!)">
+                          <span class="inline-flex items-center gap-1 truncate">
+                            <PuqLoader variant="spinner" class="h-3 w-3 shrink-0" />
+                            <span class="truncate">{{ appOpStatusLabel(activeAppOp(pkg.id)!) }}</span>
+                          </span>
+                          <span class="font-mono shrink-0">{{ activeAppOp(pkg.id)!.percent }}%</span>
+                        </div>
+                        <div class="text-[10px] truncate" style="color: var(--puq-text-muted);">{{ activeAppOp(pkg.id)!.message }}</div>
+                        <div class="h-1.5 w-full rounded-full overflow-hidden" style="background-color: var(--puq-bg-muted);">
+                          <div class="h-full transition-all duration-300" :class="appOpBarClass(activeAppOp(pkg.id)!)" :style="{ width: `${Math.max(8, activeAppOp(pkg.id)!.percent)}%` }" />
+                        </div>
+                        <button
+                          v-if="activeAppOp(pkg.id)!.can_cancel && isAdmin"
+                          type="button"
+                          :disabled="cancellingAppIds.includes(pkg.id)"
+                          class="rounded-full border px-2.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-50 cursor-pointer"
+                          style="border-color: var(--puq-border-strong);"
+                          @click.stop="cancelAppOperation(pkg.id)"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </template>
+                    <template v-else-if="pkg.installed">
                       <button
                         v-if="pkg.update_available && isAdmin"
                         type="button"
@@ -3431,11 +4019,15 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- MANUAL INSTALL / CONFIRM SETTINGS WIZARD (ref-192, ref-199, ref-200) -->
-    <div v-if="wizardOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="relative w-full max-w-lg rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+    <div
+      v-if="wizardOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 sm:p-6"
+      @click.self="wizardStep !== 'installing' && (wizardOpen = false)"
+    >
+      <div class="relative flex w-full max-w-lg max-h-[85vh] flex-col rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <!-- Blue Wizard Header -->
-        <div class="bg-[#0077e6] px-5 py-4 text-white">
-          <div class="flex items-center justify-between text-[11px] opacity-90 mb-2">
+        <div class="shrink-0 bg-[#0077e6] px-5 py-3.5 text-white">
+          <div class="flex items-center justify-between text-[11px] opacity-90 mb-1.5">
             <span>{{ wizardSourceKind === 'manual' ? 'Manual Install' : `${wizardManifest?.name || 'Application'} - Install` }}</span>
             <button type="button" class="rounded p-0.5 hover:bg-white/20 cursor-pointer" :disabled="wizardStep === 'installing'" @click="wizardOpen = false">
               <X class="h-4 w-4" />
@@ -3447,38 +4039,40 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Step 1: Upload a package (ref-192) -->
-        <div v-if="wizardStep === 'upload'" class="p-6 space-y-5">
-          <InlineErrorAlert :message="wizardError" />
-          <div class="space-y-3">
-            <div>Please select a file.</div>
-            <div class="flex items-center gap-3">
-              <span class="w-14 shrink-0" style="color: var(--puq-text-muted);">File:</span>
-              <input
-                :value="wizardFile?.name || ''"
-                type="text"
-                readonly
-                placeholder="Choose a .puqapp package..."
-                class="flex-1 rounded border bg-transparent px-2.5 py-1.5 text-xs"
-                style="border-color: var(--puq-border-strong);"
-              />
-              <input
-                ref="wizardFileInput"
-                type="file"
-                accept=".puqapp,.tar.gz,.tgz"
-                class="hidden"
-                @change="(e) => wizardFile = (e.target as HTMLInputElement).files?.[0] || null"
-              />
-              <button
-                type="button"
-                class="rounded border px-3 py-1.5 text-xs font-medium hover:bg-black/5 cursor-pointer"
-                style="border-color: var(--puq-border-strong);"
-                @click="wizardFileInput?.click()"
-              >
-                Browse
-              </button>
+        <div v-if="wizardStep === 'upload'" class="flex flex-1 min-h-0 flex-col">
+          <div class="flex-1 min-h-0 overflow-y-auto p-6 space-y-5">
+            <InlineErrorAlert :message="wizardError" />
+            <div class="space-y-3">
+              <div>Please select a file.</div>
+              <div class="flex items-center gap-3">
+                <span class="w-14 shrink-0" style="color: var(--puq-text-muted);">File:</span>
+                <input
+                  :value="wizardFile?.name || ''"
+                  type="text"
+                  readonly
+                  placeholder="Choose a .puqapp package..."
+                  class="flex-1 rounded border bg-transparent px-2.5 py-1.5 text-xs"
+                  style="border-color: var(--puq-border-strong);"
+                />
+                <input
+                  ref="wizardFileInput"
+                  type="file"
+                  accept=".puqapp,.tar.gz,.tgz"
+                  class="hidden"
+                  @change="(e) => wizardFile = (e.target as HTMLInputElement).files?.[0] || null"
+                />
+                <button
+                  type="button"
+                  class="rounded border px-3 py-1.5 text-xs font-medium hover:bg-black/5 cursor-pointer"
+                  style="border-color: var(--puq-border-strong);"
+                  @click="wizardFileInput?.click()"
+                >
+                  Browse
+                </button>
+              </div>
             </div>
           </div>
-          <div class="flex justify-end gap-2 pt-4">
+          <div class="shrink-0 flex justify-end gap-2 border-t px-6 py-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
             <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="wizardOpen = false">Cancel</button>
             <button
               type="button"
@@ -3493,77 +4087,79 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Step 3: Live Installation Progress -->
-        <div v-else-if="wizardStep === 'installing'" class="p-6 space-y-4">
-          <div class="flex items-center justify-between gap-3">
-            <div class="flex items-center gap-3 min-w-0">
-              <PuqLoader variant="wave" class="h-8 w-8" />
-              <div class="min-w-0">
-                <div class="font-semibold text-sm truncate">{{ wizardManifest?.name }}</div>
-                <div class="text-[11px]" style="color: var(--puq-text-muted);">
-                  Version {{ wizardManifest?.version }} &middot; {{ wizardManifest?.developer }}
+        <div v-else-if="wizardStep === 'installing'" class="flex flex-1 min-h-0 flex-col">
+          <div class="flex-1 min-h-0 overflow-y-auto p-6 space-y-4">
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0">
+                <PuqLoader variant="wave" class="h-8 w-8" />
+                <div class="min-w-0">
+                  <div class="font-semibold text-sm truncate">{{ wizardManifest?.name }}</div>
+                  <div class="text-[11px]" style="color: var(--puq-text-muted);">
+                    Version {{ wizardManifest?.version }} &middot; {{ wizardManifest?.developer }}
+                  </div>
                 </div>
               </div>
+              <span class="shrink-0 rounded-full bg-[#0077e6]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#0077e6]">
+                {{ activeInstallProgress?.percent ?? 5 }}%
+              </span>
             </div>
-            <span class="shrink-0 rounded-full bg-[#0077e6]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#0077e6]">
-              {{ activeInstallProgress?.percent ?? 5 }}%
-            </span>
-          </div>
 
-          <div class="space-y-1.5">
-            <div class="h-2.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+            <div class="space-y-1.5">
+              <div class="h-2.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                <div
+                  class="h-full rounded-full bg-[#0077e6] transition-all duration-300"
+                  :style="{ width: `${Math.max(4, activeInstallProgress?.percent ?? 5)}%` }"
+                />
+              </div>
+              <div class="flex items-center justify-between gap-2 text-[11px]" style="color: var(--puq-text-muted);">
+                <span class="truncate">{{ activeInstallProgress?.message || 'Preparing installation...' }}</span>
+                <span class="shrink-0 font-mono">
+                  Step {{ activeInstallProgress?.step_index ?? 1 }}/{{ activeInstallProgress?.step_total ?? 6 }}
+                </span>
+              </div>
               <div
-                class="h-full rounded-full bg-[#0077e6] transition-all duration-300"
-                :style="{ width: `${Math.max(4, activeInstallProgress?.percent ?? 5)}%` }"
-              />
+                v-if="activeInstallProgress?.total_bytes && activeInstallProgress.total_bytes > 0"
+                class="flex items-center justify-between text-[11px] font-mono text-[#0077e6]"
+              >
+                <span class="truncate">{{ activeInstallProgress.current_image || 'Image data' }}</span>
+                <span class="shrink-0">
+                  {{ formatProgressBytes(activeInstallProgress.downloaded_bytes) }} / {{ formatProgressBytes(activeInstallProgress.total_bytes) }}
+                </span>
+              </div>
             </div>
-            <div class="flex items-center justify-between gap-2 text-[11px]" style="color: var(--puq-text-muted);">
-              <span class="truncate">{{ activeInstallProgress?.message || 'Preparing installation...' }}</span>
-              <span class="shrink-0 font-mono">
-                Step {{ activeInstallProgress?.step_index ?? 1 }}/{{ activeInstallProgress?.step_total ?? 6 }}
-              </span>
+
+            <div class="rounded-lg border p-3 space-y-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+              <div
+                v-for="st in installStages"
+                :key="st.key"
+                class="flex items-center gap-2 text-[11px]"
+                :style="{
+                  color:
+                    (activeInstallProgress?.step_index ?? 1) >= st.step
+                      ? 'var(--puq-text)'
+                      : 'var(--puq-text-muted)',
+                }"
+              >
+                <CheckCircle2
+                  v-if="(activeInstallProgress?.step_index ?? 1) > st.step || activeInstallProgress?.state === 'completed'"
+                  class="h-3.5 w-3.5 shrink-0 text-emerald-500"
+                />
+                <PuqLoader
+                  v-else-if="(activeInstallProgress?.step_index ?? 1) === st.step"
+                  variant="spinner"
+                  class="h-4 w-4"
+                />
+                <span v-else class="inline-block h-3.5 w-3.5 shrink-0 rounded-full border" style="border-color: var(--puq-border-strong);" />
+                <span :class="(activeInstallProgress?.step_index ?? 1) === st.step ? 'font-semibold' : ''">{{ st.label }}</span>
+              </div>
             </div>
-            <div
-              v-if="activeInstallProgress?.total_bytes && activeInstallProgress.total_bytes > 0"
-              class="flex items-center justify-between text-[11px] font-mono text-[#0077e6]"
-            >
-              <span class="truncate">{{ activeInstallProgress.current_image || 'Image data' }}</span>
-              <span class="shrink-0">
-                {{ formatProgressBytes(activeInstallProgress.downloaded_bytes) }} / {{ formatProgressBytes(activeInstallProgress.total_bytes) }}
-              </span>
+
+            <div class="text-[11px]" style="color: var(--puq-text-muted);">
+              Docker image download and container startup may take a few moments. Please keep this window open until installation finishes.
             </div>
           </div>
 
-          <div class="rounded-lg border p-3 space-y-2" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
-            <div
-              v-for="st in installStages"
-              :key="st.key"
-              class="flex items-center gap-2 text-[11px]"
-              :style="{
-                color:
-                  (activeInstallProgress?.step_index ?? 1) >= st.step
-                    ? 'var(--puq-text)'
-                    : 'var(--puq-text-muted)',
-              }"
-            >
-              <CheckCircle2
-                v-if="(activeInstallProgress?.step_index ?? 1) > st.step || activeInstallProgress?.state === 'completed'"
-                class="h-3.5 w-3.5 shrink-0 text-emerald-500"
-              />
-              <PuqLoader
-                v-else-if="(activeInstallProgress?.step_index ?? 1) === st.step"
-                variant="spinner"
-                class="h-4 w-4"
-              />
-              <span v-else class="inline-block h-3.5 w-3.5 shrink-0 rounded-full border" style="border-color: var(--puq-border-strong);" />
-              <span :class="(activeInstallProgress?.step_index ?? 1) === st.step ? 'font-semibold' : ''">{{ st.label }}</span>
-            </div>
-          </div>
-
-          <div class="text-[11px]" style="color: var(--puq-text-muted);">
-            Docker image download and container startup may take a few moments. Please keep this window open until installation finishes.
-          </div>
-
-          <div class="flex justify-end pt-1">
+          <div class="shrink-0 flex justify-end border-t px-6 py-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
             <button
               type="button"
               :disabled="!installingAppId || cancellingAppIds.includes(installingAppId)"
@@ -3577,7 +4173,8 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Step 2: Confirm settings (ref-199, ref-200) -->
-        <div v-else class="relative p-6 space-y-4">
+        <div v-else class="flex flex-1 min-h-0 flex-col">
+          <div class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
 
           <InlineErrorAlert :message="wizardError" />
           <div
@@ -3737,15 +4334,17 @@ onBeforeUnmount(() => {
               style="border-color: var(--puq-border-strong);"
             />
           </div>
+          </div>
 
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input v-model="wizardRunAfter" type="checkbox" class="accent-[#0077e6]" />
-            <span>Run after installation</span>
-          </label>
-
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="wizardOpen = false">Cancel</button>
-            <button type="button" class="rounded-full bg-[#0077e6] px-6 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="submitInstallWizard">Done</button>
+          <div class="shrink-0 flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3" style="border-color: var(--puq-border); background-color: var(--puq-bg-panel);">
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input v-model="wizardRunAfter" type="checkbox" class="accent-[#0077e6]" />
+              <span>Run after installation</span>
+            </label>
+            <div class="flex items-center gap-2">
+              <button type="button" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer" style="border-color: var(--puq-border-strong);" @click="wizardOpen = false">Cancel</button>
+              <button type="button" class="rounded-full bg-[#0077e6] px-6 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer" @click="submitInstallWizard">Done</button>
+            </div>
           </div>
         </div>
       </div>
@@ -3753,8 +4352,8 @@ onBeforeUnmount(() => {
 
     <!-- SETTINGS MODAL (3 Tabs: ref-192b, ref-193, ref-194) -->
     <div v-if="showSettingsModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
-        <div class="flex items-center justify-between px-5 pt-4 pb-2">
+      <div class="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border shadow-2xl overflow-hidden text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+        <div class="shrink-0 flex items-center justify-between px-5 pt-4 pb-2">
           <h3 class="text-sm font-semibold">Settings</h3>
           <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="showSettingsModal = false">
             <X class="h-4 w-4" />
@@ -3762,7 +4361,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Tabs -->
-        <div class="flex items-center gap-5 border-b px-5" style="border-color: var(--puq-border);">
+        <div class="shrink-0 flex items-center gap-5 border-b px-5" style="border-color: var(--puq-border);">
           <button
             type="button"
             class="pb-2 text-xs font-medium border-b-2 transition cursor-pointer"
@@ -3797,7 +4396,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="p-5 min-h-[300px] space-y-5">
+        <div class="flex-1 min-h-0 overflow-y-auto p-5 space-y-5">
           <InlineErrorAlert :message="settingsError" />
 
           <!-- Tab 1: General (ref-192b) -->
@@ -4156,7 +4755,7 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <div class="flex justify-end gap-2 border-t px-5 py-3" style="border-color: var(--puq-border);">
+        <div class="shrink-0 flex justify-end gap-2 border-t px-5 py-3" style="border-color: var(--puq-border);">
           <button type="button" :disabled="isBusy('save-settings')" class="rounded-full border px-4 py-1.5 text-xs cursor-pointer disabled:opacity-50" style="border-color: var(--puq-border-strong);" @click="showSettingsModal = false">Cancel</button>
           <button type="button" :disabled="isBusy('save-settings')" class="inline-flex items-center gap-1.5 rounded-full bg-[#0077e6] px-5 py-1.5 text-xs font-semibold text-white hover:bg-[#0066cc] cursor-pointer disabled:opacity-60" @click="saveSettingsDialog">
             <PuqLoader v-if="isBusy('save-settings')" variant="spinner" class="h-3.5 w-3.5" />
@@ -4190,7 +4789,7 @@ onBeforeUnmount(() => {
 
     <!-- GPU Passthrough Configuration Modal -->
     <div v-if="gpusModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between">
           <div class="text-sm font-semibold">GPU Acceleration — {{ gpusModalApp.name }}</div>
           <button type="button" class="cursor-pointer opacity-70 hover:opacity-100" @click="gpusModalApp = null">✕</button>
@@ -4265,7 +4864,7 @@ onBeforeUnmount(() => {
 
     <!-- Hardware & Seat Broker Modal (TASK-084) -->
     <div v-if="hardwareModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between">
           <div class="text-sm font-semibold">Hardware &amp; Seat Broker — {{ hardwareModalApp.name }}</div>
           <button type="button" class="cursor-pointer opacity-70 hover:opacity-100" @click="hardwareModalApp = null">✕</button>
@@ -4336,7 +4935,7 @@ onBeforeUnmount(() => {
 
     <!-- Move Storage Slot Modal (TASK-084) -->
     <div v-if="moveStorageModalApp" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between">
           <div class="text-sm font-semibold">Move Storage Slot — {{ moveStorageModalApp.name }}</div>
           <button type="button" class="cursor-pointer opacity-70 hover:opacity-100" @click="moveStorageModalApp = null">✕</button>
@@ -4371,7 +4970,7 @@ onBeforeUnmount(() => {
 
     <!-- Uninstall Modal -->
     <div v-if="uninstallTarget" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-md rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center gap-2 text-sm font-semibold text-rose-500">
           <ShieldAlert class="h-4 w-4" /> Uninstall {{ uninstallTarget.name }}
         </div>
@@ -4427,7 +5026,7 @@ onBeforeUnmount(() => {
 
     <!-- Update EULA Confirmation Modal -->
     <div v-if="updateEulaModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between font-semibold text-sm">
           <span>License Agreement &mdash; {{ updateEulaModal.appName }}</span>
           <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="updateEulaModal = null"><X class="h-4 w-4" /></button>
@@ -4456,7 +5055,7 @@ onBeforeUnmount(() => {
 
     <!-- License Viewer Modal -->
     <div v-if="licenseViewerModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-      <div class="w-full max-w-lg rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
+      <div class="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-xl border p-5 shadow-2xl space-y-4 text-xs" style="background-color: var(--puq-bg-window); border-color: var(--puq-border-strong);">
         <div class="flex items-center justify-between font-semibold text-sm">
           <span>{{ licenseViewerModal.appName }} v{{ licenseViewerModal.version }} &mdash; {{ licenseViewerModal.spdx }}</span>
           <button type="button" class="rounded p-1 hover:bg-black/5 cursor-pointer" @click="licenseViewerModal = null"><X class="h-4 w-4" /></button>

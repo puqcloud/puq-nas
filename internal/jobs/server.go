@@ -192,7 +192,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	statusFilter := r.URL.Query().Get("status")
 	zoneFilter := r.URL.Query().Get("zone")
-	items := s.queue.ListByZone(statusFilter, zoneFilter, vs.Username, vs.IsAdmin)
+	items := s.queue.ListByZoneForUser(statusFilter, zoneFilter, vs.Username, vs.UID, vs.IsAdmin)
 	svc.WriteJSON(w, http.StatusOK, map[string]any{
 		"jobs": items,
 	})
@@ -243,8 +243,8 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("job %q not found", id))
 		return
 	}
-	if !vs.IsAdmin && job.Owner != "" && !strings.EqualFold(job.Owner, vs.Username) {
-		writeErr(w, http.StatusForbidden, "insufficient permissions for job")
+	if !vs.IsAdmin && !JobBelongsToUser(job, vs.Username, vs.UID) {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("job %q not found", id))
 		return
 	}
 	svc.WriteJSON(w, http.StatusOK, job)
@@ -275,7 +275,7 @@ func (s *Server) handleClearFinished(w http.ResponseWriter, r *http.Request) {
 	if req.Zone == "" {
 		req.Zone = r.URL.Query().Get("zone")
 	}
-	cleared := s.queue.ClearFinished(req.Zone, vs.Username, vs.IsAdmin)
+	cleared := s.queue.ClearFinishedForUser(req.Zone, vs.Username, vs.UID, vs.IsAdmin)
 	svc.WriteJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
@@ -557,40 +557,44 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	existing, exists := s.queue.Get(id)
+	if !exists {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("%v: %s", ErrJobNotFound, id))
+		return
+	}
+	if !vs.IsAdmin && !JobBelongsToUser(existing, vs.Username, vs.UID) {
+		writeErr(w, http.StatusForbidden, "insufficient permissions for job")
+		return
+	}
 	job, err := s.queue.Cancel(id)
 	if err != nil {
 		if errors.Is(err, ErrJobNotFound) {
-			if mj, exists := s.queue.Get(id); exists {
-				if !vs.IsAdmin && mj.Owner != "" && !strings.EqualFold(mj.Owner, vs.Username) {
-					writeErr(w, http.StatusForbidden, "insufficient permissions for job")
-					return
-				}
-				sock := ""
-				cancelPath := ""
-				if mj.Zone == ZoneVMM || mj.Service == "vm" {
-					sock = "/run/puqnas/sockets/vm.sock"
-					cancelPath = "http://unix/api/v1/vms/operations/" + id + "/cancel"
-				} else if mj.Zone == ZoneContainers || mj.Service == "apps" {
-					sock = "/run/puqnas/sockets/apps.sock"
-					cancelPath = "http://unix/api/v1/docker/operations/" + id + "/cancel"
-				}
-				if sock != "" && cancelPath != "" {
-					req, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, cancelPath, nil)
-					if rerr == nil {
-						req.Header.Set("X-Puq-Auth-User", vs.Username)
-						req.Header.Set("X-Puq-Auth-Role", vs.Role)
-						if res, derr := svc.SharedUnixHTTPClient(sock, 5*time.Second).Do(req); derr == nil && res != nil {
-							_ = res.Body.Close()
-						}
+			mj := existing
+			sock := ""
+			cancelPath := ""
+			if mj.Zone == ZoneVMM || mj.Service == "vm" {
+				sock = "/run/puqnas/sockets/vm.sock"
+				cancelPath = "http://unix/api/v1/vms/operations/" + id + "/cancel"
+			} else if mj.Zone == ZoneContainers || mj.Service == "apps" {
+				sock = "/run/puqnas/sockets/apps.sock"
+				cancelPath = "http://unix/api/v1/docker/operations/" + id + "/cancel"
+			}
+			if sock != "" && cancelPath != "" {
+				req, rerr := http.NewRequestWithContext(r.Context(), http.MethodPost, cancelPath, nil)
+				if rerr == nil {
+					req.Header.Set("X-Puq-Auth-User", vs.Username)
+					req.Header.Set("X-Puq-Auth-Role", vs.Role)
+					if res, derr := svc.SharedUnixHTTPClient(sock, 5*time.Second).Do(req); derr == nil && res != nil {
+						_ = res.Body.Close()
 					}
 				}
-				mj.Status = StatusCancelled
-				mj.Phase = "Cancelled"
-				mj.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-				mj.UpdatedAt = mj.FinishedAt
-				svc.WriteJSON(w, http.StatusOK, s.queue.UpsertMirroredJob(mj))
-				return
 			}
+			mj.Status = StatusCancelled
+			mj.Phase = "Cancelled"
+			mj.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+			mj.UpdatedAt = mj.FinishedAt
+			svc.WriteJSON(w, http.StatusOK, s.queue.UpsertMirroredJob(mj))
+			return
 		}
 		switch {
 		case errors.Is(err, ErrJobNotFound):

@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -120,6 +121,13 @@ func BeginBtrfsRun(ctx context.Context, destRoot, jobID, runID, parentVersion st
 		if st, serr := os.Stat(parentPath); serr == nil && st.IsDir() {
 			if _, berr := sysexec.Run(ctx, 30*time.Second, "btrfs", "subvolume", "snapshot", parentPath, runPath); berr == nil {
 				return runPath, nil
+			}
+			// Fallback when parentPath is a plain directory rather than a Btrfs subvolume.
+			if merr := os.MkdirAll(runPath, 0o755); merr == nil {
+				if _, cerr := sysexec.Run(ctx, 5*time.Minute, "cp", "-a", "--reflink=auto", parentPath+"/.", runPath+"/"); cerr == nil {
+					return runPath, nil
+				}
+				_ = os.RemoveAll(runPath)
 			}
 		}
 	}
@@ -627,6 +635,110 @@ func StreamSnapshotSubpath(destRoot, jobID, versionTag, relSub string, w io.Writ
 	})
 }
 
+// StreamSnapshotSelection writes a tar stream containing one or more selected files or directories
+// from a finalized snapshot.
+func StreamSnapshotSelection(destRoot, jobID, versionTag, basePrefix string, relPaths []string, preserveRelative bool, w io.Writer) error {
+	if len(relPaths) == 0 {
+		return StreamSnapshotSubpath(destRoot, jobID, versionTag, basePrefix, w)
+	}
+	base, err := resolveBackupBaseDir(destRoot)
+	if err != nil {
+		return err
+	}
+	jSeg, err := validateSafeSegment(jobID)
+	if err != nil {
+		return err
+	}
+	vSeg, err := validateSafeSegment(versionTag)
+	if err != nil {
+		return err
+	}
+	snapRoot := filepath.Join(base, "jobs", jSeg, "versions", vSeg)
+	rootBase := snapRoot
+	cleanBase := strings.TrimPrefix(filepath.Clean("/"+basePrefix), "/")
+	if cleanBase != "" && cleanBase != "." {
+		rootBase, err = fsutil.ResolveUnderRoot(snapRoot, cleanBase)
+		if err != nil {
+			return err
+		}
+	}
+
+	tw := tar.NewWriter(w)
+	defer func() { _ = tw.Close() }()
+	seen := make(map[string]bool)
+
+	for _, rawRel := range relPaths {
+		cleanRel := strings.TrimPrefix(filepath.Clean("/"+rawRel), "/")
+		target := snapRoot
+		if cleanRel != "" && cleanRel != "." {
+			target, err = fsutil.ResolveUnderRoot(snapRoot, cleanRel)
+			if err != nil {
+				return err
+			}
+		}
+		if werr := filepath.Walk(target, func(p string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			var rel string
+			if preserveRelative {
+				var rerr error
+				rel, rerr = filepath.Rel(rootBase, p)
+				if rerr != nil {
+					return rerr
+				}
+				if rel == "." {
+					if !info.IsDir() {
+						rel = filepath.Base(target)
+					} else {
+						return nil
+					}
+				}
+			} else {
+				subRel, rerr := filepath.Rel(target, p)
+				if rerr != nil {
+					return rerr
+				}
+				if subRel == "." {
+					rel = filepath.Base(target)
+				} else {
+					rel = filepath.Join(filepath.Base(target), subRel)
+				}
+			}
+			tarName := filepath.ToSlash(rel)
+			if tarName == "" || tarName == "." || seen[tarName] {
+				return nil
+			}
+			seen[tarName] = true
+			link := ""
+			if info.Mode()&os.ModeSymlink != 0 {
+				link, _ = os.Readlink(p)
+			}
+			hdr, herr := tar.FileInfoHeader(info, link)
+			if herr != nil {
+				return herr
+			}
+			hdr.Name = tarName
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				f, err := os.Open(p)
+				if err != nil {
+					return err
+				}
+				_, cerr := io.Copy(tw, f)
+				_ = f.Close()
+				return cerr
+			}
+			return nil
+		}); werr != nil {
+			return werr
+		}
+	}
+	return nil
+}
+
 // VerifyBtrfsDestination runs btrfs scrub status / qemu-img check on VM images inside destRoot.
 func VerifyBtrfsDestination(ctx context.Context, destRoot string) (string, error) {
 	base, err := resolveBackupBaseDir(destRoot)
@@ -1056,7 +1168,11 @@ func sameFileMtime(local time.Time, sec, nsec int64) bool {
 	if nsec == 0 || local.Nanosecond() == 0 {
 		return true
 	}
-	return int64(local.Nanosecond()) == nsec
+	diff := int64(local.Nanosecond()) - nsec
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff < 1_000_000
 }
 
 func matchesExcludePattern(relSlash string, patterns []string) bool {
@@ -1174,28 +1290,127 @@ func PruneMissingInRun(destRoot, jobID, runID, subprefix string, keepPaths []str
 	return removed, nil
 }
 
+func adaptiveDeltaChunkSize(fileSize int64) int64 {
+	switch {
+	case fileSize > 64<<30:
+		return 8 << 20
+	case fileSize >= 8<<30:
+		return 4 << 20
+	default:
+		return defaultDeltaChunkSize
+	}
+}
+
 func hashFileChunksBase64(path string, chunkSize int64) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	buf := make([]byte, chunkSize)
-	var rawHashes []byte
-	for {
-		nr, rerr := io.ReadFull(f, buf)
-		if nr > 0 {
-			sum := sha256.Sum256(buf[:nr])
-			rawHashes = append(rawHashes, sum[:]...)
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	fileSize := st.Size()
+	if fileSize <= 0 || chunkSize <= 0 {
+		return "", nil
+	}
+	numChunks := int((fileSize + chunkSize - 1) / chunkSize)
+	rawHashes := make([]byte, numChunks*32)
+	if numChunks <= 2 {
+		buf := make([]byte, chunkSize)
+		for i := 0; i < numChunks; i++ {
+			off := int64(i) * chunkSize
+			want := int(min(chunkSize, fileSize-off))
+			nr, rerr := io.ReadFull(io.NewSectionReader(f, off, int64(want)), buf[:want])
+			if nr > 0 {
+				sum := sha256.Sum256(buf[:nr])
+				copy(rawHashes[i*32:(i+1)*32], sum[:])
+			}
+			if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+				return "", rerr
+			}
 		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-			break
-		}
-		if rerr != nil {
-			return "", rerr
-		}
+		return base64.StdEncoding.EncodeToString(rawHashes), nil
+	}
+
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if numChunks < workers {
+		workers = numChunks
+	}
+
+	jobs := make(chan int, workers*2)
+	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, chunkSize)
+			for idx := range jobs {
+				off := int64(idx) * chunkSize
+				want := int(min(chunkSize, fileSize-off))
+				nr, rerr := f.ReadAt(buf[:want], off)
+				if nr > 0 {
+					sum := sha256.Sum256(buf[:nr])
+					copy(rawHashes[idx*32:(idx+1)*32], sum[:])
+				}
+				if rerr != nil && !errors.Is(rerr, io.EOF) {
+					errOnce.Do(func() { firstErr = rerr })
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < numChunks; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return "", firstErr
 	}
 	return base64.StdEncoding.EncodeToString(rawHashes), nil
+}
+
+func migrateSingleVMRootToSubprefix(runRoot, subprefix, scopeRoot string) {
+	if subprefix == "" || !strings.HasPrefix(subprefix, "vmm-") {
+		return
+	}
+	if _, err := os.Stat(scopeRoot); err == nil {
+		return
+	}
+	vmJSONPath := filepath.Join(runRoot, "vm.json")
+	raw, err := os.ReadFile(vmJSONPath)
+	if err != nil {
+		return
+	}
+	var cfg struct {
+		UUID string `json:"uuid"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil || strings.TrimSpace(cfg.UUID) == "" {
+		return
+	}
+	if !strings.EqualFold(cfg.UUID, strings.TrimPrefix(subprefix, "vmm-")) {
+		return
+	}
+	if err := os.MkdirAll(scopeRoot, 0o755); err != nil {
+		return
+	}
+	for _, name := range []string{"vm.json", "disks", "snapshots", "tpm"} {
+		src := filepath.Join(runRoot, name)
+		if _, serr := os.Lstat(src); serr == nil {
+			_ = os.Rename(src, filepath.Join(scopeRoot, name))
+		}
+	}
 }
 
 // PlanBtrfsDelta compares source metadata entries against the .in-progress CoW snapshot
@@ -1205,11 +1420,15 @@ func PlanBtrfsDelta(ctx context.Context, req BtrfsDeltaPlanRequest) (BtrfsDeltaP
 	if err != nil {
 		return BtrfsDeltaPlanResponse{}, err
 	}
+	if req.Subprefix != "" {
+		if runRoot, rerr := resolveRunScope(req.DestRoot, req.JobID, req.RunID, ""); rerr == nil {
+			migrateSingleVMRootToSubprefix(runRoot, req.Subprefix, scopeRoot)
+		}
+	}
 	if err := os.MkdirAll(scopeRoot, 0o755); err != nil {
 		return BtrfsDeltaPlanResponse{}, err
 	}
 
-	const chunkSize int64 = defaultDeltaChunkSize
 	resp := BtrfsDeltaPlanResponse{
 		NeedFullFiles:  []string{},
 		NeedDeltaFiles: []DeltaFileRequest{},
@@ -1251,6 +1470,12 @@ func PlanBtrfsDelta(ctx context.Context, req BtrfsDeltaPlanRequest) (BtrfsDeltaP
 				resp.UnchangedFiles++
 				continue
 			}
+			chunkSize := adaptiveDeltaChunkSize(max(ent.Size, func() int64 {
+				if st != nil {
+					return st.Size()
+				}
+				return 0
+			}()))
 			if lerr == nil && st.Mode().IsRegular() && st.Size() >= chunkSize && ent.Size >= chunkSize {
 				if hb64, herr := hashFileChunksBase64(dstPath, chunkSize); herr == nil {
 					resp.NeedDeltaFiles = append(resp.NeedDeltaFiles, DeltaFileRequest{

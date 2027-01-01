@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,7 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/puqcloud/puq-nas/internal/fsutil"
 	"github.com/puqcloud/puq-nas/internal/jobs"
+	"github.com/puqcloud/puq-nas/internal/runtime"
 )
 
 // AppSDKTask represents an app-reported background task mirrored to jobs.ZoneApps.
@@ -29,6 +33,7 @@ type AppSDKTask struct {
 	Title      string   `json:"title"`
 	Action     string   `json:"action,omitempty"`
 	Target     string   `json:"target,omitempty"`
+	Owner      string   `json:"owner,omitempty"`
 	OwnerUID   int      `json:"owner_uid,omitempty"`
 	Status     string   `json:"status"` // "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled"
 	Progress   int      `json:"progress"`
@@ -89,7 +94,7 @@ func InvokeAppTaskCallback(ctx context.Context, appSocketPath, taskID, action st
 		},
 	}
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
-	u := fmt.Sprintf("http://unix/_puq/v1/tasks/%s/%s", cleanID, act)
+	u := fmt.Sprintf("http://unix/_puq/v1/tasks/%s/%s", url.PathEscape(cleanID), url.PathEscape(act))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return err
@@ -129,28 +134,14 @@ func (s *HostAPIServer) schedulesFilePath() string {
 	return filepath.Join(s.sdkBaseDir(), "schedules.json")
 }
 
-func (s *HostAPIServer) loadSchedulesLocked() map[string]AppSDKSchedule {
-	if cur, ok := globalAppSDKStore.schedules[s.appID]; ok {
-		return cur
-	}
-	m := make(map[string]AppSDKSchedule)
-	if raw, err := os.ReadFile(s.schedulesFilePath()); err == nil {
-		_ = json.Unmarshal(raw, &m)
-	}
-	globalAppSDKStore.schedules[s.appID] = m
-	return m
+// loadSchedulesLocked loads schedules.json into globalAppSDKStore.schedules.
+// Caller MUST hold globalAppSDKStore.mu.Lock() (exclusive write lock).
+func (s *HostAPIServer) loadSchedulesLocked() (map[string]AppSDKSchedule, error) {
+	return loadAppSchedulesFile(s.sdkBaseDir(), s.appID)
 }
 
 func (s *HostAPIServer) saveSchedulesLocked(m map[string]AppSDKSchedule) error {
-	p := s.schedulesFilePath()
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(p, raw, 0o640)
+	return saveAppSchedulesFile(s.sdkBaseDir(), s.appID, m)
 }
 
 // CleanupAppSDKState removes persisted SDK tasks and schedules for an uninstalled app.
@@ -170,6 +161,9 @@ func sanitizeSDKID(raw string) (string, error) {
 	if id == "" || len(id) > 64 {
 		return "", errors.New("identifier must be 1..64 characters")
 	}
+	if id == "." || id == ".." || strings.Contains(id, "..") || strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".") {
+		return "", errors.New("identifier cannot contain traversal or leading/trailing dots")
+	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
@@ -186,6 +180,46 @@ func normalizeSDKTaskStatus(st string) string {
 	default:
 		return jobs.StatusRunning
 	}
+}
+
+var (
+	sdkMirrorOnce   sync.Once
+	sdkMirrorCh     chan jobs.Job
+	sdkMirrorClient *http.Client
+)
+
+func initSDKMirrorWorker() {
+	sdkMirrorOnce.Do(func() {
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", jobs.DefaultJobsSocket)
+			},
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+		}
+		sdkMirrorClient = &http.Client{Transport: tr, Timeout: 3 * time.Second}
+		sdkMirrorCh = make(chan jobs.Job, 512)
+		go func() {
+			for payload := range sdkMirrorCh {
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					continue
+				}
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://unix/internal/v1/jobs/mirror", bytes.NewReader(raw))
+				if err != nil {
+					continue
+				}
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := sdkMirrorClient.Do(req)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+				}
+			}
+		}()
+	})
 }
 
 func mirrorSDKTaskToJobs(task AppSDKTask) {
@@ -205,6 +239,7 @@ func mirrorSDKTaskToJobs(task AppSDKTask) {
 		Zone:        jobs.ZoneApps,
 		Title:       task.Title,
 		Phase:       task.Message,
+		Owner:       task.Owner,
 		OwnerUID:    task.OwnerUID,
 		Type:        jobType,
 		Service:     "apps",
@@ -212,34 +247,18 @@ func mirrorSDKTaskToJobs(task AppSDKTask) {
 		Status:      task.Status,
 		Progress:    task.Progress,
 		Cancellable: task.CanCancel,
-		Logs:        task.Logs,
+		Logs:        append([]string(nil), task.Logs...),
 		Error:       task.Error,
 		CreatedAt:   task.CreatedAt,
 		StartedAt:   task.CreatedAt,
 		UpdatedAt:   task.UpdatedAt,
 	}
-	go func() {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		tr := &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", jobs.DefaultJobsSocket)
-			},
-		}
-		client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://unix/internal/v1/jobs/mirror", bytes.NewReader(raw))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-	}()
+	initSDKMirrorWorker()
+	select {
+	case sdkMirrorCh <- payload:
+	default:
+		log.Printf("puqnas-apps: sdk mirror queue full; dropping update for %s", payload.ID)
+	}
 }
 
 func (s *HostAPIServer) handleSDKTasksList(w http.ResponseWriter, _ *http.Request) {
@@ -254,12 +273,33 @@ func (s *HostAPIServer) handleSDKTasksList(w http.ResponseWriter, _ *http.Reques
 	writeAppJSON(w, http.StatusOK, map[string]any{"tasks": out})
 }
 
+func (s *HostAPIServer) resolveUsernameByUID(uid int) string {
+	if uid <= 0 || s.mgr == nil || s.mgr.systemClient == nil {
+		return ""
+	}
+	uRaw, err := s.mgr.systemClient.ReadVaultFile("users.json")
+	if err != nil {
+		return ""
+	}
+	var uCfg runtime.UsersConfig
+	if json.Unmarshal(uRaw, &uCfg) != nil {
+		return ""
+	}
+	for _, u := range uCfg.Users {
+		if u.UID == uid && u.Username != "" {
+			return u.Username
+		}
+	}
+	return ""
+}
+
 func (s *HostAPIServer) handleSDKTaskUpsert(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID        string `json:"id"`
 		Title     string `json:"title"`
 		Action    string `json:"action"`
 		Target    string `json:"target"`
+		Owner     string `json:"owner"`
 		OwnerUID  int    `json:"owner_uid"`
 		Status    string `json:"status"`
 		Progress  int    `json:"progress"`
@@ -286,6 +326,12 @@ func (s *HostAPIServer) handleSDKTaskUpsert(w http.ResponseWriter, r *http.Reque
 	pct := max(0, min(100, body.Progress))
 	now := time.Now().UTC().Format(time.RFC3339)
 
+	ownerName := strings.TrimSpace(body.Owner)
+	ownerUID := body.OwnerUID
+	if ownerName == "" && ownerUID > 0 {
+		ownerName = s.resolveUsernameByUID(ownerUID)
+	}
+
 	globalAppSDKStore.mu.Lock()
 	if globalAppSDKStore.tasks[s.appID] == nil {
 		globalAppSDKStore.tasks[s.appID] = make(map[string]AppSDKTask)
@@ -295,13 +341,20 @@ func (s *HostAPIServer) handleSDKTaskUpsert(w http.ResponseWriter, r *http.Reque
 	if exists && prev.CreatedAt != "" {
 		createdAt = prev.CreatedAt
 	}
+	if ownerName == "" && exists {
+		ownerName = prev.Owner
+	}
+	if ownerUID == 0 && exists {
+		ownerUID = prev.OwnerUID
+	}
 	task := AppSDKTask{
 		ID:        id,
 		AppID:     s.appID,
 		Title:     strings.TrimSpace(body.Title),
 		Action:    strings.TrimSpace(body.Action),
 		Target:    strings.TrimSpace(body.Target),
-		OwnerUID:  body.OwnerUID,
+		Owner:     ownerName,
+		OwnerUID:  ownerUID,
 		Status:    normalizeSDKTaskStatus(body.Status),
 		Progress:  pct,
 		Message:   strings.TrimSpace(body.Message),
@@ -315,6 +368,32 @@ func (s *HostAPIServer) handleSDKTaskUpsert(w http.ResponseWriter, r *http.Reque
 
 	mirrorSDKTaskToJobs(task)
 	writeAppJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (s *HostAPIServer) handleSDKTaskDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := sanitizeSDKID(r.PathValue("id"))
+	if err != nil {
+		writeAppError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	globalAppSDKStore.mu.Lock()
+	if m := globalAppSDKStore.tasks[s.appID]; m != nil {
+		delete(m, id)
+	}
+	globalAppSDKStore.mu.Unlock()
+
+	if _, statErr := os.Stat(jobs.DefaultJobsSocket); statErr == nil {
+		jobID := "app-sdk-" + s.appID + "-" + id
+		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodDelete, "http://unix/internal/v1/jobs/mirror/"+url.PathEscape(jobID), nil)
+		if reqErr == nil {
+			initSDKMirrorWorker()
+			if resp, derr := sdkMirrorClient.Do(req); derr == nil && resp != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	writeAppJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
 func (s *HostAPIServer) handleSDKTaskPatch(w http.ResponseWriter, r *http.Request) {
@@ -364,12 +443,31 @@ func (s *HostAPIServer) handleSDKTaskPatch(w http.ResponseWriter, r *http.Reques
 
 func (s *HostAPIServer) handleSDKSchedulesList(w http.ResponseWriter, _ *http.Request) {
 	globalAppSDKStore.mu.RLock()
-	m := s.loadSchedulesLocked()
+	m, ok := globalAppSDKStore.schedules[s.appID]
+	if ok {
+		out := make([]AppSDKSchedule, 0, len(m))
+		for _, sc := range m {
+			out = append(out, sc)
+		}
+		globalAppSDKStore.mu.RUnlock()
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		writeAppJSON(w, http.StatusOK, map[string]any{"schedules": out})
+		return
+	}
+	globalAppSDKStore.mu.RUnlock()
+
+	globalAppSDKStore.mu.Lock()
+	m, err := s.loadSchedulesLocked()
+	if err != nil {
+		globalAppSDKStore.mu.Unlock()
+		writeAppError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	out := make([]AppSDKSchedule, 0, len(m))
 	for _, sc := range m {
 		out = append(out, sc)
 	}
-	globalAppSDKStore.mu.RUnlock()
+	globalAppSDKStore.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	writeAppJSON(w, http.StatusOK, map[string]any{"schedules": out})
 }
@@ -414,7 +512,12 @@ func (s *HostAPIServer) handleSDKSchedulePut(w http.ResponseWriter, r *http.Requ
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	globalAppSDKStore.mu.Lock()
-	m := s.loadSchedulesLocked()
+	m, loadErr := s.loadSchedulesLocked()
+	if loadErr != nil {
+		globalAppSDKStore.mu.Unlock()
+		writeAppError(w, http.StatusInternalServerError, loadErr.Error())
+		return
+	}
 	prev, exists := m[name]
 	createdAt := now
 	if exists && prev.CreatedAt != "" {
@@ -564,17 +667,30 @@ func (s *HostAPIServer) handleSDKScheduleCancel(w http.ResponseWriter, r *http.R
 	writeAppJSON(w, http.StatusOK, map[string]any{"canceled": canceled})
 }
 
-func loadAppSchedulesFile(sdkBaseDir, appID string) map[string]AppSDKSchedule {
+// loadAppSchedulesFile loads schedules.json into globalAppSDKStore.schedules.
+// Caller MUST hold globalAppSDKStore.mu.Lock() (exclusive write lock).
+func loadAppSchedulesFile(sdkBaseDir, appID string) (map[string]AppSDKSchedule, error) {
 	if cur, ok := globalAppSDKStore.schedules[appID]; ok {
-		return cur
+		return cur, nil
 	}
 	m := make(map[string]AppSDKSchedule)
 	p := filepath.Join(sdkBaseDir, "schedules.json")
-	if raw, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(raw, &m)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read schedules file: %w", err)
+		}
+		globalAppSDKStore.schedules[appID] = m
+		return m, nil
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if uerr := json.Unmarshal(raw, &m); uerr != nil {
+			log.Printf("puqnas-apps: corrupt schedules.json for %s: %v", appID, uerr)
+			return nil, fmt.Errorf("corrupt schedules.json: %w", uerr)
+		}
 	}
 	globalAppSDKStore.schedules[appID] = m
-	return m
+	return m, nil
 }
 
 func saveAppSchedulesFile(sdkBaseDir, appID string, m map[string]AppSDKSchedule) error {
@@ -586,7 +702,7 @@ func saveAppSchedulesFile(sdkBaseDir, appID string, m map[string]AppSDKSchedule)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, raw, 0o640)
+	return fsutil.WriteFileAtomic(p, append(raw, '\n'), 0o640)
 }
 
 // SyncAppDeclarativeSchedules upserts integrations.scheduled_tasks from manifest into schedules.json.
@@ -597,7 +713,10 @@ func SyncAppDeclarativeSchedules(app *InstalledApp, sdkBaseDir string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	globalAppSDKStore.mu.Lock()
 	defer globalAppSDKStore.mu.Unlock()
-	m := loadAppSchedulesFile(sdkBaseDir, app.ID)
+	m, err := loadAppSchedulesFile(sdkBaseDir, app.ID)
+	if err != nil {
+		return err
+	}
 	for _, st := range app.Manifest.Integrations.ScheduledTasks {
 		pol, _ := normalizeOverlapPolicy(st.OverlapPolicy)
 		prev, exists := m[st.ID]
@@ -633,7 +752,10 @@ func SyncAppDeclarativeSchedules(app *InstalledApp, sdkBaseDir string) error {
 func DisableAppSchedules(appID, sdkBaseDir string) error {
 	globalAppSDKStore.mu.Lock()
 	defer globalAppSDKStore.mu.Unlock()
-	m := loadAppSchedulesFile(sdkBaseDir, appID)
+	m, err := loadAppSchedulesFile(sdkBaseDir, appID)
+	if err != nil {
+		return err
+	}
 	changed := false
 	now := time.Now().UTC().Format(time.RFC3339)
 	for k, sc := range m {
@@ -703,7 +825,11 @@ func CancelAppSDKScheduleRuns(ctx context.Context, appID, appSock, name string) 
 // TriggerAppSDKSchedule executes overlap_policy checks and invokes app.sock callback for a schedule.
 func TriggerAppSDKSchedule(ctx context.Context, appID, appSock, sdkBaseDir, name, trigger string) (AppSDKTask, int, error) {
 	globalAppSDKStore.mu.Lock()
-	m := loadAppSchedulesFile(sdkBaseDir, appID)
+	m, err := loadAppSchedulesFile(sdkBaseDir, appID)
+	if err != nil {
+		globalAppSDKStore.mu.Unlock()
+		return AppSDKTask{}, http.StatusInternalServerError, err
+	}
 	sc, ok := m[name]
 	if !ok {
 		globalAppSDKStore.mu.Unlock()
@@ -794,7 +920,12 @@ func (s *HostAPIServer) handleSDKScheduleDelete(w http.ResponseWriter, r *http.R
 		return
 	}
 	globalAppSDKStore.mu.Lock()
-	m := s.loadSchedulesLocked()
+	m, loadErr := s.loadSchedulesLocked()
+	if loadErr != nil {
+		globalAppSDKStore.mu.Unlock()
+		writeAppError(w, http.StatusInternalServerError, loadErr.Error())
+		return
+	}
 	if _, ok := m[name]; !ok {
 		globalAppSDKStore.mu.Unlock()
 		writeAppError(w, http.StatusNotFound, "schedule not found")

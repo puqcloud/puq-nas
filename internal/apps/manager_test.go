@@ -10,11 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/puqcloud/puq-nas/internal/docker"
 	"github.com/puqcloud/puq-nas/internal/runtime"
+	"github.com/puqcloud/puq-nas/internal/storage"
 )
 
 func TestPrepareRuntimePathsAndComposeRender(t *testing.T) {
@@ -708,5 +711,182 @@ func TestAppPlatformSecurityAndTaskCallbacks(t *testing.T) {
 	}
 	if calledPath != "POST /_puq/v1/tasks/task-42/run" {
 		t.Fatalf("unexpected callback request: %q", calledPath)
+	}
+}
+
+func TestStartBackgroundOpPreservesJobIDAndLogs(t *testing.T) {
+	mgr := &Manager{
+		ops:         make(map[string]AppOperationProgress),
+		opsLastEmit: make(map[string]time.Time),
+	}
+	jobID := mgr.StartBackgroundOp("demo-app", "Demo App", "install", "Preparing installation...")
+	if jobID == "" {
+		t.Fatal("expected non-empty job id")
+	}
+	mgr.startOpProgress("demo-app", "Demo App", "install", 6, "validating", "Fetching catalog manifest...")
+	mgr.appendOpLog("demo-app", "Validated manifest v1.0.0")
+	mgr.updateOpProgress("demo-app", "engine", "Preparing Docker Engine...", 2, 6, 20, "", 0, 0, true)
+	mgr.completeOpProgress("demo-app", "Application installed and ready.")
+
+	op, ok := mgr.GetOperationProgress("demo-app")
+	if !ok {
+		t.Fatal("expected operation progress")
+	}
+	if op.JobID != jobID {
+		t.Fatalf("expected preserved JobID %q, got %q", jobID, op.JobID)
+	}
+	if op.State != "completed" || op.Percent != 100 {
+		t.Fatalf("unexpected final state: %+v", op)
+	}
+	if len(op.Logs) < 5 {
+		t.Fatalf("expected detailed operation logs, got %v", op.Logs)
+	}
+}
+
+func TestDeleteAndPruneMultiTagAppImages(t *testing.T) {
+	sockDir := t.TempDir()
+	dockerSock := filepath.Join(sockDir, "docker.sock")
+	ln, err := net.Listen("unix", dockerSock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	tags := map[string]bool{
+		"puqcloud/puq-nas-app-backup-center:1.1.0-dev": true,
+		"puqcloud/puq-nas-app-backup-center:dev":       true,
+	}
+	imageID := "sha256:5931bf92b2aac13457d79dedff234754362b68b88e30ea84c016906aa5ceda50"
+	imagePresent := true
+
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/_ping":
+				_, _ = w.Write([]byte("OK"))
+			case r.Method == http.MethodGet && r.URL.Path == "/images/json":
+				var list []docker.ImageSummary
+				if imagePresent {
+					var repoTags []string
+					for tag := range tags {
+						repoTags = append(repoTags, tag)
+					}
+					sort.Strings(repoTags)
+					list = append(list, docker.ImageSummary{
+						ID:       imageID,
+						RepoTags: repoTags,
+						Labels:   map[string]string{"puqnas.scope": "app"},
+						Size:     130 << 20,
+						Created:  time.Now().Unix(),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(list)
+			case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+				_ = json.NewEncoder(w).Encode([]docker.ContainerSummary{})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/images/"):
+				ref := strings.TrimPrefix(r.URL.Path, "/images/")
+				force := r.URL.Query().Get("force") == "true"
+				if !imagePresent {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"message":"No such image"}`))
+					return
+				}
+				if tags[ref] {
+					delete(tags, ref)
+					if len(tags) == 0 {
+						imagePresent = false
+					}
+					_ = json.NewEncoder(w).Encode([]map[string]string{{"Untagged": ref}})
+					return
+				}
+				if ref == imageID {
+					if len(tags) > 1 && !force {
+						w.WriteHeader(http.StatusConflict)
+						_, _ = w.Write([]byte(`{"message":"conflict: unable to delete image (must be forced) - image is referenced in multiple repositories"}`))
+						return
+					}
+					tags = map[string]bool{}
+					imagePresent = false
+					_ = json.NewEncoder(w).Encode([]map[string]string{{"Deleted": imageID}})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	mgr := &Manager{
+		engine:    docker.NewEngineClient(dockerSock),
+		installed: make(map[string]*InstalledApp),
+	}
+	if err := mgr.DeleteAppImage(context.Background(), imageID); err != nil {
+		t.Fatalf("DeleteAppImage failed for multi-tag image: %v", err)
+	}
+	if imagePresent {
+		t.Fatal("expected multi-tag image to be deleted")
+	}
+
+	// Re-seed two tags and verify PruneUnusedAppImages also removes it cleanly.
+	tags = map[string]bool{
+		"puqcloud/puq-nas-app-backup-center:1.1.0-dev": true,
+		"puqcloud/puq-nas-app-backup-center:dev":       true,
+	}
+	imagePresent = true
+	res, err := mgr.PruneUnusedAppImages(context.Background())
+	if err != nil {
+		t.Fatalf("PruneUnusedAppImages failed: %v", err)
+	}
+	if res.RemovedCount != 1 || imagePresent {
+		t.Fatalf("expected 1 pruned image, got %+v (imagePresent=%v)", res, imagePresent)
+	}
+}
+
+func TestReconcileStaleDefaultAppsVolume(t *testing.T) {
+	mgr := &Manager{
+		cfg: AppsConfig{
+			DefaultAppsVolumeID: "va931109d",
+		},
+	}
+
+	// 1. Pre-unlock / empty volumes list must preserve DefaultAppsVolumeID.
+	mgr.reconcileStaleDefaultAppsVolume(storage.StorageLocationsOverview{})
+	if mgr.cfg.DefaultAppsVolumeID != "va931109d" {
+		t.Fatalf("expected DefaultAppsVolumeID preserved when volumes empty, got %q", mgr.cfg.DefaultAppsVolumeID)
+	}
+
+	// 2. When no mounted volumes exist yet, DefaultAppsVolumeID must also be preserved.
+	mgr.reconcileStaleDefaultAppsVolume(storage.StorageLocationsOverview{
+		Volumes: []storage.StorageLocationVolumeView{
+			{VolumeID: "v49f3101e", Name: "Volume 1", Mounted: false},
+		},
+	})
+	if mgr.cfg.DefaultAppsVolumeID != "va931109d" {
+		t.Fatalf("expected DefaultAppsVolumeID preserved when no volume is mounted, got %q", mgr.cfg.DefaultAppsVolumeID)
+	}
+
+	// 3. When mounted volumes exist and none match DefaultAppsVolumeID, clear it.
+	mgr.reconcileStaleDefaultAppsVolume(storage.StorageLocationsOverview{
+		Volumes: []storage.StorageLocationVolumeView{
+			{VolumeID: "v49f3101e", Name: "Volume 1", Mounted: true, MountPath: "/mnt/volumes/v49f3101e"},
+		},
+	})
+	if mgr.cfg.DefaultAppsVolumeID != "" {
+		t.Fatalf("expected stale DefaultAppsVolumeID cleared, got %q", mgr.cfg.DefaultAppsVolumeID)
+	}
+
+	// 4. Valid DefaultAppsVolumeID (whether mounted or unmounted alongside another mounted volume) is preserved.
+	mgr.cfg.DefaultAppsVolumeID = "v-valid"
+	mgr.reconcileStaleDefaultAppsVolume(storage.StorageLocationsOverview{
+		Volumes: []storage.StorageLocationVolumeView{
+			{VolumeID: "v49f3101e", Name: "Volume 1", Mounted: true, MountPath: "/mnt/volumes/v49f3101e"},
+			{VolumeID: "v-valid", Name: "Volume 2", Mounted: false},
+		},
+	})
+	if mgr.cfg.DefaultAppsVolumeID != "v-valid" {
+		t.Fatalf("expected valid DefaultAppsVolumeID preserved, got %q", mgr.cfg.DefaultAppsVolumeID)
 	}
 }

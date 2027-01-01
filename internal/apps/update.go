@@ -47,6 +47,7 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 
 	mf := resolved.Entry.Manifest
 	comp := resolved.Entry.Compose
+	m.appendOpLog(appID, "Resolved update manifest %s: current v%s -> target v%s (source=%s)", appID, existing.Version, mf.Version, resolved.SourceName)
 	if err := ValidateManifestAndCompose(&mf, &comp); err != nil {
 		m.failOpProgress(appID, err)
 		return PublicAppView{}, err
@@ -180,6 +181,7 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 		}
 	}
 	if len(newSlots) > 0 {
+		m.appendOpLog(appID, "Provisioning %d new storage slot(s)...", len(newSlots))
 		locs, err := m.FetchStorageLocations(ctx)
 		if err != nil {
 			err = fmt.Errorf("query storage locations: %w", err)
@@ -241,6 +243,7 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 
 	wasRunning := existing.Status == "running"
 	m.updateOpProgress(appID, "starting_containers", "Applying update and restarting containers...", 5, 6, 86, "", 0, 0, true)
+	m.appendOpLog(appID, "Stopping old container stack (was_running=%v)...", wasRunning)
 
 	if existing.Manifest.ExecutionMode == "per-user-instance" {
 		m.StopAllUserInstances(ctx, appID, false)
@@ -280,6 +283,7 @@ func (m *Manager) UpdateApp(ctx context.Context, appID, actorUsername, clientIP 
 	}
 
 	if wasRunning {
+		m.appendOpLog(appID, "Deploying and starting updated container stack v%s...", mf.Version)
 		if err := m.deployAndStartApp(ctx, updated); err != nil {
 			m.appendAppLog(appID, "ERROR", "Update start failed for %s v%s: %v; rolling back to v%s", appID, mf.Version, err, existing.Version)
 			prevCopy := *existing

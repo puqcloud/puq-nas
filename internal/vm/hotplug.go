@@ -137,6 +137,78 @@ func qmpHotplugPCIBus(ctx context.Context, qmp *QMPClient, isQ35 bool) string {
 	return "pci.0"
 }
 
+func sanitizeQMPNodeID(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "cd"
+	}
+	return b.String()
+}
+
+func qmpEjectCDROM(ctx context.Context, qmp *QMPClient, guestDevID string) error {
+	if qmp == nil {
+		return errors.New("QMP client unavailable")
+	}
+	if _, err := qmp.Execute(ctx, "blockdev-open-tray", map[string]any{"id": guestDevID, "force": true}); err == nil {
+		if _, rerr := qmp.Execute(ctx, "blockdev-remove-medium", map[string]any{"id": guestDevID}); rerr == nil {
+			_, _ = qmp.Execute(ctx, "blockdev-close-tray", map[string]any{"id": guestDevID})
+			return nil
+		}
+	}
+	if _, err := qmp.Execute(ctx, "eject", map[string]any{"id": guestDevID, "force": true}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func qmpChangeCDROM(ctx context.Context, qmp *QMPClient, guestDevID, isoPath string) error {
+	if qmp == nil {
+		return errors.New("QMP client unavailable")
+	}
+	nodeName := fmt.Sprintf("cdmedia-%s-%d", sanitizeQMPNodeID(guestDevID), time.Now().UnixNano()%1_000_000_000)
+	if _, err := qmp.Execute(ctx, "blockdev-open-tray", map[string]any{"id": guestDevID, "force": true}); err == nil {
+		_, _ = qmp.Execute(ctx, "blockdev-remove-medium", map[string]any{"id": guestDevID})
+		if _, berr := qmp.Execute(ctx, "blockdev-add", map[string]any{
+			"node-name": nodeName,
+			"driver":    "raw",
+			"read-only": true,
+			"file": map[string]any{
+				"driver":    "file",
+				"filename":  isoPath,
+				"read-only": true,
+				"locking":   "off",
+			},
+		}); berr == nil {
+			if _, ierr := qmp.Execute(ctx, "blockdev-insert-medium", map[string]any{
+				"id":        guestDevID,
+				"node-name": nodeName,
+			}); ierr == nil {
+				_, _ = qmp.Execute(ctx, "blockdev-close-tray", map[string]any{"id": guestDevID})
+				return nil
+			}
+			_, _ = qmp.Execute(ctx, "blockdev-del", map[string]any{"node-name": nodeName})
+		}
+	}
+	_, _ = qmp.Execute(ctx, "blockdev-close-tray", map[string]any{"id": guestDevID})
+	if _, err := qmp.Execute(ctx, "blockdev-change-medium", map[string]any{
+		"id":             guestDevID,
+		"filename":       isoPath,
+		"format":         "raw",
+		"read-only-mode": "read-only",
+		"force":          true,
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) applyLiveHardwareDiff(ctx context.Context, rs *vmRuntimeState, cur, next *VMConfig) error {
 	if rs == nil || rs.QMP == nil {
 		return nil
@@ -153,9 +225,8 @@ func (m *Manager) applyLiveHardwareDiff(ctx context.Context, rs *vmRuntimeState,
 		if existed && prev.ISOPath == nc.ISOPath && prev.StorageID == nc.StorageID {
 			continue
 		}
-		devID := "drive-" + nc.Slot
 		if nc.ISOPath == "" {
-			if _, err := rs.QMP.Execute(ctx, "eject", map[string]any{"device": devID, "force": true}); err != nil {
+			if err := qmpEjectCDROM(ctx, rs.QMP, nc.Slot); err != nil {
 				return fmt.Errorf("eject CD-ROM %s: %w", nc.Slot, err)
 			}
 			continue
@@ -166,11 +237,7 @@ func (m *Manager) applyLiveHardwareDiff(ctx context.Context, rs *vmRuntimeState,
 		if isoErr != nil {
 			return fmt.Errorf("resolve CD-ROM %s ISO: %w", nc.Slot, isoErr)
 		}
-		if _, err := rs.QMP.Execute(ctx, "change", map[string]any{
-			"device": devID,
-			"target": isoPath,
-			"arg":    "raw",
-		}); err != nil {
+		if err := qmpChangeCDROM(ctx, rs.QMP, nc.Slot, isoPath); err != nil {
 			return fmt.Errorf("change CD-ROM %s media: %w", nc.Slot, err)
 		}
 	}

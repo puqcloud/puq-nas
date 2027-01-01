@@ -110,7 +110,7 @@ async function submitLogin() {
           <PuqLogo variant="lockup" surface="auto" class="h-10" />
           <div class="flex items-center justify-between gap-2 text-xs">
             <span class="font-semibold tracking-tight text-[#0077e6]">{{ props.state.hostname }}</span>
-            <span class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
+            <span v-if="props.state.os_version" class="text-[11px] font-mono" style="color: var(--puq-text-muted);">
               v{{ props.state.os_version }} &middot; {{ props.state.running_slot }}
             </span>
           </div>

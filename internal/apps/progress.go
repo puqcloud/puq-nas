@@ -3,19 +3,15 @@
 package apps
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/jobs"
-	"github.com/puqcloud/puq-nas/internal/svc"
 )
 
 // ErrAppNotFound is returned when an operation targets an application ID that is not installed.
@@ -26,22 +22,46 @@ var ErrOperationCancelled = errors.New("operation cancelled by administrator")
 
 // AppOperationProgress tracks live progress for install, uninstall, and repair operations.
 type AppOperationProgress struct {
-	AppID           string `json:"app_id"`
-	AppName         string `json:"app_name,omitempty"`
-	Operation       string `json:"operation"` // "install" | "uninstall" | "repair" | "update"
-	State           string `json:"state"`     // "running" | "completed" | "failed" | "cancelled"
-	Stage           string `json:"stage"`
-	Message         string `json:"message"`
-	Percent         int    `json:"percent"`
-	StepIndex       int    `json:"step_index"`
-	StepTotal       int    `json:"step_total"`
-	CanCancel       bool   `json:"can_cancel,omitempty"`
-	CurrentImage    string `json:"current_image,omitempty"`
-	DownloadedBytes int64  `json:"downloaded_bytes,omitempty"`
-	TotalBytes      int64  `json:"total_bytes,omitempty"`
-	Error           string `json:"error,omitempty"`
-	StartedAt       string `json:"started_at"`
-	UpdatedAt       string `json:"updated_at"`
+	JobID           string   `json:"job_id,omitempty"`
+	AppID           string   `json:"app_id"`
+	AppName         string   `json:"app_name,omitempty"`
+	Operation       string   `json:"operation"` // "install" | "uninstall" | "repair" | "update" | "start" | "stop" | "restart" | "move_storage" | "rollback" | "configure" | "update_ports" | "update_gpus" | "update_hardware"
+	State           string   `json:"state"`     // "running" | "completed" | "failed" | "cancelled"
+	Stage           string   `json:"stage"`
+	Message         string   `json:"message"`
+	Percent         int      `json:"percent"`
+	StepIndex       int      `json:"step_index"`
+	StepTotal       int      `json:"step_total"`
+	CanCancel       bool     `json:"can_cancel,omitempty"`
+	CurrentImage    string   `json:"current_image,omitempty"`
+	DownloadedBytes int64    `json:"downloaded_bytes,omitempty"`
+	TotalBytes      int64    `json:"total_bytes,omitempty"`
+	Logs            []string `json:"logs,omitempty"`
+	Error           string   `json:"error,omitempty"`
+	StartedAt       string   `json:"started_at"`
+	UpdatedAt       string   `json:"updated_at"`
+}
+
+func appendBoundedOpLog(logs []string, line string) []string {
+	if strings.TrimSpace(line) == "" {
+		return logs
+	}
+	if len(logs) > 0 && strings.HasSuffix(logs[len(logs)-1], "] "+line) {
+		return logs
+	}
+	entry := fmt.Sprintf("[%s] %s", time.Now().UTC().Format("15:04:05"), line)
+	out := append(logs, entry)
+	if len(out) > 120 {
+		out = append([]string(nil), out[len(out)-120:]...)
+	}
+	return out
+}
+
+func cloneOpProgress(op AppOperationProgress) AppOperationProgress {
+	if len(op.Logs) > 0 {
+		op.Logs = append([]string(nil), op.Logs...)
+	}
+	return op
 }
 
 func (m *Manager) startOpProgress(appID, appName, operation string, stepTotal int, stage, msg string) {
@@ -51,25 +71,56 @@ func (m *Manager) startOpProgress(appID, appName, operation string, stepTotal in
 	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
-	op := AppOperationProgress{
-		AppID:     id,
-		AppName:   appName,
-		Operation: operation,
-		State:     "running",
-		Stage:     stage,
-		Message:   msg,
-		Percent:   5,
-		StepIndex: 1,
-		StepTotal: stepTotal,
-		StartedAt: nowStr,
-		UpdatedAt: nowStr,
-	}
+
 	m.opsMu.Lock()
+	existing, exists := m.ops[id]
+	var op AppOperationProgress
+	if exists && existing.State == "running" && existing.Operation == operation {
+		op = cloneOpProgress(existing)
+		if strings.TrimSpace(appName) != "" && (op.AppName == "" || op.AppName == id) {
+			op.AppName = appName
+		}
+		if stepTotal > 0 {
+			op.StepTotal = stepTotal
+		}
+		if stage != "" {
+			op.Stage = stage
+		}
+		if msg != "" && msg != op.Message {
+			op.Message = msg
+			op.Logs = appendBoundedOpLog(op.Logs, msg)
+		}
+		op.UpdatedAt = nowStr
+	} else {
+		displayName := strings.TrimSpace(appName)
+		if displayName == "" {
+			displayName = id
+		}
+		jobID := fmt.Sprintf("app-%s-%d", id, now.UnixMilli())
+		actionLabel := strings.ReplaceAll(operation, "_", " ")
+		initLog := fmt.Sprintf("Started %s for %s: %s", actionLabel, displayName, msg)
+		op = AppOperationProgress{
+			JobID:     jobID,
+			AppID:     id,
+			AppName:   appName,
+			Operation: operation,
+			State:     "running",
+			Stage:     stage,
+			Message:   msg,
+			Percent:   5,
+			StepIndex: 1,
+			StepTotal: stepTotal,
+			Logs:      appendBoundedOpLog(nil, initLog),
+			StartedAt: nowStr,
+			UpdatedAt: nowStr,
+		}
+	}
 	m.ops[id] = op
 	m.opsLastEmit[id] = now
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
-	m.PublishEvent("apps.progress", op)
-	m.mirrorAppOpToJobs(op)
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
 }
 
 func (m *Manager) mirrorAppOpToJobs(op AppOperationProgress) {
@@ -92,8 +143,16 @@ func (m *Manager) mirrorAppOpToJobs(op AppOperationProgress) {
 	if st == jobs.StatusCompleted || st == jobs.StatusFailed || st == jobs.StatusCancelled {
 		finishedAt = op.UpdatedAt
 	}
-	payload := jobs.Job{
-		ID:          "app-" + op.AppID,
+	jobID := strings.TrimSpace(op.JobID)
+	if jobID == "" {
+		jobID = "app-" + op.AppID
+	}
+	var logsCopy []string
+	if len(op.Logs) > 0 {
+		logsCopy = append([]string(nil), op.Logs...)
+	}
+	jobs.MirrorJob(jobs.Job{
+		ID:          jobID,
 		Zone:        jobs.ZoneApps,
 		Title:       fmt.Sprintf("%s %s", actionTitle, displayName),
 		Phase:       op.Message,
@@ -103,41 +162,60 @@ func (m *Manager) mirrorAppOpToJobs(op AppOperationProgress) {
 		Status:      st,
 		Progress:    op.Percent,
 		Cancellable: op.CanCancel,
+		Logs:        logsCopy,
 		Error:       op.Error,
 		CreatedAt:   op.StartedAt,
 		StartedAt:   op.StartedAt,
 		FinishedAt:  finishedAt,
 		UpdatedAt:   op.UpdatedAt,
-	}
-	go func() {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://unix/internal/v1/jobs/mirror", bytes.NewReader(raw))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		client := svc.SharedUnixHTTPClient(jobs.DefaultJobsSocket, 2*time.Second)
-		if res, derr := client.Do(req); derr == nil && res != nil {
-			_ = res.Body.Close()
-		}
-	}()
+	})
 }
 
 // StartBackgroundOp marks an app operation as running and mirrors it to puqnas-jobs.
-func (m *Manager) StartBackgroundOp(appID, appName, operation, msg string) {
+func (m *Manager) StartBackgroundOp(appID, appName, operation, msg string) string {
 	m.startOpProgress(appID, appName, operation, 4, operation, msg)
+	if op, ok := m.GetOperationProgress(appID); ok && op.JobID != "" {
+		return op.JobID
+	}
+	return "app-" + strings.TrimSpace(appID)
+}
+
+// appendOpLog appends a detailed log line to the tracked app operation and mirrors it to Task Monitor.
+func (m *Manager) appendOpLog(appID, format string, args ...any) {
+	id := strings.TrimSpace(appID)
+	if id == "" {
+		return
+	}
+	line := fmt.Sprintf(format, args...)
+	now := time.Now().UTC()
+	m.opsMu.Lock()
+	op, ok := m.ops[id]
+	if !ok {
+		m.opsMu.Unlock()
+		return
+	}
+	op.Logs = appendBoundedOpLog(op.Logs, line)
+	op.UpdatedAt = now.Format(time.RFC3339)
+	m.ops[id] = op
+	cp := cloneOpProgress(op)
+	m.opsMu.Unlock()
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
 }
 
 // CompleteBackgroundOp marks a background app operation completed and mirrors it to puqnas-jobs.
 func (m *Manager) CompleteBackgroundOp(appID, msg string) {
+	if op, ok := m.GetOperationProgress(appID); ok && op.State != "running" {
+		return
+	}
 	m.completeOpProgress(appID, msg)
 }
 
 // FailBackgroundOp marks a background app operation failed and mirrors it to puqnas-jobs.
 func (m *Manager) FailBackgroundOp(appID string, err error) {
+	if op, ok := m.GetOperationProgress(appID); ok && op.State != "running" {
+		return
+	}
 	m.failOpProgress(appID, err)
 }
 
@@ -176,6 +254,8 @@ func (m *Manager) updateOpProgress(appID, stage, msg string, stepIndex, stepTota
 			StartedAt: now.Format(time.RFC3339),
 		}
 	}
+	prevStage := op.Stage
+	prevMsg := op.Message
 	if stage != "" {
 		op.Stage = stage
 	}
@@ -193,6 +273,9 @@ func (m *Manager) updateOpProgress(appID, stage, msg string, stepIndex, stepTota
 	op.DownloadedBytes = downloaded
 	op.TotalBytes = total
 	op.UpdatedAt = now.Format(time.RFC3339)
+	if (stage != "" && stage != prevStage) || (forceEmit && msg != "" && msg != prevMsg) {
+		op.Logs = appendBoundedOpLog(op.Logs, op.Message)
+	}
 	m.ops[id] = op
 
 	lastEmit := m.opsLastEmit[id]
@@ -200,11 +283,12 @@ func (m *Manager) updateOpProgress(appID, stage, msg string, stepIndex, stepTota
 	if shouldEmit {
 		m.opsLastEmit[id] = now
 	}
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
 
 	if shouldEmit {
-		m.PublishEvent("apps.progress", op)
-		m.mirrorAppOpToJobs(op)
+		m.PublishEvent("apps.progress", cp)
+		m.mirrorAppOpToJobs(cp)
 	}
 }
 
@@ -218,6 +302,7 @@ func (m *Manager) completeOpProgress(appID, msg string) {
 	op, ok := m.ops[id]
 	if !ok {
 		op = AppOperationProgress{
+			JobID:     fmt.Sprintf("app-%s-%d", id, now.UnixMilli()),
 			AppID:     id,
 			StartedAt: now.Format(time.RFC3339),
 		}
@@ -233,12 +318,14 @@ func (m *Manager) completeOpProgress(appID, msg string) {
 		op.StepIndex = op.StepTotal
 	}
 	op.Error = ""
+	op.Logs = appendBoundedOpLog(op.Logs, fmt.Sprintf("Completed: %s", op.Message))
 	op.UpdatedAt = now.Format(time.RFC3339)
 	m.ops[id] = op
 	m.opsLastEmit[id] = now
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
-	m.PublishEvent("apps.progress", op)
-	m.mirrorAppOpToJobs(op)
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
 }
 
 func (m *Manager) failOpProgress(appID string, err error) {
@@ -251,6 +338,7 @@ func (m *Manager) failOpProgress(appID string, err error) {
 	op, ok := m.ops[id]
 	if !ok {
 		op = AppOperationProgress{
+			JobID:     fmt.Sprintf("app-%s-%d", id, now.UnixMilli()),
 			AppID:     id,
 			StartedAt: now.Format(time.RFC3339),
 		}
@@ -260,12 +348,14 @@ func (m *Manager) failOpProgress(appID string, err error) {
 	op.CanCancel = false
 	op.Error = err.Error()
 	op.Message = fmt.Sprintf("Failed: %s", err.Error())
+	op.Logs = appendBoundedOpLog(op.Logs, fmt.Sprintf("ERROR: %s", err.Error()))
 	op.UpdatedAt = now.Format(time.RFC3339)
 	m.ops[id] = op
 	m.opsLastEmit[id] = now
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
-	m.PublishEvent("apps.progress", op)
-	m.mirrorAppOpToJobs(op)
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
 }
 
 func (m *Manager) cancelOpProgress(appID, msg string) {
@@ -281,6 +371,7 @@ func (m *Manager) cancelOpProgress(appID, msg string) {
 	op, ok := m.ops[id]
 	if !ok {
 		op = AppOperationProgress{
+			JobID:     fmt.Sprintf("app-%s-%d", id, now.UnixMilli()),
 			AppID:     id,
 			StartedAt: now.Format(time.RFC3339),
 		}
@@ -290,12 +381,14 @@ func (m *Manager) cancelOpProgress(appID, msg string) {
 	op.CanCancel = false
 	op.Error = ""
 	op.Message = msg
+	op.Logs = appendBoundedOpLog(op.Logs, fmt.Sprintf("Cancelled: %s", msg))
 	op.UpdatedAt = now.Format(time.RFC3339)
 	m.ops[id] = op
 	m.opsLastEmit[id] = now
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
-	m.PublishEvent("apps.progress", op)
-	m.mirrorAppOpToJobs(op)
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
 }
 
 func (m *Manager) beginCancellableOp(parent context.Context, appID string) (context.Context, func()) {
@@ -347,14 +440,17 @@ func (m *Manager) CancelOperation(appID string) (AppOperationProgress, error) {
 	op.CanCancel = false
 	op.Error = ""
 	op.Message = "Cancelled by administrator."
+	op.Logs = appendBoundedOpLog(op.Logs, "Cancelled by administrator.")
 	op.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	m.ops[id] = op
 	m.opsLastEmit[id] = time.Now().UTC()
+	cp := cloneOpProgress(op)
 	m.opsMu.Unlock()
 
 	cancelFn()
-	m.PublishEvent("apps.progress", op)
-	return op, nil
+	m.PublishEvent("apps.progress", cp)
+	m.mirrorAppOpToJobs(cp)
+	return cp, nil
 }
 
 // GetOperationProgress returns the latest tracked operation progress for appID.

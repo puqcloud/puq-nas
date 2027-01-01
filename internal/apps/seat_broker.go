@@ -171,6 +171,8 @@ func (m *Manager) UpdateAppHardware(ctx context.Context, appID string, req Hardw
 	if !ok || app == nil {
 		return PublicAppView{}, fmt.Errorf("%w: %q", ErrAppNotFound, appID)
 	}
+	m.startOpProgress(appID, app.Name, "update_hardware", 2, "applying", "Applying hardware seat bindings...")
+	m.appendOpLog(appID, "Updating hardware bindings (display_mode=%s, connectors=%d, usb=%d)", mode, len(req.Connectors), len(req.USBKeys))
 
 	broker := m.ensureHWClaims()
 	ownerID := "app:" + appID
@@ -203,6 +205,7 @@ func (m *Manager) UpdateAppHardware(ctx context.Context, appID string, req Hardw
 	}
 	if len(claims) > 0 {
 		if err := broker.Acquire(claims); err != nil {
+			m.failOpProgress(appID, err)
 			return PublicAppView{}, err
 		}
 	} else {
@@ -219,6 +222,7 @@ func (m *Manager) UpdateAppHardware(ctx context.Context, appID string, req Hardw
 	m.mu.Unlock()
 	m.saveInstalledToVault()
 	m.appendAppLog(appID, "INFO", "Updated hardware seat bindings (display_mode=%s, connectors=%d, usb=%d)", mode, len(req.Connectors), len(req.USBKeys))
+	m.completeOpProgress(appID, "Hardware seat bindings updated.")
 	return m.toPublicView(ctx, cur), nil
 }
 

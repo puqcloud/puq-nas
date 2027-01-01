@@ -214,6 +214,9 @@ const canFetchStorage = computed(
     canUsePerm('control_panel') ||
     canUsePerm('resource_monitor'),
 )
+const canFetchServices = computed(
+  () => isAdmin.value || canUsePerm('control_panel') || canUsePerm('resource_monitor'),
+)
 
 const telemetry = ref<TelemetrySnapshot | null>(null)
 const history = ref<TelemetrySnapshot[]>([])
@@ -221,6 +224,29 @@ const sessions = ref<SessionSummary[]>([])
 const sysInfo = ref<SystemInfo | null>(null)
 const storageOverview = ref<StorageOverview | null>(null)
 const onlineUpdate = ref<OnlineUpdateStatus | null>(null)
+interface OutdatedAppTrayItem {
+  id: string
+  name: string
+  installedVersion: string
+  latestVersion: string
+}
+const appUpdatesAvailable = ref<OutdatedAppTrayItem[]>([])
+let appUpdatesTimer: number | null = null
+let lastAppUpdatesFetchAt = 0
+const appUpdatesTooltip = computed(() => {
+  const list = appUpdatesAvailable.value
+  if (list.length === 0) return ''
+  if (list.length === 1) {
+    const u = list[0]
+    return `App update available: ${u.name} (${u.installedVersion || '?'} -> ${u.latestVersion}) — click to open App Center`
+  }
+  const preview = list
+    .slice(0, 3)
+    .map((u) => `${u.name} (${u.installedVersion || '?'} -> ${u.latestVersion})`)
+    .join(', ')
+  const extra = list.length > 3 ? ` +${list.length - 3} more` : ''
+  return `App updates available (${list.length}): ${preview}${extra} — click to open App Center`
+})
 const storageLoadAttempted = ref(false)
 const serverNotifications = ref<NotificationItem[]>([])
 const nowTick = ref(Date.now())
@@ -834,6 +860,7 @@ const storageStartingDuringBoot = computed(() => {
 })
 
 const healthOverallTone = computed<'healthy' | 'syncing' | 'warn' | 'degraded'>(() => {
+  if (!isAdmin.value) return 'healthy'
   if (storageStartingDuringBoot.value) return 'syncing'
   const storageTone = deriveStorageHealthTone(
     storageOverview.value,
@@ -1069,7 +1096,6 @@ async function fetchTelemetry() {
 async function fetchSystemAndStorage() {
   if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
   if (!canFetchStorage.value) {
-    storageLoadAttempted.value = true
     return
   }
   if (systemStorageInFlight) return
@@ -1110,7 +1136,7 @@ async function fetchSystemAndStorage() {
 }
 
 async function fetchServicesHealth() {
-  if (authRequired.value || connectionLost.value || activePowerMode.value !== null) return
+  if (!canFetchServices.value || authRequired.value || connectionLost.value || activePowerMode.value !== null) return
   if (servicesInFlight) return
   servicesInFlight = true
   try {
@@ -1151,6 +1177,39 @@ async function fetchOnlineUpdate() {
     const res = await fetch('/api/v1/system/update/online')
     if (!res.ok) return
     onlineUpdate.value = (await res.json()) as OnlineUpdateStatus
+  } catch {
+    // Ignore transient failure.
+  }
+}
+
+async function fetchAppUpdates() {
+  if (!props.state.is_admin || !canUseApp('app-center')) {
+    appUpdatesAvailable.value = []
+    return
+  }
+  if (authRequired.value || connectionLost.value || activePowerMode.value !== null || props.state.startup_initializing) return
+  try {
+    const res = await fetch('/api/v1/apps/catalog', { cache: 'no-store' })
+    if (!res.ok) return
+    lastAppUpdatesFetchAt = Date.now()
+    const body = (await res.json()) as {
+      packages?: Array<{
+        id: string
+        name: string
+        version: string
+        installed?: boolean
+        installed_version?: string
+        update_available?: boolean
+      }>
+    }
+    appUpdatesAvailable.value = (body.packages || [])
+      .filter((p) => Boolean(p.installed && p.update_available))
+      .map((p) => ({
+        id: p.id,
+        name: p.name || p.id,
+        installedVersion: p.installed_version || '',
+        latestVersion: p.version || '',
+      }))
   } catch {
     // Ignore transient failure.
   }
@@ -1532,6 +1591,7 @@ function teardownDesktopSession() {
   dockerTaskStore.stopPolling()
   vmTaskStore.stopStream(true)
   unifiedTaskStore.stopTaskStream()
+  unifiedTaskStore.resetTaskStore()
   closeAllVMWindows()
   closeEventSource()
   clearToasts()
@@ -1748,6 +1808,7 @@ watch(
       fetchSystemAndStorage()
       void fetchInstalledApps()
       void fetchNotifications()
+      void fetchAppUpdates()
     }
   },
 )
@@ -1773,6 +1834,7 @@ onMounted(() => {
   void fetchNotifications()
   void fetchServicesHealth()
   void fetchOnlineUpdate()
+  void fetchAppUpdates()
   if (canUseWidgets.value) {
     void fetchThermalSensors()
     void fetchAppWidgets()
@@ -1786,6 +1848,11 @@ onMounted(() => {
   if (canUseApp('virtual-machine-manager')) {
     vmTaskStore.startStream()
   }
+  unifiedTaskStore.configureTaskStoreUser({
+    username: props.state.username || '',
+    uid: props.state.uid || 0,
+    isAdmin: isAdmin.value,
+  })
   unifiedTaskStore.startTaskStream()
   fastTimer = window.setInterval(() => {
     const storageBusy = Boolean(
@@ -1810,6 +1877,11 @@ onMounted(() => {
   servicesTimer = window.setInterval(() => {
     void fetchServicesHealth()
   }, 10000)
+  appUpdatesTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void fetchAppUpdates()
+    }
+  }, 15 * 60 * 1000)
   window.setTimeout(() => {
     emit('refresh')
   }, 3000)
@@ -1820,6 +1892,9 @@ onMounted(() => {
       if (canUseWidgets.value) {
         void fetchThermalSensors()
         void fetchAppWidgets()
+      }
+      if (Date.now() - lastAppUpdatesFetchAt >= 5 * 60 * 1000) {
+        void fetchAppUpdates()
       }
     }
   }
@@ -1856,7 +1931,11 @@ onMounted(() => {
     }),
     onServerEvent('apps.changed', () => {
       void fetchInstalledApps()
+      void fetchAppUpdates()
       emit('refresh')
+    }),
+    onServerEvent('apps.catalog.updated', () => {
+      void fetchAppUpdates()
     }),
     onServerEvent('users.changed', () => {
       emit('refresh')
@@ -1920,14 +1999,38 @@ function onAppBridgeMessage(ev: MessageEvent) {
           : 'info',
       durationMs: typeof data.durationMs === 'number' ? data.durationMs : 4500,
     })
-  } else if (data.type === 'puq:open-window' && typeof data.appId === 'string' && typeof data.path === 'string') {
+  } else if (data.type === 'puq:open-file-manager' || (data.type === 'puq:open-window' && data.appId === 'file-manager')) {
+    if (canUseApp('file-manager')) {
+      const sec = typeof data.path === 'string' && data.path.trim() && data.path.trim() !== '/' ? data.path.trim() : undefined
+      openApp('file-manager', sec)
+    }
+    window.dispatchEvent(new CustomEvent('puq:close-tray'))
+  } else if (data.type === 'puq:open-window' && typeof data.appId === 'string') {
+    if (DESKTOP_APPS.some((a) => a.id === data.appId)) {
+      const sec = typeof data.section === 'string' ? data.section : typeof data.path === 'string' && data.path !== '/' ? data.path : undefined
+      openApp(data.appId as AppId, sec)
+      window.dispatchEvent(new CustomEvent('puq:close-tray'))
+      return
+    }
+    const base = `/app/${encodeURIComponent(data.appId)}`
+    const rawPath = typeof data.path === 'string' ? data.path.trim() : '/'
+    let normPath = `${base}/`
+    if (rawPath === base || rawPath.startsWith(`${base}/`)) {
+      normPath = rawPath
+    } else if (rawPath && rawPath !== '/') {
+      normPath = `${base}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`
+    }
+    const menuEntry = findMenuEntry(data.appId)
     openInstalledAppWindow({
       appId: data.appId,
-      title: typeof data.title === 'string' ? data.title : data.appId,
-      path: data.path,
-      width: typeof data.width === 'number' ? data.width : undefined,
-      height: typeof data.height === 'number' ? data.height : undefined,
+      title: typeof data.title === 'string' && data.title ? data.title : menuEntry?.title || data.appId,
+      path: normPath,
+      iconUrl: menuEntry?.iconUrl,
+      openMode: menuEntry?.openMode,
+      width: typeof data.width === 'number' ? data.width : menuEntry?.width,
+      height: typeof data.height === 'number' ? data.height : menuEntry?.height,
     })
+    window.dispatchEvent(new CustomEvent('puq:close-tray'))
   }
 }
 
@@ -1941,6 +2044,10 @@ onBeforeUnmount(() => {
   if (servicesTimer !== null) {
     window.clearInterval(servicesTimer)
     servicesTimer = null
+  }
+  if (appUpdatesTimer !== null) {
+    window.clearInterval(appUpdatesTimer)
+    appUpdatesTimer = null
   }
   while (sseUnsubs.length > 0) {
     sseUnsubs.pop()?.()
@@ -2067,6 +2174,22 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="props.state.is_admin && canUseApp('app-center') && appUpdatesAvailable.length > 0"
+          type="button"
+          data-testid="tray-app-updates-btn"
+          :title="appUpdatesTooltip"
+          class="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 transition cursor-pointer"
+          @click="openApp('app-center', 'installed')"
+        >
+          <Package class="h-3.5 w-3.5 text-emerald-300" />
+          <span class="hidden md:inline">
+            {{ appUpdatesAvailable.length === 1 ? '1 App Update' : `${appUpdatesAvailable.length} App Updates` }}
+          </span>
+          <span class="md:hidden">{{ appUpdatesAvailable.length }}</span>
+        </button>
+
+        <button
+          v-if="isAdmin"
           type="button"
           :title="`${healthOverallLabel}: ${healthOverallSummary}`"
           class="hidden lg:inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-mono transition cursor-pointer"
@@ -2100,6 +2223,15 @@ onBeforeUnmount(() => {
             {{ healthOverallLabel }}
           </span>
         </button>
+        <div
+          v-else
+          data-testid="nonadmin-nas-badge"
+          :title="state.hostname || 'PUQ-NAS'"
+          class="hidden lg:inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-black/25 px-2.5 py-1 text-[11px] font-mono text-slate-200 select-none"
+        >
+          <ShieldCheck class="h-3.5 w-3.5 text-emerald-400" />
+          <span>{{ state.hostname || 'PUQ-NAS' }}</span>
+        </div>
 
         <button
           v-if="canUseApp('file-manager') && (fileTaskStore.hasItems.value || fileTaskStore.monitorOpen.value)"
@@ -2418,16 +2550,18 @@ onBeforeUnmount(() => {
         <FileManagerApp
           v-else-if="w.appId === 'file-manager'"
           :state="state"
+          :initial-section="w.section"
         />
         <AppCenterApp
           v-else-if="w.appId === 'app-center'"
           :is-admin="isAdmin"
+          :initial-section="w.section"
           :effective-app-perms="state.effective_app_perms"
           :user-prefs="userPrefs"
           :on-save-user-prefs="savePreferences"
           @open-app-window="openInstalledAppWindow"
           @open-system-app="(id, sec) => openApp(id as AppId, sec)"
-          @apps-updated="fetchInstalledApps"
+          @apps-updated="() => { fetchInstalledApps(); fetchAppUpdates() }"
         />
         <ContainerManagerApp
           v-else-if="w.appId === 'container-manager'"
@@ -2510,6 +2644,8 @@ onBeforeUnmount(() => {
           v-else-if="w.appId === 'system-tasks'"
           :open="true"
           :initial-zone="(w.section as any) || 'all'"
+          :is-admin="isAdmin"
+          :effective-app-perms="state.effective_app_perms"
           @close="closeDesktopWindow(w)"
         />
         <div
@@ -2524,7 +2660,7 @@ onBeforeUnmount(() => {
             <PuqLogo variant="lockup" surface="dark" class="h-9" />
             <div class="border-l border-white/25 pl-3.5">
               <div class="text-sm font-bold tracking-tight">Operating System<span v-if="state.hostname" class="font-mono font-normal text-white/85"> · {{ state.hostname }}</span></div>
-              <div class="font-mono text-[11px] text-white/85">
+              <div v-if="isAdmin" class="font-mono text-[11px] text-white/85">
                 Version {{ state.os_version }} &middot; Boot {{ state.boot_version }} ({{ state.running_slot }})
               </div>
             </div>
@@ -2545,7 +2681,7 @@ onBeforeUnmount(() => {
                 {{ PUQ_GITHUB_URL }}
               </a>
             </div>
-            <div>
+            <div v-if="isAdmin">
               <span style="color: var(--puq-text-muted);">Node ID: </span>
               <span class="font-mono">{{ state.node_id }}</span>
             </div>

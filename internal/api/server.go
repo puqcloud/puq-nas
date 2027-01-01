@@ -1026,7 +1026,12 @@ func (s *Server) handleInternalSharedFolderPath(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]string{"path": p})
 }
 
-func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	if s.stage != "installer" && s.stage != "recovery" && s.runtime != nil && !s.runtime.IsLocked() {
+		if _, ok := s.requireAdminSession(w, r); !ok {
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, version.Current())
 }
 
@@ -1151,7 +1156,7 @@ func (s *Server) handleInstallerReboot(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSystemState(w http.ResponseWriter, r *http.Request) {
 	tok := readSessionToken(r)
-	state := s.runtime.StateWithIP(tok, clientIPFromRequest(r))
+	state := s.runtime.StateWithIP(tok, clientIPFromRequest(r)).SanitizeForPublic()
 	csrfToken := ""
 	if state.Authenticated && tok != "" {
 		csrfToken = deriveCSRFToken(tok)
@@ -1185,7 +1190,7 @@ func (s *Server) handleStage1Unlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go s.ensureRemoteStorageManager()
-	writeJSON(w, http.StatusOK, s.runtime.State(readSessionToken(r)))
+	writeJSON(w, http.StatusOK, s.runtime.State(readSessionToken(r)).SanitizeForPublic())
 }
 
 func isSecureRequest(r *http.Request) bool {
@@ -1274,7 +1279,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		"must_change_password": mustChange,
 		"stay_signed_in":       effectiveStay,
 		"csrf_token":           deriveCSRFToken(token),
-		"state":                s.runtime.State(token),
+		"state":                s.runtime.State(token).SanitizeForPublic(),
 	})
 	s.events.Publish("sessions.changed", nil)
 }
@@ -1336,11 +1341,92 @@ func (s *Server) handleAuthVerifyPassword(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.runtime.ValidateSession(readSessionToken(r)); !ok {
-		writeError(w, http.StatusUnauthorized, "authentication required")
+	vs, ok := s.requireSessionInfo(w, r, false)
+	if !ok {
 		return
 	}
-	s.events.ServeSSE(w, r)
+	s.events.ServeSSEWithFilter(w, r, buildPublicSSEFilter(vs))
+}
+
+func buildPublicSSEFilter(vs runtime.ValidatedSession) func(events.Event) (events.Event, bool) {
+	if vs.IsAdmin {
+		return nil
+	}
+	return func(evt events.Event) (events.Event, bool) {
+		payloadMap := ssePayloadAsMap(evt.Payload)
+		switch evt.Type {
+		case "job.updated", "job.progress":
+			owner, _ := payloadMap["owner"].(string)
+			ownerUID := sseIntField(payloadMap["owner_uid"])
+			if owner != "" {
+				return evt, strings.EqualFold(strings.TrimSpace(owner), vs.Username)
+			}
+			return evt, ownerUID > 0 && vs.UID > 0 && ownerUID == vs.UID
+		case "docker.tasks":
+			return evt, vs.HasAnyApp(runtime.AppContainerManager)
+		case "vms.operations":
+			return evt, vs.HasAnyApp(runtime.AppVirtualMachineManager)
+		case "apps.progress", "apps.catalog.updated":
+			return evt, vs.HasAnyApp(runtime.AppAppCenter)
+		case "system.update", "drivers.progress":
+			return evt, false
+		case "system.sensors", "system.fans":
+			return evt, vs.HasAnyApp(runtime.AppWidgets, runtime.AppControlPanel, runtime.AppResourceMonitor)
+		case "user.preferences":
+			if uname, _ := payloadMap["username"].(string); uname != "" {
+				return evt, strings.EqualFold(strings.TrimSpace(uname), vs.Username)
+			}
+			return evt, false
+		case "apps.tray.updated":
+			if uname, _ := payloadMap["user"].(string); uname != "" {
+				return evt, strings.EqualFold(strings.TrimSpace(uname), vs.Username)
+			}
+			return evt, true
+		case "sessions.changed", "users.changed", "groups.changed":
+			evt.Payload = nil
+			return evt, true
+		default:
+			return evt, true
+		}
+	}
+}
+
+func ssePayloadAsMap(payload any) map[string]any {
+	if payload == nil {
+		return nil
+	}
+	if m, ok := payload.(map[string]any); ok {
+		return m
+	}
+	if m, ok := payload.(map[string]string); ok {
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if json.Unmarshal(raw, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func sseIntField(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
 }
 
 func (s *Server) handleNotificationsList(w http.ResponseWriter, r *http.Request) {
@@ -1533,7 +1619,7 @@ func (s *Server) handleAuthChangePassword(w http.ResponseWriter, r *http.Request
 	s.events.Publish("sessions.changed", map[string]string{"username": username})
 	s.emitAuditLog(username, "password_changed", fmt.Sprintf("client_ip=%s other_sessions_revoked=true", clientIP))
 	s.emitSystemNotification("Security", "auth.password_changed", "info", "Account password changed", fmt.Sprintf("Password for account %q was changed; other active sessions were signed out.", username), "personal", "account")
-	writeJSON(w, http.StatusOK, s.runtime.State(activeTok))
+	writeJSON(w, http.StatusOK, s.runtime.State(activeTok).SanitizeForPublic())
 }
 
 func (s *Server) handleGetUserPreferences(w http.ResponseWriter, r *http.Request) {
@@ -1715,7 +1801,7 @@ func (s *Server) handleSystemTelemetry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"telemetry": s.sampler.Sample(),
 		"sessions":  sessions,
-		"state":     s.runtime.State(tok),
+		"state":     s.runtime.State(tok).SanitizeForPublic(),
 	})
 }
 

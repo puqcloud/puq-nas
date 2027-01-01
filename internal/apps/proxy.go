@@ -58,6 +58,10 @@ func (s *Server) handleAppProxy(w http.ResponseWriter, r *http.Request) {
 		subPath = "/"
 	}
 	cleanSub := path.Clean("/" + subPath)
+	if cleanSub == "/_puq" || strings.HasPrefix(cleanSub, "/_puq/") {
+		s.writeProxyError(w, r, appID, app, theme, http.StatusNotFound, "endpoint not found")
+		return
+	}
 
 	matchedWin, matched := matchAppWindow(app.Manifest.Windows, cleanSub)
 	windowID := matchedWin.ID
@@ -107,6 +111,7 @@ func (s *Server) handleAppProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	tr := s.getOrCreateProxyTransport(paths.AppSocket)
 	appBasePath := "/app/" + appID + "/"
+	cspNonce := sanitizeCSPNonce(r.Header.Get("X-PUQ-CSP-Nonce"))
 	rev := &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1,
@@ -125,10 +130,21 @@ func (s *Server) handleAppProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			req.Header.Set("X-PUQ-Theme", theme)
 			req.Header.Set("X-PUQ-Language", lang)
+			req.Header.Set("X-PUQ-Locale", lang)
+			if cspNonce != "" {
+				req.Header.Set("X-PUQ-CSP-Nonce", cspNonce)
+			} else {
+				req.Header.Del("X-PUQ-CSP-Nonce")
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Referrer-Policy")
 			resp.Header.Del("Content-Security-Policy")
+			if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+				resp.Header.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+				resp.Header.Set("Pragma", "no-cache")
+				resp.Header.Set("Expires", "0")
+			}
 			if cookies := resp.Header.Values("Set-Cookie"); len(cookies) > 0 {
 				resp.Header.Del("Set-Cookie")
 				for _, sc := range cookies {
@@ -177,6 +193,20 @@ func prefersHTMLAppError(r *http.Request) bool {
 	}
 	accept := strings.ToLower(r.Header.Get("Accept"))
 	return strings.Contains(accept, "text/html")
+}
+
+func sanitizeCSPNonce(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 16 || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '_' || c == '-') {
+			return ""
+		}
+	}
+	return s
 }
 
 func sanitizeProxyDetail(raw string) string {
@@ -311,10 +341,20 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 	}
 
 	spinnerHTML := `<img src="/branding/puq-cube-64.webp" alt="" width="28" height="28" style="object-fit:contain;flex-shrink:0;" />`
-	reloadScript := ""
+	refreshMeta := ""
 	if autoReloadMs > 0 {
 		spinnerHTML = `<img src="/branding/loaders/puq-loader-float.webp" alt="" width="44" height="44" style="object-fit:contain;flex-shrink:0;" />`
-		reloadScript = fmt.Sprintf(`<script>setTimeout(function(){window.location.reload();},%d);</script>`, autoReloadMs)
+		refreshSec := (autoReloadMs + 999) / 1000
+		if refreshSec < 1 {
+			refreshSec = 1
+		}
+		refreshMeta = fmt.Sprintf("\n  <meta http-equiv=\"refresh\" content=\"%d\" />", refreshSec)
+	}
+
+	cspNonce := sanitizeCSPNonce(r.Header.Get("X-PUQ-CSP-Nonce"))
+	styleAttr := ""
+	if cspNonce != "" {
+		styleAttr = fmt.Sprintf(` nonce="%s"`, html.EscapeString(cspNonce))
 	}
 
 	detailText := sanitizeProxyDetail(msg)
@@ -322,14 +362,20 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 		detailText = cleanErr + "\n" + detailText
 	}
 
+	pageLang := "en"
+	if s.mgr != nil {
+		if l := strings.TrimSpace(s.mgr.ResolveUserLanguage(r.Header.Get("X-PUQ-User"))); l != "" {
+			pageLang = l
+		}
+	}
 	page := fmt.Sprintf(`<!doctype html>
-<html lang="en">
+<html lang="%s">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />%s
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
   <title>%s</title>
-  <style>
+  <style%s>
     :root { color-scheme: %s; }
     * { box-sizing: border-box; }
     body {
@@ -354,6 +400,7 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
       font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
     }
     .actions { display: flex; align-items: center; gap: 10px; }
+    .retry-form { margin: 0; display: inline; }
     button {
       cursor: pointer; border: 0; border-radius: 10px; padding: 8px 16px;
       font-size: 13px; font-weight: 600; background: #0077e6; color: #ffffff;
@@ -377,13 +424,15 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
     <p>%s</p>
     <pre class="detail">%s</pre>
     <div class="actions">
-      <button type="button" onclick="window.location.reload()">Retry Now</button>
+      <form class="retry-form" method="get" action=""><button type="submit">Retry Now</button></form>
     </div>
   </main>
-  %s
 </body>
 </html>`,
+		html.EscapeString(pageLang),
+		refreshMeta,
 		html.EscapeString(title),
+		styleAttr,
 		func() string {
 			if isLight {
 				return "light"
@@ -401,7 +450,6 @@ func (s *Server) writeProxyError(w http.ResponseWriter, r *http.Request, appID s
 		html.EscapeString(title),
 		html.EscapeString(summary),
 		html.EscapeString(detailText),
-		reloadScript,
 	)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

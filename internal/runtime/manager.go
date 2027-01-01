@@ -105,20 +105,39 @@ type SystemState struct {
 	MustChangePassword     bool              `json:"must_change_password"`
 	TwoFASetupRequired     bool              `json:"two_fa_setup_required"`
 	Hostname               string            `json:"hostname"`
-	NodeID                 string            `json:"node_id"`
-	OSVersion              string            `json:"os_version"`
-	BootVersion            string            `json:"boot_version"`
+	NodeID                 string            `json:"node_id,omitempty"`
+	OSVersion              string            `json:"os_version,omitempty"`
+	BootVersion            string            `json:"boot_version,omitempty"`
 	MinBootVersion         string            `json:"min_boot_version,omitempty"`
-	ActiveSlot             string            `json:"active_slot"`
-	PendingSlot            string            `json:"pending_slot"`
+	ActiveSlot             string            `json:"active_slot,omitempty"`
+	PendingSlot            string            `json:"pending_slot,omitempty"`
 	PendingVersion         string            `json:"pending_version,omitempty"`
-	RunningSlot            string            `json:"running_slot"`
-	BootAttempts           int               `json:"boot_attempts"`
+	RunningSlot            string            `json:"running_slot,omitempty"`
+	BootAttempts           int               `json:"boot_attempts,omitempty"`
 	LastRollbackReason     string            `json:"last_rollback_reason,omitempty"`
-	SwapActive             bool              `json:"swap_active"`
-	MD0ReadOnly            bool              `json:"md0_ro"`
+	SwapActive             bool              `json:"swap_active,omitempty"`
+	MD0ReadOnly            bool              `json:"md0_ro,omitempty"`
 	StartupInitializing    bool              `json:"startup_initializing,omitempty"`
 	StartupPhase           string            `json:"startup_phase,omitempty"`
+}
+
+// SanitizeForPublic strips internal version, slot, and node fields when Stage 2 is active and the caller is not an administrator.
+func (st SystemState) SanitizeForPublic() SystemState {
+	if !st.Locked && !st.IsAdmin {
+		st.NodeID = ""
+		st.OSVersion = ""
+		st.BootVersion = ""
+		st.MinBootVersion = ""
+		st.ActiveSlot = ""
+		st.PendingSlot = ""
+		st.PendingVersion = ""
+		st.RunningSlot = ""
+		st.BootAttempts = 0
+		st.LastRollbackReason = ""
+		st.SwapActive = false
+		st.MD0ReadOnly = false
+	}
+	return st
 }
 
 // Manager coordinates Stage 1/2 unlock, auth sessions, encrypted swap, and A/B updates.

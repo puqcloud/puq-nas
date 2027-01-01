@@ -844,6 +844,13 @@ export interface HotSpareView {
   created_at: string
 }
 
+export interface VolumeUsageCategory {
+  name: string
+  label: string
+  bytes: number
+  subvolume?: string
+}
+
 export interface VolumeUsageInfo {
   volume_id: string
   device_size_bytes: number
@@ -854,6 +861,9 @@ export interface VolumeUsageInfo {
   system_used_bytes: number
   free_estimated_bytes: number
   subvolumes: string[]
+  top_level_subvolumes?: string[]
+  snapshot_count?: number
+  categories?: VolumeUsageCategory[]
   raw_output: string
 }
 
@@ -1349,7 +1359,7 @@ export interface SharedFolderView {
 export interface FileRoot {
   id: string
   name: string
-  kind: 'shared_folder' | 'user_home' | 'homes_root' | 'remote' | 'external' | string
+  kind: 'shared_folder' | 'user_home' | 'homes_root' | 'remote' | 'external' | 'volume_root' | string
   virtual_path: string
   real_path: string
   permission: 'read_write' | 'read_only' | string

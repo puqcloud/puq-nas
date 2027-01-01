@@ -77,6 +77,33 @@ func resolveSeaBIOSSplashPath(splash string) string {
 	}
 }
 
+func escapeQEMUDrivePath(p string) string {
+	return strings.ReplaceAll(p, ",", ",,")
+}
+
+func preferredCDROMIDEUnit(slot string, idx int) (int, int) {
+	switch strings.ToLower(strings.TrimSpace(slot)) {
+	case "ide0":
+		return 0, 0
+	case "ide1":
+		return 0, 1
+	case "ide2":
+		return 1, 0
+	case "ide3":
+		return 1, 1
+	default:
+		return (idx + 2) / 2, (idx + 2) % 2
+	}
+}
+
+func preferredCDROMSATAPort(slot string, idx int) int {
+	low := strings.ToLower(strings.TrimSpace(slot))
+	if strings.HasPrefix(low, "sata") && len(low) == 5 && low[4] >= '0' && low[4] <= '5' {
+		return int(low[4] - '0')
+	}
+	return (idx + 2) % 6
+}
+
 // BuildQEMUArgs constructs the deterministic qemu-system-x86_64 argument list from VMConfig.
 func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 	args := []string{
@@ -231,8 +258,8 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 		secboot := cfg.Hardware.EFIDisk != nil && cfg.Hardware.EFIDisk.PreEnrolledKeys
 		codePath := resolveOVMFCodePath(cfg.Options.BootSplash, secboot)
 		args = append(args,
-			"-drive", fmt.Sprintf("if=pflash,unit=0,format=raw,readonly=on,file=%s", codePath),
-			"-drive", fmt.Sprintf("if=pflash,unit=1,format=raw,file=%s", p.EFIVarsPath),
+			"-drive", fmt.Sprintf("if=pflash,unit=0,format=raw,readonly=on,file=%s", escapeQEMUDrivePath(codePath)),
+			"-drive", fmt.Sprintf("if=pflash,unit=1,format=raw,file=%s", escapeQEMUDrivePath(p.EFIVarsPath)),
 			"-boot", "strict=on,menu=on",
 		)
 	} else {
@@ -312,10 +339,37 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 			nextBootIdx++
 		}
 	}
-	assignBootIndex := func(devID string) string {
-		if len(bootIdxMap) == 0 {
-			return ""
+	if len(bootIdxMap) == 0 {
+		if len(cfg.Hardware.Disks) > 0 && p.DiskPaths[cfg.Hardware.Disks[0].ID] != "" {
+			bootIdxMap[cfg.Hardware.Disks[0].ID] = nextBootIdx
+			nextBootIdx++
 		}
+		for _, cd := range cfg.Hardware.CDROMs {
+			if cd.Slot != "" && p.ISOPaths[cd.Slot] != "" {
+				if _, exists := bootIdxMap[cd.Slot]; !exists {
+					bootIdxMap[cd.Slot] = nextBootIdx
+					nextBootIdx++
+				}
+			}
+		}
+		for _, d := range cfg.Hardware.Disks {
+			if p.DiskPaths[d.ID] != "" {
+				if _, exists := bootIdxMap[d.ID]; !exists {
+					bootIdxMap[d.ID] = nextBootIdx
+					nextBootIdx++
+				}
+			}
+		}
+		for _, cd := range cfg.Hardware.CDROMs {
+			if cd.Slot != "" {
+				if _, exists := bootIdxMap[cd.Slot]; !exists {
+					bootIdxMap[cd.Slot] = nextBootIdx
+					nextBootIdx++
+				}
+			}
+		}
+	}
+	assignBootIndex := func(devID string) string {
 		if idx, ok := bootIdxMap[devID]; ok {
 			return fmt.Sprintf(",bootindex=%d", idx)
 		}
@@ -396,7 +450,7 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 				aio = "threads"
 			}
 		}
-		driveArg := fmt.Sprintf("file=%s,if=none,id=drive-%s,format=%s,cache=%s", hostPath, d.ID, format, cache)
+		driveArg := fmt.Sprintf("file=%s,if=none,id=drive-%s,format=%s,cache=%s", escapeQEMUDrivePath(hostPath), d.ID, format, cache)
 		if d.ReadOnly {
 			driveArg += ",readonly=on"
 		}
@@ -475,32 +529,38 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 		}
 	}
 
-	// CD/DVD ISO Drives
+	// CD/DVD ISO Drives (always attach configured optical slots, even when empty, so live media insert works)
+	seenCDSlots := make(map[string]bool, len(cfg.Hardware.CDROMs))
 	for idx, cd := range cfg.Hardware.CDROMs {
-		isoPath := p.ISOPaths[cd.Slot]
-		if isoPath == "" {
+		slot := strings.TrimSpace(cd.Slot)
+		if slot == "" || seenCDSlots[slot] {
 			continue
 		}
-		driveArg := fmt.Sprintf("file=%s,if=none,id=drive-%s,media=cdrom,readonly=on", isoPath, cd.Slot)
-		args = append(args, "-drive", driveArg)
-		bootOpt := assignBootIndex(cd.Slot)
-		if len(bootIdxMap) == 0 && cd.Role == "boot" {
-			bootOpt = ",bootindex=2"
+		seenCDSlots[slot] = true
+		isoPath := p.ISOPaths[slot]
+		var driveArg string
+		if isoPath != "" {
+			driveArg = fmt.Sprintf("file=%s,if=none,id=drive-%s,media=cdrom,format=raw,readonly=on,file.locking=off", escapeQEMUDrivePath(isoPath), slot)
+		} else {
+			driveArg = fmt.Sprintf("if=none,id=drive-%s,media=cdrom,readonly=on", slot)
 		}
-		if strings.HasPrefix(strings.ToLower(cd.Slot), "sata") || isQ35 {
+		args = append(args, "-drive", driveArg)
+		bootOpt := assignBootIndex(slot)
+		if strings.HasPrefix(strings.ToLower(slot), "sata") || isQ35 {
 			bus := "ahci0"
 			if isQ35 {
 				bus = "ide"
 			}
-			port := (idx + 2) % 6
-			for usedAHCI[port] {
+			port := preferredCDROMSATAPort(slot, idx)
+			for tries := 0; tries < 6 && usedAHCI[port]; tries++ {
 				port = (port + 1) % 6
 			}
 			usedAHCI[port] = true
-			args = append(args, "-device", fmt.Sprintf("ide-cd,bus=%s.%d,drive=drive-%s,id=%s%s", bus, port, cd.Slot, cd.Slot, bootOpt))
+			args = append(args, "-device", fmt.Sprintf("ide-cd,bus=%s.%d,drive=drive-%s,id=%s%s", bus, port, slot, slot, bootOpt))
 		} else {
-			ideBus, ideUnit := (idx+2)/2, (idx+2)%2
-			for _, cand := range [][2]int{{ideBus, ideUnit}, {1, 0}, {1, 1}, {0, 1}, {0, 0}} {
+			prefBus, prefUnit := preferredCDROMIDEUnit(slot, idx)
+			ideBus, ideUnit := prefBus, prefUnit
+			for _, cand := range [][2]int{{prefBus, prefUnit}, {1, 0}, {1, 1}, {0, 1}, {0, 0}} {
 				key := fmt.Sprintf("ide.%d:%d", cand[0], cand[1])
 				if !usedIDE[key] {
 					ideBus, ideUnit = cand[0], cand[1]
@@ -508,7 +568,7 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 					break
 				}
 			}
-			args = append(args, "-device", fmt.Sprintf("ide-cd,bus=ide.%d,unit=%d,drive=drive-%s,id=%s%s", ideBus, ideUnit, cd.Slot, cd.Slot, bootOpt))
+			args = append(args, "-device", fmt.Sprintf("ide-cd,bus=ide.%d,unit=%d,drive=drive-%s,id=%s%s", ideBus, ideUnit, slot, slot, bootOpt))
 		}
 	}
 
@@ -518,7 +578,7 @@ func BuildQEMUArgs(cfg *VMConfig, p ResolvedVMPaths) []string {
 		if cfg.Hardware.CloudInit != nil && cfg.Hardware.CloudInit.Slot != "" {
 			slot = cfg.Hardware.CloudInit.Slot
 		}
-		args = append(args, "-drive", fmt.Sprintf("file=%s,if=none,id=drive-cloudinit,media=cdrom,readonly=on", p.CloudInit))
+		args = append(args, "-drive", fmt.Sprintf("file=%s,if=none,id=drive-cloudinit,media=cdrom,format=raw,readonly=on,file.locking=off", escapeQEMUDrivePath(p.CloudInit)))
 		if isQ35 || strings.HasPrefix(slot, "sata") {
 			bus := "ahci0"
 			if isQ35 {

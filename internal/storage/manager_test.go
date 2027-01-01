@@ -47,13 +47,19 @@ Data,single: Size:1073741824, Used:524288000 (48.83%)
 Metadata,DUP: Size:1073741824, Used:81920000 (7.63%)
 System,DUP: Size:16777216, Used:16384 (0.10%)
 `
-	subRaw := "ID 256 gen 12 top level 5 path @shares\n"
+	subRaw := "ID 256 gen 12 top level 5 path @shares\nID 257 gen 14 top level 5 path @puq-apps\nID 260 gen 55 top level 257 path @puq-apps/puq-nas-app-backup-center/slots/backup_storage/jobs/job-1/versions/2026-12-30_082442\n"
 	info := parseBtrfsUsageText("vefb13d14", sample, subRaw)
 	if info.DeviceSizeBytes != 36238786560 || info.AllocatedBytes != 2164260864 || info.DataUsedBytes != 524288000 || info.MetadataUsedBytes != 81920000 {
 		t.Fatalf("unexpected usage parse: %+v", info)
 	}
-	if len(info.Subvolumes) != 1 || info.Subvolumes[0] != "@shares" {
+	if len(info.Subvolumes) != 3 || info.Subvolumes[0] != "@shares" {
 		t.Fatalf("unexpected subvolumes: %+v", info.Subvolumes)
+	}
+	if len(info.TopLevelSubvolumes) != 2 || info.TopLevelSubvolumes[0] != "@shares" || info.TopLevelSubvolumes[1] != "@puq-apps" {
+		t.Fatalf("unexpected top-level subvolumes: %+v", info.TopLevelSubvolumes)
+	}
+	if info.SnapshotCount != 1 {
+		t.Fatalf("expected SnapshotCount=1, got %d", info.SnapshotCount)
 	}
 	disk, num := partitionDiskAndNumber("/dev/nvme0n1p3")
 	if disk != "/dev/nvme0n1" || num != 3 {

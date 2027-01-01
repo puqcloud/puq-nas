@@ -3,18 +3,21 @@
 package vm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1325,5 +1328,243 @@ func TestFullCloneVM(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dstDir, "tpm", "tpm2-00.permall")); err != nil || string(data) != "TPM-STATE" {
 		t.Fatalf("expected tpm state copied to clone, err=%v data=%q", err, string(data))
+	}
+}
+
+func TestDatastoreDeduplicationInspectAndForceDetachDelete(t *testing.T) {
+	m, _ := newComprehensiveTestManager(t)
+	ctx := context.Background()
+
+	// 1. AddDatastore must reject duplicate folder path
+	if _, err := m.AddDatastore(ctx, AddDatastoreRequest{
+		Name: "Dup Pool",
+		Type: "folder",
+		Path: m.datastores["ds1"].Path,
+	}); err == nil {
+		t.Fatal("expected duplicate path AddDatastore to fail")
+	}
+
+	// 2. Simulate legacy duplicate datastore sharing ds1.Path
+	m.mu.Lock()
+	ds1Path := m.datastores["ds1"].Path
+	m.datastores["ds-dup"] = &VMDatastore{
+		ID:           "ds-dup",
+		Name:         "Dup Pool",
+		Type:         "folder",
+		Scope:        "local",
+		Enabled:      true,
+		ContentTypes: []string{"images", "iso", "backup"},
+		Path:         ds1Path,
+		Mounted:      true,
+		Status:       "healthy",
+		CreatedAt:    "2026-12-30T00:00:00Z",
+	}
+	m.mu.Unlock()
+
+	vmUUID := "44444444-4444-4444-8444-444444444444"
+	diskRel := filepath.ToSlash(filepath.Join("vms", vmUUID, "disks", "disk-dup.qcow2"))
+	diskAbs := filepath.Join(ds1Path, filepath.FromSlash(diskRel))
+	if err := os.MkdirAll(filepath.Dir(diskAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diskAbs, []byte("fake-qcow2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	vm1, err := m.CreateVM(ctx, VMConfig{
+		UUID:      vmUUID,
+		Name:      "inspect-dup-vm",
+		StorageID: "ds1",
+		Hardware: VMHardware{
+			MemoryMB: 512,
+			Sockets:  1,
+			Cores:    1,
+			Machine:  "q35",
+			Disks: []VMDisk{
+				{ID: "scsi0", StorageID: "ds-dup", VolumeRef: diskRel, Format: "qcow2", Controller: "virtio-scsi-single", SizeBytes: 16 * 1024 * 1024},
+			},
+		},
+		Options: VMOptions{
+			BootOrder: []VMBootEntry{{Device: "scsi0", Enabled: true}},
+		},
+	}, "admin")
+	if err != nil {
+		t.Fatalf("CreateVM: %v", err)
+	}
+
+	// Inspecting ds1 must NOT mark the disk on ds-dup (same host Path) as Orphan/Unattached
+	contents, err := m.InspectDatastoreContents(ctx, "ds1")
+	if err != nil {
+		t.Fatalf("InspectDatastoreContents(ds1): %v", err)
+	}
+	if len(contents.Disks) != 1 || contents.Disks[0].Orphan || contents.Disks[0].VMUUID != vm1.UUID {
+		t.Fatalf("expected attached disk owned by %s, got %+v", vm1.UUID, contents.Disks)
+	}
+
+	// Removing ds-dup must succeed without "still contains VM folders" when ds1 shares Path and VM is moved to ds1
+	m.deduplicateDatastoresByPath()
+	m.mu.RLock()
+	_, dupExists := m.datastores["ds-dup"]
+	updatedVM := m.vms[vm1.UUID]
+	m.mu.RUnlock()
+	if dupExists {
+		t.Fatal("expected ds-dup to be consolidated by deduplicateDatastoresByPath")
+	}
+	if updatedVM.Hardware.Disks[0].StorageID != "ds1" {
+		t.Fatalf("expected disk storage_id rewritten to ds1, got %q", updatedVM.Hardware.Disks[0].StorageID)
+	}
+
+	// 3. Test DELETE /api/v1/vms/images conflict & force=1 detach-and-delete
+	m.mu.RLock()
+	diskPath, err := m.resolveDiskHostPathLocked(updatedVM, updatedVM.Hardware.Disks[0])
+	m.mu.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := m.Handler()
+	reqConflict := httptest.NewRequest(http.MethodDelete, "/api/v1/vms/images?path="+diskPath+"&sync=1", nil)
+	reqConflict.Header.Set("X-PUQ-User", "admin")
+	reqConflict.Header.Set("X-PUQ-Is-Admin", "true")
+	recConflict := httptest.NewRecorder()
+	h.ServeHTTP(recConflict, reqConflict)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict without force=1, got %d (%s)", recConflict.Code, recConflict.Body.String())
+	}
+	if !strings.Contains(recConflict.Body.String(), `"vm_running":false`) {
+		t.Fatalf("expected structured vm_running:false in 409 body, got %s", recConflict.Body.String())
+	}
+
+	// Running VM must block even force=1
+	m.runMu.Lock()
+	m.running[vm1.UUID] = &vmRuntimeState{VMUUID: vm1.UUID, Status: "running"}
+	m.runMu.Unlock()
+	reqRunning := httptest.NewRequest(http.MethodDelete, "/api/v1/vms/images?path="+diskPath+"&force=1&sync=1", nil)
+	reqRunning.Header.Set("X-PUQ-User", "admin")
+	reqRunning.Header.Set("X-PUQ-Is-Admin", "true")
+	recRunning := httptest.NewRecorder()
+	h.ServeHTTP(recRunning, reqRunning)
+	if recRunning.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict when VM is running even with force=1, got %d (%s)", recRunning.Code, recRunning.Body.String())
+	}
+
+	// Stopped VM + force=1 must detach disk and delete file
+	m.runMu.Lock()
+	delete(m.running, vm1.UUID)
+	m.runMu.Unlock()
+	reqForce := httptest.NewRequest(http.MethodDelete, "/api/v1/vms/images?path="+diskPath+"&force=1&sync=1", nil)
+	reqForce.Header.Set("X-PUQ-User", "admin")
+	reqForce.Header.Set("X-PUQ-Is-Admin", "true")
+	recForce := httptest.NewRecorder()
+	h.ServeHTTP(recForce, reqForce)
+	if recForce.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on force=1 detach-and-delete, got %d (%s)", recForce.Code, recForce.Body.String())
+	}
+	if _, err := os.Stat(diskPath); !os.IsNotExist(err) {
+		t.Fatalf("expected disk file %s deleted, err=%v", diskPath, err)
+	}
+	m.mu.RLock()
+	afterVM := m.vms[vm1.UUID]
+	m.mu.RUnlock()
+	if len(afterVM.Hardware.Disks) != 0 || len(afterVM.Options.BootOrder) != 0 {
+		t.Fatalf("expected disk detached and removed from BootOrder, got disks=%+v boot=%+v", afterVM.Hardware.Disks, afterVM.Options.BootOrder)
+	}
+}
+
+func TestCDROMSharedISOLockingEmptyDriveBootIndexAndQMP(t *testing.T) {
+	cfg := &VMConfig{
+		UUID: "33333333-3333-4333-8333-333333333333",
+		Name: "cdrom-parity",
+		Hardware: VMHardware{
+			MemoryMB: 2048,
+			Sockets:  1,
+			Cores:    2,
+			BIOS:     "ovmf",
+			Machine:  "q35",
+			SCSIHW:   "virtio-scsi-single",
+			Disks: []VMDisk{
+				{ID: "scsi0", Format: "qcow2", Controller: "virtio-scsi-single"},
+			},
+			CDROMs: []VMCDROM{
+				{Slot: "ide2", ISOPath: "isos/win,11.iso", Role: "boot"},
+				{Slot: "ide3", Role: "driver"},
+			},
+		},
+	}
+	args := BuildQEMUArgs(cfg, ResolvedVMPaths{
+		VMDir:       "/tmp/vm-cd",
+		EFIVarsPath: "/tmp/vm-cd/efivars.fd",
+		DiskPaths:   map[string]string{"scsi0": "/tmp/vm-cd/scsi0.qcow2"},
+		ISOPaths:    map[string]string{"ide2": "/mnt/volumes/v1/@puq-vms/isos/win,11.iso"},
+	})
+	joined := strings.Join(args, " ")
+
+	for _, want := range []string{
+		"file=/mnt/volumes/v1/@puq-vms/isos/win,,11.iso,if=none,id=drive-ide2,media=cdrom,format=raw,readonly=on,file.locking=off",
+		"if=none,id=drive-ide3,media=cdrom,readonly=on",
+		"id=ide2,bootindex=2",
+		"id=ide3,bootindex=3",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected QEMU args to contain %q\ngot: %s", want, joined)
+		}
+	}
+
+	// Verify QMP CD-ROM swap/eject uses QEMU 10 blockdev-* commands (never removed "change" command)
+	sockPath := filepath.Join(t.TempDir(), "qmp.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var cmds []string
+	var cmdsMu sync.Mutex
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte(`{"QMP":{"version":{"qemu":{"major":10,"minor":0,"micro":0}},"capabilities":["oob"]}}` + "\n"))
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			var req struct {
+				Execute string `json:"execute"`
+			}
+			if json.Unmarshal(sc.Bytes(), &req) == nil && req.Execute != "" {
+				cmdsMu.Lock()
+				cmds = append(cmds, req.Execute)
+				cmdsMu.Unlock()
+			}
+			_, _ = conn.Write([]byte(`{"return":{}}` + "\n"))
+		}
+	}()
+
+	qmp, err := DialQMP(context.Background(), sockPath)
+	if err != nil {
+		t.Fatalf("DialQMP: %v", err)
+	}
+	if err := qmpChangeCDROM(context.Background(), qmp, "ide2", "/mnt/volumes/v1/@puq-vms/isos/ubuntu.iso"); err != nil {
+		t.Fatalf("qmpChangeCDROM: %v", err)
+	}
+	if err := qmpEjectCDROM(context.Background(), qmp, "ide2"); err != nil {
+		t.Fatalf("qmpEjectCDROM: %v", err)
+	}
+	_ = qmp.Close()
+	<-done
+
+	cmdsMu.Lock()
+	gotCmds := strings.Join(cmds, ",")
+	cmdsMu.Unlock()
+	if strings.Contains(gotCmds, ",change,") || strings.HasSuffix(gotCmds, ",change") {
+		t.Fatalf("unexpected deprecated QMP 'change' command in sequence: %s", gotCmds)
+	}
+	for _, wantCmd := range []string{"qmp_capabilities", "blockdev-open-tray", "blockdev-remove-medium", "blockdev-add", "blockdev-insert-medium", "blockdev-close-tray"} {
+		if !strings.Contains(gotCmds, wantCmd) {
+			t.Fatalf("expected QMP sequence to contain %q, got %s", wantCmd, gotCmds)
+		}
 	}
 }

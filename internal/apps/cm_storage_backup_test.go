@@ -475,3 +475,37 @@ func TestMoveAndDeleteCMBackupAsyncAndStagingFilter(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestComposeOverridePreservesImageTags(t *testing.T) {
+	compose := `services:
+  web:
+    image: app:v80.1
+    ports:
+      - "80:80"
+    networks:
+      - app_net
+    volumes:
+      - /old/data:/var/lib/data
+networks:
+  app_net:
+    driver: bridge
+`
+	out := applyCMComposeRestoreOverrides(
+		compose,
+		map[string]string{"80": "8080"},
+		map[string]string{"app_net": "restored_net"},
+		map[string]string{"/old/data": "/mnt/vol1/new_data"},
+	)
+	if !strings.Contains(out, "image: app:v80.1") {
+		t.Fatalf("image tag was corrupted by port override:\n%s", out)
+	}
+	if !strings.Contains(out, `"8080:80"`) {
+		t.Fatalf("expected port 80 overridden to 8080:\n%s", out)
+	}
+	if !strings.Contains(out, "restored_net") {
+		t.Fatalf("expected network overridden:\n%s", out)
+	}
+	if !strings.Contains(out, "/mnt/vol1/new_data:/var/lib/data") {
+		t.Fatalf("expected volume path overridden:\n%s", out)
+	}
+}

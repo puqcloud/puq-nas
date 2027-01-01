@@ -5,9 +5,12 @@ package api
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -547,8 +550,11 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 			}
 			h.Set("Content-Security-Policy", iconCSP)
 		} else if snap.EnableCSPHeader {
+			cspNonce := generateCSPNonce()
+			r = r.WithContext(withCSPNonce(r.Context(), cspNonce))
 			csp := fmt.Sprintf(
-				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors %s",
+				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'nonce-%s'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors %s",
+				cspNonce,
 				frameAncestors,
 			)
 			if isAppRoute {
@@ -566,7 +572,8 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 					}
 				}
 				csp = fmt.Sprintf(
-					"default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors %s",
+					"default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'nonce-%s'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors %s",
+					cspNonce,
 					connectSrc,
 					frameAncestors,
 				)
@@ -598,6 +605,31 @@ func securityMiddleware(snapFn func() runtime.SecurityPublicSnapshot, next http.
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+type cspNonceKeyType struct{}
+
+func generateCSPNonce() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return base64.RawStdEncoding.EncodeToString([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	}
+	return base64.RawStdEncoding.EncodeToString(raw[:])
+}
+
+func withCSPNonce(ctx context.Context, nonce string) context.Context {
+	if ctx == nil || nonce == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, cspNonceKeyType{}, nonce)
+}
+
+func cspNonceFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(cspNonceKeyType{}).(string)
+	return v
 }
 
 func isMutatingMethod(method string) bool {

@@ -329,7 +329,7 @@ async function enqueueUploads(
     const id = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     const rawRel = (it.relativePath || it.file.name).replace(/\\/g, '/')
     const rel = rawRel && rawRel !== it.file.name ? rawRel : ''
-    uploads.value.unshift({
+    const item = reactive<ClientUploadItem>({
       id,
       name: it.file.name,
       dest,
@@ -341,6 +341,7 @@ async function enqueueUploads(
       etaSeconds: 0,
       status: 'queued',
     })
+    uploads.value.unshift(item)
     pendingUploadPayloads.set(id, { file: it.file, relativePath: rel, dest, policy })
   }
   drainUploadQueue()
@@ -373,7 +374,7 @@ async function triggerDownload(paths: string[], label?: string, sizeHint = 0) {
       ? paths[0].split('/').filter(Boolean).pop() || 'download'
       : `download-${paths.length}-items.zip`)
 
-  const item: ClientDownloadItem = {
+  const item = reactive<ClientDownloadItem>({
     id: `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: dlName,
     paths: paths.slice(),
@@ -381,7 +382,7 @@ async function triggerDownload(paths: string[], label?: string, sizeHint = 0) {
     sizeBytes: sizeHint,
     loadedBytes: 0,
     startedAt: new Date().toISOString(),
-  }
+  })
   downloads.value.unshift(item)
 
   const qs = new URLSearchParams()

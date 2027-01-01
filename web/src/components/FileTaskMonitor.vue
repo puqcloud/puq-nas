@@ -207,10 +207,10 @@ function clearActiveTab() {
           <ArrowUpFromLine class="h-3.5 w-3.5" />
           <span>Upload Queue</span>
           <span
-            v-if="uploads.length"
+            v-if="activeUploadCount > 0"
             class="rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold"
           >
-            {{ activeUploadCount || uploads.length }}
+            {{ activeUploadCount }}
           </span>
         </button>
 
@@ -227,10 +227,10 @@ function clearActiveTab() {
           <ArrowDownToLine class="h-3.5 w-3.5" />
           <span>Download Queue</span>
           <span
-            v-if="downloads.length"
+            v-if="activeDownloadCount > 0"
             class="rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold"
           >
-            {{ activeDownloadCount || downloads.length }}
+            {{ activeDownloadCount }}
           </span>
         </button>
 
@@ -247,10 +247,10 @@ function clearActiveTab() {
           <Copy class="h-3.5 w-3.5" />
           <span>Background Task</span>
           <span
-            v-if="tasks.length"
+            v-if="activeTaskCount > 0"
             class="rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold"
           >
-            {{ activeTaskCount || tasks.length }}
+            {{ activeTaskCount }}
           </span>
         </button>
       </div>

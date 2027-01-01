@@ -8,6 +8,35 @@ declare const __PUQNAS_UI_VERSION__: string
 
 const uiVersion = typeof __PUQNAS_UI_VERSION__ === 'string' ? __PUQNAS_UI_VERSION__ : 'dev'
 
+const cspMeta = document.querySelector('meta[name="puqnas-csp-nonce"]')
+const cspNonce = cspMeta?.getAttribute('content')?.trim() || ''
+if (cspMeta) {
+  cspMeta.remove()
+}
+if (cspNonce) {
+  const origCreateElement = document.createElement.bind(document)
+  document.createElement = ((tagName: string, options?: ElementCreationOptions): HTMLElement => {
+    const el = origCreateElement(tagName, options)
+    if (typeof tagName === 'string' && tagName.toLowerCase() === 'style' && !el.hasAttribute('nonce')) {
+      el.setAttribute('nonce', cspNonce)
+    }
+    return el
+  }) as typeof document.createElement
+
+  const origCreateElementNS = document.createElementNS.bind(document)
+  document.createElementNS = ((
+    namespaceURI: string | null,
+    qualifiedName: string,
+    options?: ElementCreationOptions | string,
+  ): Element => {
+    const el = origCreateElementNS(namespaceURI, qualifiedName, options as ElementCreationOptions)
+    if (typeof qualifiedName === 'string' && qualifiedName.toLowerCase() === 'style' && !el.hasAttribute('nonce')) {
+      el.setAttribute('nonce', cspNonce)
+    }
+    return el
+  }) as typeof document.createElementNS
+}
+
 window.addEventListener('vite:preloadError', () => {
   window.location.reload()
 })

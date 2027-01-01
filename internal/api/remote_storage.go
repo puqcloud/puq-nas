@@ -43,7 +43,11 @@ func (s *Server) ensureRemoteStorageManager() *remotestorage.Manager {
 			cfgReadHook = func() ([]byte, error) { return s.runtime.ReadVaultFile("remote-storage.json") }
 			cfgWriteHook = func(b []byte) error { return s.runtime.WriteVaultFile("remote-storage.json", b) }
 		}
-		sec, _ := secrets.NewStoreWithVault(filepath.Join(baseDir, "remote-secrets.json"), secReadHook, secWriteHook)
+		sec, secErr := secrets.NewStoreWithVault(filepath.Join(baseDir, "remote-secrets.json"), secReadHook, secWriteHook)
+		if secErr != nil {
+			s.remoteStorageMu.Unlock()
+			return nil
+		}
 		mgr, err := remotestorage.NewManagerWithVault(
 			filepath.Join(baseDir, "remote-storage.json"),
 			"/mnt/puq-remote",

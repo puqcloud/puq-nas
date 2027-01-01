@@ -1700,6 +1700,24 @@ func (s *Server) handleInternalAppsGCScan(w http.ResponseWriter, r *http.Request
 			return nil
 		})
 	}
+	if gov, gerr := s.mgr.ScanAppGarbage(r.Context()); gerr == nil {
+		for _, grp := range gov.Groups {
+			for _, it := range grp.Items {
+				if !it.Deletable {
+					continue
+				}
+				items = append(items, appsGCItem{
+					ID:         it.ID,
+					Path:       it.HostPath,
+					Subsystem:  "apps",
+					VolumeName: it.VolumeName,
+					Reason:     fmt.Sprintf("%s: %s", grp.AppName, it.Label),
+					SizeBytes:  uint64(max(0, it.SizeBytes)),
+					ModifiedAt: it.ModTime,
+				})
+			}
+		}
+	}
 	writeAppJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -1739,8 +1757,29 @@ func (s *Server) handleInternalAppsGCClean(w http.ResponseWriter, r *http.Reques
 
 	removed := 0
 	var freed uint64
+	var appGarbageIDs []string
+	var appGarbageByPath map[string]string
+	if gov, gerr := s.mgr.ScanAppGarbage(r.Context()); gerr == nil {
+		appGarbageByPath = make(map[string]string)
+		for _, grp := range gov.Groups {
+			for _, it := range grp.Items {
+				if it.Deletable {
+					appGarbageByPath[it.HostPath] = it.ID
+				}
+			}
+		}
+	}
 	for _, raw := range req.Paths {
-		clean := filepath.Clean(strings.TrimSpace(raw))
+		trim := strings.TrimSpace(raw)
+		if id, ok := appGarbageByPath[trim]; ok {
+			appGarbageIDs = append(appGarbageIDs, id)
+			continue
+		}
+		clean := filepath.Clean(trim)
+		if id, ok := appGarbageByPath[clean]; ok {
+			appGarbageIDs = append(appGarbageIDs, id)
+			continue
+		}
 		if !isTempPath(clean) {
 			continue
 		}
@@ -1753,6 +1792,14 @@ func (s *Server) handleInternalAppsGCClean(w http.ResponseWriter, r *http.Reques
 		if os.RemoveAll(clean) == nil {
 			removed++
 			freed += sz
+		}
+	}
+	if len(appGarbageIDs) > 0 {
+		if cres, cerr := s.mgr.CleanAppGarbage(r.Context(), appGarbageIDs, nil, false); cerr == nil {
+			removed += cres.RemovedCount
+			if cres.ReclaimedBytes > 0 {
+				freed += uint64(cres.ReclaimedBytes)
+			}
 		}
 	}
 	writeAppJSON(w, http.StatusOK, map[string]any{"removed_count": removed, "freed_bytes": freed})

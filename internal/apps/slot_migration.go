@@ -67,6 +67,7 @@ func (m *Manager) MoveAppSlotStorage(ctx context.Context, appID, slotID, targetV
 	}
 
 	m.startOpProgress(appID, app.Name, "move_storage", 3, "stopping", fmt.Sprintf("Stopping %s before moving slot %s...", app.Name, slotID))
+	m.appendOpLog(appID, "Moving slot %q from %s to volume %s (%s)", slotID, oldPath, targetVolumeID, newPath)
 	wasRunning := strings.EqualFold(app.Status, "running")
 	if wasRunning {
 		if _, err := m.StopApp(ctx, appID); err != nil {
@@ -107,6 +108,8 @@ func (m *Manager) MoveAppSlotStorage(ctx context.Context, appID, slotID, targetV
 	}
 	m.mu.Unlock()
 	m.saveInstalledToVault()
+	m.syncInstalledAppFootprint(cur)
+	m.saveStorageLedgerToVault()
 
 	if wasRunning {
 		m.updateOpProgress(appID, "starting", fmt.Sprintf("Restarting %s on new slot volume...", app.Name), 3, 3, 80, "", 0, 0, true)
@@ -123,7 +126,9 @@ func (m *Manager) MoveAppSlotStorage(ctx context.Context, appID, slotID, targetV
 		}
 	}
 
-	_ = os.RemoveAll(oldPath)
+	removeSubvolumeOrDir(oldPath)
+	m.syncInstalledAppFootprint(cur)
+	m.saveStorageLedgerToVault()
 	m.completeOpProgress(appID, fmt.Sprintf("Moved slot %s to %s", slotID, targetVolumeID))
 	m.appendAppLog(appID, "INFO", "Moved storage slot %q to volume %s (%s)", slotID, targetVolumeID, newPath)
 	return m.toPublicView(ctx, cur), nil
@@ -161,8 +166,10 @@ func (m *Manager) CreatePreUpdateSnapshot(ctx context.Context, appID string) {
 		break
 	}
 	app.RollbackSnapshot = rb
+	m.syncInstalledAppFootprintLocked(app)
 	m.mu.Unlock()
 	m.saveInstalledToVault()
+	m.saveStorageLedgerToVault()
 }
 
 // RollbackAppUpdate reverts an application to its pre-update manifest, compose, and snapshot.
@@ -180,6 +187,7 @@ func (m *Manager) RollbackAppUpdate(ctx context.Context, appID string) (PublicAp
 	}
 
 	m.startOpProgress(appID, app.Name, "rollback", 2, "stopping", fmt.Sprintf("Rolling back %s to %s...", app.Name, app.RollbackSnapshot.PrevVersion))
+	m.appendOpLog(appID, "Rolling back %s from v%s to v%s", app.Name, app.Version, app.RollbackSnapshot.PrevVersion)
 	wasRunning := strings.EqualFold(app.Status, "running")
 	if wasRunning {
 		_, _ = m.StopApp(ctx, appID)
@@ -211,6 +219,8 @@ func (m *Manager) RollbackAppUpdate(ctx context.Context, appID string) (PublicAp
 	}
 	m.mu.Unlock()
 	m.saveInstalledToVault()
+	m.syncInstalledAppFootprint(cur)
+	m.saveStorageLedgerToVault()
 
 	if wasRunning {
 		if _, err := m.StartApp(ctx, appID); err != nil {

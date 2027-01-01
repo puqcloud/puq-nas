@@ -275,3 +275,53 @@ func TestUpsertMirroredJobTerminalGuardAndRemove(t *testing.T) {
 		t.Fatal("expected cm-op-1 to be removed")
 	}
 }
+
+func TestJobBelongsToUserAndZoneFiltering(t *testing.T) {
+	q := NewQueue(2, nil, nil)
+	defer q.Close()
+
+	q.UpsertMirroredJob(Job{
+		ID:       "alice-job-1",
+		Zone:     ZoneApps,
+		Owner:    "alice",
+		OwnerUID: 1001,
+		Title:    "Alice Download",
+		Status:   StatusCompleted,
+	})
+	q.UpsertMirroredJob(Job{
+		ID:       "bob-job-1",
+		Zone:     ZoneApps,
+		Owner:    "bob",
+		OwnerUID: 1002,
+		Title:    "Bob Download",
+		Status:   StatusCompleted,
+	})
+	q.UpsertMirroredJob(Job{
+		ID:     "sys-job-1",
+		Zone:   ZoneStorage,
+		Owner:  "system",
+		Title:  "System Scrub",
+		Status: StatusCompleted,
+	})
+
+	aliceList := q.ListByZoneForUser("", "", "alice", 1001, false)
+	if len(aliceList) != 1 || aliceList[0].ID != "alice-job-1" {
+		t.Fatalf("expected only alice-job-1 for alice, got %+v", aliceList)
+	}
+
+	adminList := q.ListByZoneForUser("", "", "admin", 0, true)
+	if len(adminList) != 3 {
+		t.Fatalf("expected 3 jobs for admin, got %d", len(adminList))
+	}
+
+	cleared := q.ClearFinishedForUser("", "alice", 1001, false)
+	if cleared != 1 {
+		t.Fatalf("expected 1 cleared job for alice, got %d", cleared)
+	}
+	if _, ok := q.Get("bob-job-1"); !ok {
+		t.Fatal("expected bob-job-1 to remain untouched after alice clear")
+	}
+	if _, ok := q.Get("sys-job-1"); !ok {
+		t.Fatal("expected sys-job-1 to remain untouched after alice clear")
+	}
+}

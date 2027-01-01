@@ -2,9 +2,9 @@
 
 BIN_DIR := bin
 DIST_DIR := dist
-VERSION ?= 0.17.0
+VERSION ?= 1.0.0
 BOOT_VERSION ?= 0.3.1
-MIN_BOOT_VERSION ?= 0.1.0-dev
+MIN_BOOT_VERSION ?= 0.3.1
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 

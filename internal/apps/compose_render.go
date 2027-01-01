@@ -69,6 +69,11 @@ func RenderComposeJSON(app *InstalledApp, paths RuntimePaths, slotHostPaths map[
 
 // RenderComposeJSONForInstance generates compose.generated.json, scoped to instanceUser when non-empty.
 func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHostPaths map[string]string, tzName, instanceUser string) ([]byte, error) {
+	return RenderComposeJSONWithExtraBinds(app, paths, slotHostPaths, tzName, instanceUser, nil)
+}
+
+// RenderComposeJSONWithExtraBinds generates compose.generated.json with optional extra host bind mounts.
+func RenderComposeJSONWithExtraBinds(app *InstalledApp, paths RuntimePaths, slotHostPaths map[string]string, tzName, instanceUser string, extraBinds []string) ([]byte, error) {
 	netName := "puqapp-" + app.ID
 	if instanceUser != "" {
 		netName = netName + "-u-" + sanitizeUserSlug(instanceUser)
@@ -171,14 +176,31 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 			volumes = append(volumes, paths.WorkerPuqDir+":/run/puq:ro")
 		}
 
+		var firstSlotHostPath string
 		for _, sl := range app.Manifest.StorageSlots {
 			hostPath, ok := slotHostPaths[sl.ID]
 			if !ok || hostPath == "" {
 				continue
 			}
+			if firstSlotHostPath == "" {
+				firstSlotHostPath = hostPath
+			}
 			_ = os.MkdirAll(hostPath, 0o755)
 			volumes = append(volumes, hostPath+":"+sl.ContainerPath)
 			env["PUQ_SLOT_HOST_"+strings.ToUpper(sl.ID)] = hostPath
+		}
+		useDiskTmp := false
+		if firstSlotHostPath != "" {
+			appRoot := filepath.Dir(filepath.Dir(firstSlotHostPath))
+			tmpHostDir := filepath.Join(appRoot, "tmp")
+			if mkErr := os.MkdirAll(tmpHostDir, 0o755); mkErr == nil {
+				_ = os.Chmod(tmpHostDir, 0o1777)
+				volumes = append(volumes, tmpHostDir+":/tmp:rw")
+				useDiskTmp = true
+			}
+		}
+		if isPrimary && len(extraBinds) > 0 {
+			volumes = append(volumes, extraBinds...)
 		}
 		if app.Manifest.FolderAccess != nil && len(app.SharedFolderMounts) > 0 {
 			for _, sf := range app.Manifest.FolderAccess.SharedFolders {
@@ -231,7 +253,9 @@ func RenderComposeJSONForInstance(app *InstalledApp, paths RuntimePaths, slotHos
 			"pids_limit":   512,
 			"cap_drop":     []string{"ALL"},
 			"cap_add":      []string{"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER", "NET_BIND_SERVICE"},
-			"tmpfs":        []string{"/tmp:rw,noexec,nosuid,size=128m"},
+		}
+		if !useDiskTmp {
+			svcMap["tmpfs"] = []string{"/tmp:rw,noexec,nosuid,size=128m"}
 		}
 		if svc.Restart != "" {
 			svcMap["restart"] = svc.Restart

@@ -190,4 +190,33 @@ func TestFileManagerHTTPWorkflow(t *testing.T) {
 	if strings.Contains(listRR.Body.String(), `"alice"`) {
 		t.Fatalf("admin should not see other users' tasks: %s", listRR.Body.String())
 	}
+
+	// Directory sizes endpoint returns byte counts for visible folders.
+	dirSizesRR := doJSON(http.MethodPost, "/api/v1/storage/files/dir-sizes", map[string]any{
+		"paths": []string{"/Public/inbox"},
+	})
+	if dirSizesRR.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/storage/files/dir-sizes -> %d %s", dirSizesRR.Code, dirSizesRR.Body.String())
+	}
+	var dirSizesResp struct {
+		Sizes map[string]uint64 `json:"sizes"`
+	}
+	if err := json.Unmarshal(dirSizesRR.Body.Bytes(), &dirSizesResp); err != nil {
+		t.Fatalf("unmarshal dir-sizes: %v", err)
+	}
+	if _, ok := dirSizesResp.Sizes["/Public/inbox"]; !ok {
+		t.Fatalf("expected /Public/inbox in dir-sizes response, got %+v", dirSizesResp.Sizes)
+	}
+
+	// Non-admin FileRoot sanitization strips real_path and volume_id.
+	sanitized := storage.SanitizeFileRootForCaller(storage.FileRoot{
+		ID:       "home",
+		Name:     "Home",
+		Kind:     "user_home",
+		RealPath: "/puq/slots/a/home/test",
+		VolumeID: "vol-1",
+	}, false)
+	if sanitized.RealPath != "" || sanitized.VolumeID != "" {
+		t.Fatalf("expected RealPath and VolumeID stripped for non-admin, got %+v", sanitized)
+	}
 }

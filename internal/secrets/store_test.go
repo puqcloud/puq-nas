@@ -4,7 +4,9 @@ package secrets
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,5 +38,22 @@ func TestSecretStringRedactionAndStorePersistence(t *testing.T) {
 	}
 	if got, ok := st2.Get("pbs:repo1"); !ok || got != "tok-123" {
 		t.Fatalf("expected tok-123, got %q ok=%v", got, ok)
+	}
+}
+
+func TestSecretsStoreVaultRejectsReadErrorsAndCorruptJSON(t *testing.T) {
+	plain := filepath.Join(t.TempDir(), "secrets.json")
+	_ = os.WriteFile(plain, []byte(`{"leaked":"plaintext"}`), 0o600)
+
+	if _, err := NewStoreWithVault(plain, func() ([]byte, error) {
+		return nil, errors.New("vault locked")
+	}, nil); err == nil {
+		t.Fatal("expected error when readHook fails, must not fall back to plaintext")
+	}
+
+	if _, err := NewStoreWithVault(plain, func() ([]byte, error) {
+		return []byte(`{"broken": `), nil
+	}, nil); err == nil {
+		t.Fatal("expected error when vault JSON is corrupted")
 	}
 }

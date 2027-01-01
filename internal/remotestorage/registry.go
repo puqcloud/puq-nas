@@ -3,6 +3,7 @@
 package remotestorage
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -200,22 +201,30 @@ func NewManagerWithVault(cfgPath, mountRoot string, secStore *secrets.Store, rea
 	}
 	var raw []byte
 	if readHook != nil {
-		raw, _ = readHook()
+		var err error
+		raw, err = readHook()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read remote storage vault: %w", err)
+		}
+	} else if m.cfgPath != "" && m.cfgPath != "." {
+		var err error
+		raw, err = os.ReadFile(m.cfgPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read remote storage config: %w", err)
+		}
 	}
-	if len(raw) == 0 && m.cfgPath != "" && m.cfgPath != "." {
-		raw, _ = os.ReadFile(m.cfgPath)
-	}
-	if len(raw) > 0 {
+	if len(bytes.TrimSpace(raw)) > 0 {
 		var list []Config
-		if json.Unmarshal(raw, &list) == nil {
-			for _, c := range list {
-				if c.ID != "" {
-					c.Scopes = NormalizeScopes(c.Type, c.Scopes)
-					c.VMMContentTypes = NormalizeVMMContentTypes(c.Type, c.VMMContentTypes)
-					c.CMContentTypes = NormalizeCMContentTypes(c.Type, c.CMContentTypes)
-					c.FileAccess = NormalizeFileAccess(c.FileAccess)
-					m.configs[c.ID] = c
-				}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, fmt.Errorf("parse remote storage config JSON: %w", err)
+		}
+		for _, c := range list {
+			if c.ID != "" {
+				c.Scopes = NormalizeScopes(c.Type, c.Scopes)
+				c.VMMContentTypes = NormalizeVMMContentTypes(c.Type, c.VMMContentTypes)
+				c.CMContentTypes = NormalizeCMContentTypes(c.Type, c.CMContentTypes)
+				c.FileAccess = NormalizeFileAccess(c.FileAccess)
+				m.configs[c.ID] = c
 			}
 		}
 	}

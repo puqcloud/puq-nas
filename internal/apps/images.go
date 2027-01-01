@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -53,7 +54,12 @@ type AppImagePruneResult struct {
 
 // ListAppImages inspects Docker images and classifies each against installed PUQ Apps and containers.
 func (m *Manager) ListAppImages(ctx context.Context) (AppImagesOverview, error) {
-	if st := m.daemon.Status(ctx); st.State != "running" {
+	if m.daemon != nil {
+		if st := m.daemon.Status(ctx); st.State != "running" {
+			return AppImagesOverview{Images: []AppImageView{}}, nil
+		}
+	}
+	if m.engine == nil {
 		return AppImagesOverview{Images: []AppImageView{}}, nil
 	}
 	imgs, err := m.engine.ListImages(ctx)
@@ -67,9 +73,11 @@ func (m *Manager) ListAppImages(ctx context.Context) (AppImagesOverview, error) 
 
 	m.mu.RLock()
 	installedCopy := make([]*InstalledApp, 0, len(m.installed))
+	installedSet := make(map[string]bool, len(m.installed))
 	for _, app := range m.installed {
 		cp := *app
 		installedCopy = append(installedCopy, &cp)
+		installedSet[app.ID] = true
 	}
 	knownSet := make(map[string]bool, len(m.cfg.KnownAppImages))
 	for _, k := range m.cfg.KnownAppImages {
@@ -79,12 +87,29 @@ func (m *Manager) ListAppImages(ctx context.Context) (AppImagesOverview, error) 
 	}
 	m.mu.RUnlock()
 
-	allViews := classifyAppImages(imgs, ctrs, installedCopy, knownSet)
+	cmProjectImages := m.collectCMProjectImages()
+	activeCtrs := make([]docker.ContainerSummary, 0, len(ctrs))
+	for _, c := range ctrs {
+		if !isOrphanedAppOrBuildContainer(c, installedSet) {
+			activeCtrs = append(activeCtrs, c)
+		}
+	}
+
+	allViews := classifyAppImages(imgs, activeCtrs, installedCopy, knownSet)
 	views := make([]AppImageView, 0, len(allViews))
 	var totalBytes, reclaimBytes int64
 	reclaimCount := 0
 	for _, v := range allViews {
-		if v.Scope != "app" {
+		isUserProtected := v.Scope == "user" || v.ProtectedUser
+		if !isUserProtected && len(cmProjectImages) > 0 {
+			for _, tag := range v.RepoTags {
+				if cmProjectImages[tag] {
+					isUserProtected = true
+					break
+				}
+			}
+		}
+		if isUserProtected {
 			continue
 		}
 		views = append(views, v)
@@ -101,6 +126,97 @@ func (m *Manager) ListAppImages(ctx context.Context) (AppImagesOverview, error) 
 		ReclaimableCount: reclaimCount,
 		ReclaimableBytes: reclaimBytes,
 	}, nil
+}
+
+func (m *Manager) collectCMProjectImages() map[string]bool {
+	out := make(map[string]bool)
+	m.cmMu.RLock()
+	composeFiles := make([]string, 0, len(m.cmProjects))
+	for _, proj := range m.cmProjects {
+		if proj != nil && strings.TrimSpace(proj.ComposeFile) != "" {
+			composeFiles = append(composeFiles, proj.ComposeFile)
+		}
+	}
+	m.cmMu.RUnlock()
+	for _, cf := range composeFiles {
+		raw, err := os.ReadFile(cf)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			trim := strings.TrimSpace(line)
+			if strings.HasPrefix(trim, "image:") {
+				ref := strings.TrimSpace(strings.TrimPrefix(trim, "image:"))
+				ref = strings.Trim(ref, `"'`)
+				if idx := strings.Index(ref, " #"); idx > 0 {
+					ref = strings.TrimSpace(ref[:idx])
+				}
+				if ref != "" {
+					out[ref] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isUserProtectedContainer(c docker.ContainerSummary) bool {
+	if c.Labels["puqnas.scope"] == "user" || c.Labels["puqnas.project"] != "" {
+		return true
+	}
+	if proj := c.Labels["com.docker.compose.project"]; proj != "" && !strings.HasPrefix(proj, "puqapp-") {
+		return true
+	}
+	return false
+}
+
+func isOrphanedAppOrBuildContainer(c docker.ContainerSummary, installedSet map[string]bool) bool {
+	st := strings.ToLower(strings.TrimSpace(c.State))
+	if st != "exited" && st != "dead" && st != "created" {
+		return false
+	}
+	if isUserProtectedContainer(c) {
+		return false
+	}
+	if aid := c.Labels["puqnas.app_id"]; aid != "" {
+		return !installedSet[aid]
+	}
+	if proj := c.Labels["com.docker.compose.project"]; strings.HasPrefix(proj, "puqapp-") {
+		aid := strings.TrimPrefix(proj, "puqapp-")
+		return !installedSet[aid]
+	}
+	if c.Labels["com.docker.compose.project"] == "" && c.Labels["puqnas.scope"] == "" {
+		img := strings.TrimSpace(c.Image)
+		if img == "" || img == "<none>" || img == "<none>:<none>" ||
+			strings.HasPrefix(strings.ToLower(img), "sha256:") ||
+			(!strings.Contains(img, "/") && !strings.Contains(img, ":")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) findOrphanedAppAndBuildContainers(ctx context.Context) []docker.ContainerSummary {
+	if m.engine == nil {
+		return nil
+	}
+	ctrs, err := m.engine.ListContainers(ctx, true, "")
+	if err != nil {
+		return nil
+	}
+	m.mu.RLock()
+	installedSet := make(map[string]bool, len(m.installed))
+	for id := range m.installed {
+		installedSet[id] = true
+	}
+	m.mu.RUnlock()
+	var orphans []docker.ContainerSummary
+	for _, c := range ctrs {
+		if isOrphanedAppOrBuildContainer(c, installedSet) {
+			orphans = append(orphans, c)
+		}
+	}
+	return orphans
 }
 
 func classifyAppImages(imgs []docker.ImageSummary, ctrs []docker.ContainerSummary, installed []*InstalledApp, knownAppImages map[string]bool) []AppImageView {
@@ -265,6 +381,52 @@ func classifyAppImages(imgs []docker.ImageSummary, ctrs []docker.ContainerSummar
 	return views
 }
 
+func isDockerNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "(404)") || strings.Contains(msg, "no such image")
+}
+
+func isDockerDependentChildErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "dependent child images")
+}
+
+// removeUnusedDockerImage safely removes an unused Docker image, untagging single or multiple repo tags first.
+func removeUnusedDockerImage(ctx context.Context, eng *docker.EngineClient, imageID string, repoTags []string) error {
+	cleanTags := make([]string, 0, len(repoTags))
+	for _, tag := range repoTags {
+		t := strings.TrimSpace(tag)
+		if t != "" && t != "<none>:<none>" {
+			cleanTags = append(cleanTags, t)
+		}
+	}
+	untaggedCount := 0
+	for _, t := range cleanTags {
+		if err := eng.RemoveImage(ctx, t, false); err != nil {
+			if !isDockerNotFoundErr(err) {
+				return err
+			}
+		} else {
+			untaggedCount++
+		}
+	}
+	if err := eng.RemoveImage(ctx, imageID, true); err != nil {
+		if isDockerNotFoundErr(err) {
+			return nil
+		}
+		if untaggedCount > 0 && isDockerDependentChildErr(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // DeleteAppImage removes a single unused, non-user-protected Docker image.
 func (m *Manager) DeleteAppImage(ctx context.Context, imageID string) error {
 	imageID = strings.TrimSpace(imageID)
@@ -292,8 +454,18 @@ func (m *Manager) DeleteAppImage(ctx context.Context, imageID string) error {
 	if !target.Deletable {
 		return fmt.Errorf("%w: %s", ErrImageInUse, target.StatusReason)
 	}
-	if err := m.engine.RemoveImage(ctx, target.ID, false); err != nil {
+	if m.engine != nil {
+		for _, c := range m.findOrphanedAppAndBuildContainers(ctx) {
+			if c.ImageID == target.ID || c.Image == target.ID || strings.HasPrefix(target.ID, c.Image) {
+				_ = m.engine.RemoveContainer(ctx, c.ID, true)
+			}
+		}
+	}
+	if err := removeUnusedDockerImage(ctx, m.engine, target.ID, target.RepoTags); err != nil {
 		return err
+	}
+	if m.engine != nil {
+		_, _ = m.engine.PruneImages(ctx, true)
 	}
 	label := target.ShortID
 	if len(target.RepoTags) > 0 {
@@ -304,31 +476,93 @@ func (m *Manager) DeleteAppImage(ctx context.Context, imageID string) error {
 	return nil
 }
 
-// PruneUnusedAppImages deletes unused PUQ App / dangling images while preserving all puqnas.scope=user images.
+// PruneUnusedAppImages deletes unused PUQ App / dangling images and orphaned build containers while preserving all puqnas.scope=user resources.
 func (m *Manager) PruneUnusedAppImages(ctx context.Context) (AppImagePruneResult, error) {
-	ov, err := m.ListAppImages(ctx)
-	if err != nil {
-		return AppImagePruneResult{}, err
-	}
 	res := AppImagePruneResult{RemovedImages: []string{}}
-	for _, im := range ov.Images {
-		if !im.Deletable || im.Scope != "app" {
-			continue
+	removedOrphanCtrs := 0
+	if m.engine != nil {
+		for _, c := range m.findOrphanedAppAndBuildContainers(ctx) {
+			if err := m.engine.RemoveContainer(ctx, c.ID, true); err == nil {
+				removedOrphanCtrs++
+			}
 		}
-		if err := m.engine.RemoveImage(ctx, im.ID, false); err != nil {
-			m.appendAppLog("app-center", "WARN", "Failed to prune image %s: %v", im.ShortID, err)
-			continue
+		if pruneRes, perr := m.engine.PruneImages(ctx, true); perr == nil {
+			res.RemovedCount += len(pruneRes.ImagesDeleted)
+			res.ReclaimedBytes += int64(pruneRes.SpaceReclaimed)
 		}
-		label := im.ShortID
-		if len(im.RepoTags) > 0 {
-			label = im.RepoTags[0]
-		}
-		res.RemovedCount++
-		res.RemovedImages = append(res.RemovedImages, label)
-		res.ReclaimedBytes += im.SizeBytes
 	}
-	m.appendAppLog("app-center", "INFO", "Pruned %d unused PUQ App image(s), reclaimed %d bytes", res.RemovedCount, res.ReclaimedBytes)
-	if res.RemovedCount > 0 {
+
+	var lastErr error
+	for pass := 0; pass < 3; pass++ {
+		ov, err := m.ListAppImages(ctx)
+		if err != nil {
+			if res.RemovedCount == 0 && removedOrphanCtrs == 0 {
+				return res, err
+			}
+			break
+		}
+		var deletable []AppImageView
+		for _, im := range ov.Images {
+			if im.Deletable && !im.ProtectedUser && im.Scope != "user" {
+				deletable = append(deletable, im)
+			}
+		}
+		if len(deletable) == 0 {
+			break
+		}
+		// Remove dangling and newest child images before older parent base images.
+		sort.Slice(deletable, func(i, j int) bool {
+			di := len(deletable[i].RepoTags) == 0
+			dj := len(deletable[j].RepoTags) == 0
+			if di != dj {
+				return di
+			}
+			if deletable[i].CreatedAt != deletable[j].CreatedAt {
+				return deletable[i].CreatedAt > deletable[j].CreatedAt
+			}
+			return deletable[i].ID < deletable[j].ID
+		})
+		madeProgress := false
+		for _, im := range deletable {
+			if err := removeUnusedDockerImage(ctx, m.engine, im.ID, im.RepoTags); err != nil {
+				lastErr = err
+				m.appendAppLog("app-center", "WARN", "Failed to prune image %s: %v", im.ShortID, err)
+				continue
+			}
+			madeProgress = true
+			label := im.ShortID
+			if len(im.RepoTags) > 0 {
+				label = im.RepoTags[0]
+			}
+			res.RemovedCount++
+			res.RemovedImages = append(res.RemovedImages, label)
+			res.ReclaimedBytes += im.SizeBytes
+		}
+		if m.engine != nil {
+			if pruneRes, perr := m.engine.PruneImages(ctx, true); perr == nil && len(pruneRes.ImagesDeleted) > 0 {
+				res.RemovedCount += len(pruneRes.ImagesDeleted)
+				res.ReclaimedBytes += int64(pruneRes.SpaceReclaimed)
+				madeProgress = true
+			}
+		}
+		if !madeProgress {
+			break
+		}
+	}
+
+	if m.engine != nil {
+		if buildFreed, berr := m.engine.PruneBuildCache(ctx); berr == nil {
+			res.ReclaimedBytes += buildFreed
+		}
+	}
+	if res.RemovedCount == 0 && removedOrphanCtrs > 0 {
+		res.RemovedCount = removedOrphanCtrs
+	}
+	if res.RemovedCount == 0 && res.ReclaimedBytes == 0 && lastErr != nil {
+		return res, lastErr
+	}
+	m.appendAppLog("app-center", "INFO", "Pruned %d unused image/container item(s), reclaimed %d bytes", res.RemovedCount, res.ReclaimedBytes)
+	if res.RemovedCount > 0 || res.ReclaimedBytes > 0 || removedOrphanCtrs > 0 {
 		m.PublishEvent("apps.changed", map[string]string{"action": "images_pruned"})
 	}
 	return res, nil

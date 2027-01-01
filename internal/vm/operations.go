@@ -358,6 +358,9 @@ func (m *Manager) updateOperation(opID, phase string, pct float64, done, total, 
 		m.logOperationLine(logVMUUID, logActor, "INFO", fmt.Sprintf("[%s] %s", opID, line))
 	}
 	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "operation": cp})
+	if m.shouldMirrorVMOpProgress(opID, cp.Percent, line != "") {
+		go m.mirrorVMOpToJobs(opID)
+	}
 }
 
 func (m *Manager) finishOperation(opID, status, summary, errText string) {
@@ -407,7 +410,40 @@ func (m *Manager) finishOperation(opID, status, summary, errText string) {
 		}
 	}
 	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": status, "operation": cp})
+	clearVMOpMirrorState(opID)
 	m.mirrorVMOpToJobs(opID)
+}
+
+type vmOpMirrorState struct {
+	at  time.Time
+	pct float64
+}
+
+var (
+	vmOpMirrorMu    sync.Mutex
+	vmOpMirrorCache = make(map[string]vmOpMirrorState)
+)
+
+func (m *Manager) shouldMirrorVMOpProgress(opID string, pct float64, hasLine bool) bool {
+	now := time.Now()
+	vmOpMirrorMu.Lock()
+	defer vmOpMirrorMu.Unlock()
+	prev, ok := vmOpMirrorCache[opID]
+	delta := pct - prev.pct
+	if delta < 0 {
+		delta = -delta
+	}
+	if !ok || now.Sub(prev.at) >= 500*time.Millisecond || delta >= 2.0 || hasLine {
+		vmOpMirrorCache[opID] = vmOpMirrorState{at: now, pct: pct}
+		return true
+	}
+	return false
+}
+
+func clearVMOpMirrorState(opID string) {
+	vmOpMirrorMu.Lock()
+	delete(vmOpMirrorCache, opID)
+	vmOpMirrorMu.Unlock()
 }
 
 func (m *Manager) mirrorVMOpToJobs(opID string) {
@@ -525,6 +561,8 @@ func (m *Manager) CancelOperation(opID string) error {
 	}
 	_ = m.store.SaveOperations(snapshot)
 	go m.publishTaskEvent("vm.tasks", map[string]any{"id": opID, "status": "cancelled", "operation": cp})
+	clearVMOpMirrorState(opID)
+	go m.mirrorVMOpToJobs(opID)
 	return nil
 }
 

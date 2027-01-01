@@ -205,6 +205,7 @@ func (q *Queue) Enqueue(req EnqueueRequest) (Job, bool, error) {
 		Zone:        strings.ToLower(strings.TrimSpace(req.Zone)),
 		Title:       strings.TrimSpace(req.Title),
 		Owner:       strings.TrimSpace(req.Owner),
+		OwnerUID:    req.OwnerUID,
 		Type:        reqType,
 		Service:     service,
 		Target:      target,
@@ -360,13 +361,30 @@ func (q *Queue) UpsertMirroredJob(j Job) Job {
 	return snap
 }
 
-// List returns jobs ordered with running first, then queued, then recent finished history.
-func (q *Queue) List(statusFilter string) []Job {
-	return q.ListByZone(statusFilter, "", "", true)
+// JobBelongsToUser reports whether a job is explicitly owned by username or uid.
+// Unowned system/admin jobs (Owner == "" && OwnerUID <= 0) never belong to non-admin users.
+func JobBelongsToUser(j Job, username string, uid int) bool {
+	if strings.TrimSpace(j.Owner) != "" {
+		return username != "" && strings.EqualFold(strings.TrimSpace(j.Owner), strings.TrimSpace(username))
+	}
+	if j.OwnerUID > 0 {
+		return uid > 0 && j.OwnerUID == uid
+	}
+	return false
 }
 
-// ListByZone returns jobs filtered by status, zone, and caller RBAC ownership.
+// List returns jobs ordered with running first, then queued, then recent finished history.
+func (q *Queue) List(statusFilter string) []Job {
+	return q.ListByZoneForUser(statusFilter, "", "", 0, true)
+}
+
+// ListByZone returns jobs filtered by status, zone, and caller username RBAC ownership.
 func (q *Queue) ListByZone(statusFilter, zoneFilter, ownerFilter string, isAdmin bool) []Job {
+	return q.ListByZoneForUser(statusFilter, zoneFilter, ownerFilter, 0, isAdmin)
+}
+
+// ListByZoneForUser returns jobs filtered by status, zone, and strict RBAC ownership.
+func (q *Queue) ListByZoneForUser(statusFilter, zoneFilter, ownerFilter string, ownerUID int, isAdmin bool) []Job {
 	filter := strings.ToLower(strings.TrimSpace(statusFilter))
 	zf := strings.ToLower(strings.TrimSpace(zoneFilter))
 	of := strings.TrimSpace(ownerFilter)
@@ -380,7 +398,7 @@ func (q *Queue) ListByZone(statusFilter, zoneFilter, ownerFilter string, isAdmin
 		if zf != "" && !strings.EqualFold(j.Zone, zf) {
 			return false
 		}
-		if !isAdmin && of != "" && j.Owner != "" && !strings.EqualFold(j.Owner, of) {
+		if !isAdmin && !JobBelongsToUser(j, of, ownerUID) {
 			return false
 		}
 		return true
@@ -452,6 +470,11 @@ func (q *Queue) RemoveMirroredJob(id string) bool {
 
 // ClearFinished removes completed, failed, and cancelled jobs from history and mirrored tasks.
 func (q *Queue) ClearFinished(zoneFilter, ownerFilter string, isAdmin bool) int {
+	return q.ClearFinishedForUser(zoneFilter, ownerFilter, 0, isAdmin)
+}
+
+// ClearFinishedForUser removes finished jobs scoped strictly to caller ownership when !isAdmin.
+func (q *Queue) ClearFinishedForUser(zoneFilter, ownerFilter string, ownerUID int, isAdmin bool) int {
 	zf := strings.ToLower(strings.TrimSpace(zoneFilter))
 	of := strings.TrimSpace(ownerFilter)
 	isFinished := func(st string) bool {
@@ -464,7 +487,7 @@ func (q *Queue) ClearFinished(zoneFilter, ownerFilter string, isAdmin bool) int 
 		if zf != "" && zf != "all" && !strings.EqualFold(j.Zone, zf) {
 			return false
 		}
-		if !isAdmin && of != "" && j.Owner != "" && !strings.EqualFold(j.Owner, of) {
+		if !isAdmin && !JobBelongsToUser(j, of, ownerUID) {
 			return false
 		}
 		return true

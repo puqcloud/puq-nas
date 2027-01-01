@@ -324,6 +324,28 @@ func (m *Manager) scanSystemGCWithVolumes(ctx context.Context, minAgeMinutes int
 			}
 		}
 
+		// 2b. Backup provider staging (.puq-bp-staging)
+		bpStage := filepath.Join(v.MountPath, ".puq-bp-staging")
+		if ents, err := os.ReadDir(bpStage); err == nil {
+			for _, e := range ents {
+				p := filepath.Join(bpStage, e.Name())
+				info, ierr := e.Info()
+				if ierr != nil || (minAgeMinutes > 0 && info.ModTime().After(cutoff)) {
+					continue
+				}
+				addItem(SystemGCItem{
+					Path:       p,
+					Subsystem:  "apps",
+					VolumeID:   v.ID,
+					VolumeName: v.Name,
+					Reason:     "stale backup provider staging directory",
+					SizeBytes:  dirEntrySize(p),
+					ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+					AgeSeconds: int64(now.Sub(info.ModTime()).Seconds()),
+				})
+			}
+		}
+
 		// 3. Shared folders & File Manager incomplete temp/archive files
 		if sfs, err := m.ListSharedFolders(); err == nil {
 			for _, sf := range sfs {

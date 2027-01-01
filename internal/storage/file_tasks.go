@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/puqcloud/puq-nas/internal/jobs"
@@ -177,6 +179,10 @@ func (m *Manager) StartFileTask(username string, req StartFileTaskRequest) (File
 		}
 		if (kind == TaskKindMove || kind == TaskKindDelete) && vp == r.VirtualPath {
 			return FileTask{}, errors.New("cannot move or delete a top-level root folder from File Manager")
+		}
+		if (kind == TaskKindMove || kind == TaskKindDelete) && r.Kind == RootKindVolumeRoot &&
+			filepath.Dir(filepath.Clean(rp)) == filepath.Clean(r.RealPath) && filepath.Base(rp) == "@puq-system" {
+			return FileTask{}, errors.New("cannot move or delete active @puq-system root subvolume")
 		}
 		if _, statErr := os.Lstat(rp); statErr != nil {
 			return FileTask{}, statErr
@@ -586,7 +592,7 @@ func (m *Manager) movePath(
 			if err := m.copyPathRecursive(ctx, srcPath, destDir, conflict, bytesDone, filesDone, progress); err != nil {
 				return err
 			}
-			return os.RemoveAll(srcPath)
+			return removePathOrBtrfsSubvolumes(srcPath)
 		}
 	}
 
@@ -1000,12 +1006,51 @@ func (m *Manager) deletePath(
 			return nil
 		}
 	}
-	if err := os.RemoveAll(srcPath); err != nil {
+	if err := removePathOrBtrfsSubvolumes(srcPath); err != nil {
 		return err
 	}
 	*filesDone++
 	progress(0, *filesDone, srcPath, true)
 	return nil
+}
+
+func removePathOrBtrfsSubvolumes(path string) error {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	}
+	if btrfsBin, err := exec.LookPath("btrfs"); err == nil {
+		var subvols []string
+		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || !d.IsDir() {
+				return nil
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				return nil
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ino == 256 {
+				subvols = append(subvols, p)
+			}
+			return nil
+		})
+		sort.Slice(subvols, func(i, j int) bool {
+			di := strings.Count(subvols[i], string(os.PathSeparator))
+			dj := strings.Count(subvols[j], string(os.PathSeparator))
+			if di != dj {
+				return di > dj
+			}
+			return len(subvols[i]) > len(subvols[j])
+		})
+		for _, sv := range subvols {
+			ctx1, cancel1 := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = exec.CommandContext(ctx1, btrfsBin, "property", "set", "-ts", sv, "ro", "false").Run()
+			cancel1()
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = exec.CommandContext(ctx2, btrfsBin, "subvolume", "delete", "--", sv).Run()
+			cancel2()
+		}
+	}
+	return os.RemoveAll(path)
 }
 
 func safeExtractJoin(rootReal, destDir, archiveEntry string) (string, error) {

@@ -843,6 +843,37 @@ func (m *Manager) addDatastoreInternal(ctx context.Context, req AddDatastoreRequ
 		m.mu.Unlock()
 		return VMDatastore{}, fmt.Errorf("datastore %q already exists", ds.ID)
 	}
+	for _, existing := range m.datastores {
+		if existing == nil {
+			continue
+		}
+		dupReason := ""
+		if dsType == "pbs" {
+			if existing.Type == "pbs" &&
+				strings.EqualFold(strings.TrimSpace(existing.PBSServer), strings.TrimSpace(ds.PBSServer)) &&
+				strings.TrimSpace(existing.PBSDatastore) == strings.TrimSpace(ds.PBSDatastore) &&
+				strings.TrimSpace(existing.PBSNamespace) == strings.TrimSpace(ds.PBSNamespace) {
+				dupReason = fmt.Sprintf("PBS storage pool %q (%s) already points to %s/%s", existing.Name, existing.ID, ds.PBSServer, ds.PBSDatastore)
+			}
+		} else {
+			if ds.Path != "" && existing.Path != "" && filepath.Clean(existing.Path) == filepath.Clean(ds.Path) {
+				dupReason = fmt.Sprintf("storage pool %q (%s) already uses path %s", existing.Name, existing.ID, ds.Path)
+			} else if dsType == "nfs" && existing.Type == "nfs" &&
+				strings.EqualFold(strings.TrimSpace(existing.NFSServer), strings.TrimSpace(ds.NFSServer)) &&
+				filepath.Clean(strings.TrimSpace(existing.NFSExport)) == filepath.Clean(strings.TrimSpace(ds.NFSExport)) {
+				dupReason = fmt.Sprintf("NFS storage pool %q (%s) already mounts %s:%s", existing.Name, existing.ID, ds.NFSServer, ds.NFSExport)
+			}
+		}
+		if dupReason != "" {
+			if !notifyRemote {
+				cpExisting := *existing
+				m.mu.Unlock()
+				return cpExisting, nil
+			}
+			m.mu.Unlock()
+			return VMDatastore{}, errors.New(dupReason)
+		}
+	}
 	m.datastores[ds.ID] = &ds
 	if dsType == "pbs" {
 		m.pbsRepos[ds.ID] = &PBSRepository{
@@ -1252,7 +1283,17 @@ func (m *Manager) removeDatastoreInternal(id string, keepMounted, notifyRemote, 
 			return fmt.Errorf("cannot remove storage %q: hosts TPM state of VM %q", ds.Name, v.Name)
 		}
 	}
-	if ds.Type != "pbs" && ds.Path != "" && !keepMounted && !force {
+	pathSharedWithOtherDS := false
+	if ds.Path != "" {
+		cleanDSPath := filepath.Clean(ds.Path)
+		for otherID, other := range m.datastores {
+			if otherID != id && other != nil && other.Path != "" && filepath.Clean(other.Path) == cleanDSPath {
+				pathSharedWithOtherDS = true
+				break
+			}
+		}
+	}
+	if ds.Type != "pbs" && ds.Path != "" && !keepMounted && !force && !pathSharedWithOtherDS {
 		if hasUnmanagedVMFilesOnDisk(ds.Path) {
 			m.mu.Unlock()
 			return fmt.Errorf("cannot remove storage %q: still contains VM folders or disk images on disk (inspect and move/delete them first)", ds.Name)
@@ -1283,7 +1324,7 @@ func (m *Manager) removeDatastoreInternal(id string, keepMounted, notifyRemote, 
 	secCopy := m.secrets
 	m.mu.Unlock()
 
-	if !keepMounted && dsCopy.Type == "nfs" && dsCopy.Path != "" && isMountPoint(dsCopy.Path) {
+	if !keepMounted && !pathSharedWithOtherDS && dsCopy.Type == "nfs" && dsCopy.Path != "" && isMountPoint(dsCopy.Path) {
 		if out, uerr := exec.Command("umount", dsCopy.Path).CombinedOutput(); uerr != nil {
 			m.logOperationLine("", "SYSTEM", "WARN", fmt.Sprintf("umount %s on datastore delete failed: %v (%s)", dsCopy.Path, uerr, strings.TrimSpace(string(out))))
 		}
@@ -1839,12 +1880,45 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 		Backups:   []VMBackupRecord{},
 	}
 
-	// 1. Collect VM configs & disks referencing this datastore
+	// 1. Collect VM configs & disks referencing this datastore (by ID or backing filesystem path)
 	seenPaths := map[string]bool{}
+	targetRoot := ""
+	if strings.TrimSpace(target.Path) != "" {
+		targetRoot = filepath.Clean(target.Path)
+	}
+	pathWithinTarget := func(p string) bool {
+		if targetRoot == "" || strings.TrimSpace(p) == "" {
+			return false
+		}
+		clean := filepath.Clean(p)
+		return clean == targetRoot || strings.HasPrefix(clean, targetRoot+string(os.PathSeparator))
+	}
 	m.mu.RLock()
 	vmsCopy := make([]*VMConfig, 0, len(m.vms))
+	vmDirsByUUID := make(map[string]string, len(m.vms))
+	allDiskPathsByKey := make(map[string]string)
 	for _, v := range m.vms {
 		vmsCopy = append(vmsCopy, cloneVMConfig(v))
+		if v == nil {
+			continue
+		}
+		if vdir, verr := m.resolveVMDirLocked(v); verr == nil && vdir != "" {
+			vmDirsByUUID[v.UUID] = filepath.Clean(vdir)
+		}
+		for _, d := range v.Hardware.Disks {
+			if hp, herr := m.resolveDiskHostPathLocked(v, d); herr == nil && hp != "" {
+				cleanHP := filepath.Clean(hp)
+				allDiskPathsByKey[v.UUID+":d:"+d.ID] = cleanHP
+				seenPaths[cleanHP] = true
+			}
+		}
+		for _, u := range v.Hardware.UnusedDisks {
+			if hp, herr := m.resolveDiskHostPathLocked(v, VMDisk{ID: u.ID, StorageID: u.StorageID, VolumeRef: u.VolumeRef, CustomPath: u.CustomPath}); herr == nil && hp != "" {
+				cleanHP := filepath.Clean(hp)
+				allDiskPathsByKey[v.UUID+":u:"+u.ID] = cleanHP
+				seenPaths[cleanHP] = true
+			}
+		}
 	}
 	sort.Slice(vmsCopy, func(i, j int) bool {
 		li, lj := strings.ToLower(vmsCopy[i].Name), strings.ToLower(vmsCopy[j].Name)
@@ -1881,7 +1955,8 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 		m.runMu.RUnlock()
 		_, stStr := m.effectiveVMLockAndStatus(v, powerSt)
 
-		if v.StorageID == id {
+		vmOnStore := v.StorageID == id || pathWithinTarget(vmDirsByUUID[v.UUID])
+		if vmOnStore {
 			disksOnStore := 0
 			var totalDiskBytes uint64
 			for _, d := range v.Hardware.Disks {
@@ -1889,7 +1964,8 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 				if sid == "" {
 					sid = v.StorageID
 				}
-				if sid == id {
+				hp := allDiskPathsByKey[v.UUID+":d:"+d.ID]
+				if sid == id || pathWithinTarget(hp) {
 					disksOnStore++
 				}
 				totalDiskBytes += d.SizeBytes
@@ -1911,13 +1987,11 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 			if sid == "" {
 				sid = v.StorageID
 			}
-			if sid != id {
+			hp := allDiskPathsByKey[v.UUID+":d:"+d.ID]
+			if sid != id && !pathWithinTarget(hp) {
 				continue
 			}
-			m.mu.RLock()
-			hp, herr := m.resolveDiskHostPathLocked(v, d)
-			m.mu.RUnlock()
-			if herr != nil || hp == "" {
+			if hp == "" {
 				continue
 			}
 			seenPaths[hp] = true
@@ -1948,13 +2022,11 @@ func (m *Manager) InspectDatastoreContents(ctx context.Context, id string) (VMDa
 			if sid == "" {
 				sid = v.StorageID
 			}
-			if sid != id {
+			hp := allDiskPathsByKey[v.UUID+":u:"+u.ID]
+			if sid != id && !pathWithinTarget(hp) {
 				continue
 			}
-			m.mu.RLock()
-			hp, herr := m.resolveDiskHostPathLocked(v, VMDisk{ID: u.ID, StorageID: u.StorageID, VolumeRef: u.VolumeRef, CustomPath: u.CustomPath})
-			m.mu.RUnlock()
-			if herr != nil || hp == "" {
+			if hp == "" {
 				continue
 			}
 			seenPaths[hp] = true
@@ -2173,4 +2245,193 @@ func (m *Manager) requireDatastoreOnlineLocked(storageID string) error {
 		}
 	}
 	return nil
+}
+
+// deduplicateDatastoresByPath consolidates duplicate non-PBS datastores that point to the exact same host Path.
+func (m *Manager) deduplicateDatastoresByPath() {
+	m.mu.Lock()
+	byPath := make(map[string][]*VMDatastore)
+	for _, ds := range m.datastores {
+		if ds == nil || ds.Type == "pbs" || strings.TrimSpace(ds.Path) == "" {
+			continue
+		}
+		clean := filepath.Clean(ds.Path)
+		byPath[clean] = append(byPath[clean], ds)
+	}
+
+	refCounts := make(map[string]int)
+	for _, v := range m.vms {
+		if v == nil {
+			continue
+		}
+		if v.StorageID != "" {
+			refCounts[v.StorageID]++
+		}
+		for _, d := range v.Hardware.Disks {
+			if d.StorageID != "" {
+				refCounts[d.StorageID]++
+			}
+		}
+		for _, u := range v.Hardware.UnusedDisks {
+			if u.StorageID != "" {
+				refCounts[u.StorageID]++
+			}
+		}
+	}
+
+	aliasToCanonical := make(map[string]string)
+	for _, group := range byPath {
+		if len(group) < 2 {
+			continue
+		}
+		sort.Slice(group, func(i, j int) bool {
+			a, b := group[i], group[j]
+			if a.IsDefault != b.IsDefault {
+				return a.IsDefault
+			}
+			aDef := a.ID == m.settings.DefaultStorageID
+			bDef := b.ID == m.settings.DefaultStorageID
+			if aDef != bDef {
+				return aDef
+			}
+			if refCounts[a.ID] != refCounts[b.ID] {
+				return refCounts[a.ID] > refCounts[b.ID]
+			}
+			if a.CreatedAt != b.CreatedAt && a.CreatedAt != "" && b.CreatedAt != "" {
+				return a.CreatedAt < b.CreatedAt
+			}
+			return a.ID < b.ID
+		})
+		canonical := group[0].ID
+		for _, dup := range group[1:] {
+			aliasToCanonical[dup.ID] = canonical
+		}
+	}
+	if len(aliasToCanonical) == 0 {
+		m.mu.Unlock()
+		return
+	}
+
+	rewriteID := func(sid *string) bool {
+		if sid == nil || *sid == "" {
+			return false
+		}
+		if canon, ok := aliasToCanonical[*sid]; ok {
+			*sid = canon
+			return true
+		}
+		return false
+	}
+
+	type vmFolderWrite struct {
+		vmDir string
+		cfg   *VMConfig
+	}
+	var folderWrites []vmFolderWrite
+	vmsChanged := false
+	for _, v := range m.vms {
+		if v == nil {
+			continue
+		}
+		changed := rewriteID(&v.StorageID)
+		for i := range v.Hardware.Disks {
+			if rewriteID(&v.Hardware.Disks[i].StorageID) {
+				changed = true
+			}
+		}
+		for i := range v.Hardware.UnusedDisks {
+			if rewriteID(&v.Hardware.UnusedDisks[i].StorageID) {
+				changed = true
+			}
+		}
+		for i := range v.Hardware.CDROMs {
+			if rewriteID(&v.Hardware.CDROMs[i].StorageID) {
+				changed = true
+			}
+		}
+		if v.Hardware.EFIDisk != nil && rewriteID(&v.Hardware.EFIDisk.StorageID) {
+			changed = true
+		}
+		if v.Hardware.TPM != nil && rewriteID(&v.Hardware.TPM.StorageID) {
+			changed = true
+		}
+		if v.Hardware.CloudInit != nil && rewriteID(&v.Hardware.CloudInit.StorageID) {
+			changed = true
+		}
+		for si := range v.Snapshots {
+			s := &v.Snapshots[si]
+			for di := range s.Hardware.Disks {
+				if rewriteID(&s.Hardware.Disks[di].StorageID) {
+					changed = true
+				}
+			}
+			for ci := range s.Hardware.CDROMs {
+				if rewriteID(&s.Hardware.CDROMs[ci].StorageID) {
+					changed = true
+				}
+			}
+		}
+		if changed {
+			v.Generation++
+			vmsChanged = true
+			if dir, err := m.resolveVMDirLocked(v); err == nil && dir != "" {
+				folderWrites = append(folderWrites, vmFolderWrite{vmDir: dir, cfg: cloneVMConfig(v)})
+			}
+		}
+	}
+
+	settingsChanged := false
+	if canon, ok := aliasToCanonical[m.settings.DefaultStorageID]; ok {
+		m.settings.DefaultStorageID = canon
+		settingsChanged = true
+	}
+
+	jobsChanged := false
+	for _, job := range m.backupJobs {
+		if job != nil && rewriteID(&job.StorageID) {
+			jobsChanged = true
+		}
+	}
+
+	removedIDs := make([]string, 0, len(aliasToCanonical))
+	for dupID := range aliasToCanonical {
+		delete(m.datastores, dupID)
+		removedIDs = append(removedIDs, dupID)
+	}
+	sort.Strings(removedIDs)
+
+	dsCopy := cloneDatastoresMap(m.datastores)
+	var vmsCopy map[string]*VMConfig
+	if vmsChanged {
+		vmsCopy = cloneVMsMap(m.vms)
+	}
+	settingsCopy := m.settings
+	var jobsCopy map[string]*VMBackupScheduleJob
+	if jobsChanged {
+		jobsCopy = make(map[string]*VMBackupScheduleJob, len(m.backupJobs))
+		for k, v := range m.backupJobs {
+			if v != nil {
+				cp := *v
+				cp.VMUUIDs = append([]string(nil), v.VMUUIDs...)
+				cp.VMIDs = append([]int(nil), v.VMIDs...)
+				jobsCopy[k] = &cp
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	_ = m.store.SaveDatastores(dsCopy)
+	if vmsChanged {
+		_ = m.store.SaveVMs(vmsCopy)
+	}
+	for _, fw := range folderWrites {
+		_ = m.store.WriteFolderVMConfig(fw.vmDir, fw.cfg)
+	}
+	if settingsChanged {
+		_ = m.store.SaveSettings(settingsCopy)
+	}
+	if jobsChanged {
+		_ = m.store.SaveBackupJobs(jobsCopy)
+	}
+	m.appendLog("Warning", "SYSTEM", "", fmt.Sprintf("Consolidated %d duplicate path storage pool(s): %s.", len(removedIDs), strings.Join(removedIDs, ", ")))
 }

@@ -122,6 +122,7 @@ func (m *Manager) Bootstrap(ctx context.Context) {
 	m.hostCPUCores, m.hostCPUModel = readHostCPUInfo()
 	m.bootstrapPhase.Store("mounting_datastores")
 	m.syncDefaultDatastoreFromLocation(ctx)
+	m.deduplicateDatastoresByPath()
 	mountCtx, mountCancel := context.WithTimeout(ctx, 25*time.Second)
 	m.MountPersistedNFSDatastores(mountCtx)
 	mountCancel()
@@ -1454,15 +1455,46 @@ func (m *Manager) startVMInternal(ctx context.Context, vmUUID, incomingURI, acto
 		diskPaths[d.ID] = dp
 	}
 	isoPaths := make(map[string]string, len(cfg.Hardware.CDROMs))
-	for _, cd := range cfg.Hardware.CDROMs {
+	var missingISOWarnings []string
+	for i := range cfg.Hardware.CDROMs {
+		cd := &cfg.Hardware.CDROMs[i]
 		if cd.ISOPath == "" {
 			continue
 		}
-		if resolvedISO, rerr := m.resolveCDROMHostPathLocked(cd); rerr == nil && resolvedISO != "" {
-			isoPaths[cd.Slot] = resolvedISO
+		if resolvedISO, rerr := m.resolveCDROMHostPathLocked(*cd); rerr == nil && resolvedISO != "" {
+			if st, serr := os.Stat(resolvedISO); serr == nil && !st.IsDir() {
+				isoPaths[cd.Slot] = resolvedISO
+			} else {
+				missingISOWarnings = append(missingISOWarnings, fmt.Sprintf("CD-ROM %s ISO %q is missing on storage; starting %q with empty optical drive.", cd.Slot, cd.ISOPath, cfg.Name))
+				cd.StorageID = ""
+				cd.ISOPath = ""
+			}
+		} else if rerr != nil {
+			missingISOWarnings = append(missingISOWarnings, fmt.Sprintf("CD-ROM %s ISO %q cannot be resolved (%v); starting %q with empty optical drive.", cd.Slot, cd.ISOPath, rerr, cfg.Name))
+			cd.StorageID = ""
+			cd.ISOPath = ""
 		}
 	}
 	m.mu.RUnlock()
+
+	if len(missingISOWarnings) > 0 {
+		m.mu.Lock()
+		if cur := m.vms[vmUUID]; cur != nil {
+			cur.Hardware.CDROMs = append([]VMCDROM(nil), cfg.Hardware.CDROMs...)
+			cur.Generation++
+			cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			vmsCopy := cloneVMsMap(m.vms)
+			curCopy := cloneVMConfig(cur)
+			m.mu.Unlock()
+			_ = m.store.SaveVMs(vmsCopy)
+			_ = m.store.WriteFolderVMConfig(vmDir, curCopy)
+		} else {
+			m.mu.Unlock()
+		}
+		for _, wmsg := range missingISOWarnings {
+			m.appendLog("Warning", actor, vmUUID, wmsg)
+		}
+	}
 
 	forceBuffered := make(map[string]bool)
 	for _, d := range cfg.Hardware.Disks {

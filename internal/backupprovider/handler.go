@@ -141,6 +141,9 @@ func NewHandler(svc *Service, mode TransportMode) http.Handler {
 	}))
 
 	mux.HandleFunc("POST "+prefix+"/snapshots/prepare", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 		var req PrepareRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", "invalid prepare payload")
@@ -176,6 +179,9 @@ func NewHandler(svc *Service, mode TransportMode) http.Handler {
 	}))
 
 	mux.HandleFunc("GET "+prefix+"/snapshots/{ref}/index", authWrap(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 		entries, err := svc.IndexSnapshot(r.Context(), r.PathValue("ref"))
 		if err != nil {
 			writeAPIError(w, http.StatusNotFound, ErrCodeNotFound, err.Error())
@@ -189,7 +195,7 @@ func NewHandler(svc *Service, mode TransportMode) http.Handler {
 		_ = rc.SetWriteDeadline(time.Time{})
 		_ = rc.SetReadDeadline(time.Time{})
 		var req ExportDeltaRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 128<<20)).Decode(&req); err != nil {
 			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 			return
 		}
@@ -306,8 +312,11 @@ func registerBtrfsDestinationRoutes(mux *http.ServeMux, prefix string) {
 	})
 
 	mux.HandleFunc("POST "+prefix+"/btrfs/run/plan-delta", func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 		var req BtrfsDeltaPlanRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 128<<20)).Decode(&req); err != nil {
 			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 			return
 		}
@@ -407,9 +416,32 @@ func registerBtrfsDestinationRoutes(mux *http.ServeMux, prefix string) {
 
 	mux.HandleFunc("GET "+prefix+"/btrfs/snapshot/read-tar", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		paths := q["path"]
 		w.Header().Set("Content-Type", "application/x-tar")
 		w.WriteHeader(http.StatusOK)
+		if len(paths) > 1 || q.Get("preserve_relative") == "1" || q.Get("base_prefix") != "" {
+			_ = StreamSnapshotSelection(q.Get("dest_root"), q.Get("job_id"), q.Get("version_tag"), q.Get("base_prefix"), paths, q.Get("preserve_relative") == "1", w)
+			return
+		}
 		_ = StreamSnapshotSubpath(q.Get("dest_root"), q.Get("job_id"), q.Get("version_tag"), q.Get("path"), w)
+	})
+
+	mux.HandleFunc("POST "+prefix+"/btrfs/snapshot/read-tar", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			DestRoot         string   `json:"dest_root"`
+			JobID            string   `json:"job_id"`
+			VersionTag       string   `json:"version_tag"`
+			BasePrefix       string   `json:"base_prefix"`
+			Paths            []string `json:"paths"`
+			PreserveRelative bool     `json:"preserve_relative"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-tar")
+		w.WriteHeader(http.StatusOK)
+		_ = StreamSnapshotSelection(req.DestRoot, req.JobID, req.VersionTag, req.BasePrefix, req.Paths, req.PreserveRelative, w)
 	})
 
 	mux.HandleFunc("DELETE "+prefix+"/btrfs/snapshot", func(w http.ResponseWriter, r *http.Request) {

@@ -622,27 +622,38 @@ const imageCapableDatastores = computed(() =>
   )
 )
 
-function isVMRowLocked(v: VMStatusView): boolean {
-  return (
-    Boolean(v.active_lock || v.config.lock) ||
-    v.status === 'backing_up' ||
-    v.status === 'restoring' ||
-    v.status === 'cloning' ||
-    v.status === 'migrating' ||
-    v.status === 'deleting' ||
-    vmTaskStore.runningOpsForVM(v.config.uuid).some((op) => op.kind === 'vm_delete')
-  )
-}
-
 function effectiveVMRowStatus(v: VMStatusView): string {
-  if (vmTaskStore.runningOpsForVM(v.config.uuid).some((op) => op.kind === 'vm_delete')) {
-    return 'deleting'
+  const ops = vmTaskStore.runningOpsForVM(v.config.uuid)
+  if (ops.some((op) => op.kind === 'vm_delete')) return 'deleting'
+  if (ops.some((op) => op.kind === 'vm_backup' || op.kind === 'vm_backup_stream')) return 'backing_up'
+  if (ops.some((op) => op.kind === 'vm_restore')) return 'restoring'
+  if (ops.some((op) => op.kind === 'vm_clone')) return 'cloning'
+  if (ops.some((op) => op.kind === 'vm_migrate' || op.kind === 'vm_storage_move')) return 'migrating'
+  if (
+    (v.status === 'backing_up' || v.status === 'restoring' || v.status === 'cloning' || v.status === 'migrating' || v.status === 'deleting') &&
+    vmTaskStore.state.loaded &&
+    !v.config.lock &&
+    !v.active_lock
+  ) {
+    return v.power_state || 'stopped'
   }
   return v.status
 }
 
+function isVMRowLocked(v: VMStatusView): boolean {
+  const eff = effectiveVMRowStatus(v)
+  return (
+    Boolean(v.active_lock || v.config.lock) ||
+    eff === 'backing_up' ||
+    eff === 'restoring' ||
+    eff === 'cloning' ||
+    eff === 'migrating' ||
+    eff === 'deleting'
+  )
+}
+
 function isVMRowRunning(v: VMStatusView): boolean {
-  const s = v.power_state || v.status
+  const s = v.power_state || effectiveVMRowStatus(v)
   return s === 'running' || s === 'paused' || s === 'starting' || s === 'shutting_down'
 }
 
@@ -1131,8 +1142,13 @@ async function restartVMService() {
   }
 }
 
+let refreshPending = false
+
 async function refreshAll() {
-  if (refreshInFlight) return refreshInFlight
+  if (refreshInFlight) {
+    refreshPending = true
+    return refreshInFlight
+  }
   refreshInFlight = (async () => {
     let coreFailures = 0
     let coreFailureDetail = ''
@@ -1237,6 +1253,10 @@ async function refreshAll() {
     } finally {
       initialLoading.value = false
       refreshInFlight = null
+      if (refreshPending) {
+        refreshPending = false
+        void refreshAll()
+      }
     }
   })()
   return refreshInFlight
@@ -1467,7 +1487,36 @@ function removeStorage(ds: VMDatastore) {
             credentials: 'include',
           })
           const data = await res.json().catch(() => ({}))
-          if (!res.ok) throw new Error(data.error || 'Remove storage failed')
+          if (!res.ok) {
+            const msg = data.error || 'Remove storage failed'
+            if (res.status === 409 && !broken && msg.includes('still contains VM folders or disk images on disk')) {
+              confirmAction.value = {
+                title: `Force Detach Storage "${ds.name}"`,
+                message: `Storage pool "${ds.name}" still contains VM folders or disk images on disk. Detach the pool entry from Virtual Machine Manager anyway (files on disk will not be deleted)?`,
+                confirmLabel: 'Force Detach Storage Pool',
+                variant: 'danger',
+                run: async () => {
+                  await withBusy(`rm-storage-force-${ds.id}`, async () => {
+                    try {
+                      const fRes = await fetch(`/api/v1/vms/datastores/${encodeURIComponent(ds.id)}?force=1`, {
+                        method: 'DELETE',
+                        credentials: 'include',
+                      })
+                      const fData = await fRes.json().catch(() => ({}))
+                      if (!fRes.ok) throw new Error(fData.error || 'Force remove storage failed')
+                      datastores.value = datastores.value.filter((item) => item.id !== ds.id)
+                      pushSuccess(`Detached storage "${ds.name}".`, 'VM Storage')
+                      void refreshAll()
+                    } catch (fErr) {
+                      errMsg.value = fErr instanceof Error ? fErr.message : 'Force remove storage failed'
+                    }
+                  })
+                },
+              }
+              return
+            }
+            throw new Error(msg)
+          }
           datastores.value = datastores.value.filter((item) => item.id !== ds.id)
           pushSuccess(`Removed storage "${ds.name}".`, 'VM Storage')
           void refreshAll()
@@ -1540,8 +1589,46 @@ async function submitMoveContent() {
   })
 }
 
+function forceDetachAndDeleteDisk(d: VMDatastoreDiskItem) {
+  if (d.vm_status === 'running') return
+  confirmAction.value = {
+    title: 'Detach & Delete VM Disk',
+    message: `Detach disk "${d.raw_disk_id || d.disk_id}" from stopped VM "${d.vm_name || d.vm_uuid}" and permanently delete "${d.file_name}" (${formatBytes(d.provisioned_bytes)})? This action cannot be undone.`,
+    confirmLabel: 'Detach & Delete',
+    variant: 'danger',
+    run: async () => {
+      await withBusy(`del-disk-${d.file_path}`, async () => {
+        try {
+          const res = await fetch(`/api/v1/vms/images?path=${encodeURIComponent(d.file_path)}&force=1`, {
+            method: 'DELETE',
+            credentials: 'include',
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok) throw new Error(data.error || 'Detach & delete disk failed')
+          if (data.operation) {
+            vmTaskStore.upsertOperation(data.operation)
+            void vmTaskStore.refreshOperations()
+          } else {
+            vmTaskStore.markTargetRecentlyDeleted(d.file_path)
+            if (inspectContents.value) {
+              inspectContents.value.disks = inspectContents.value.disks.filter((item) => item.file_path !== d.file_path)
+            }
+            void refreshAll()
+          }
+          pushSuccess(`Detaching and deleting ${d.file_name}...`, 'VM Storage')
+        } catch (err) {
+          errMsg.value = err instanceof Error ? err.message : 'Detach & delete disk failed'
+        }
+      })
+    },
+  }
+}
+
 function deleteInspectDisk(d: VMDatastoreDiskItem) {
-  if (!d.orphan && !d.is_unused) return
+  if (!d.orphan && !d.is_unused) {
+    forceDetachAndDeleteDisk(d)
+    return
+  }
   confirmAction.value = {
     title: 'Delete Unattached Disk',
     message: `Permanently delete disk "${d.file_name}" (${formatBytes(d.provisioned_bytes)}) from storage? This action cannot be undone.`,
@@ -1563,7 +1650,43 @@ function deleteInspectDisk(d: VMDatastoreDiskItem) {
             })
           }
           const data = await res.json().catch(() => ({}))
-          if (!res.ok) throw new Error(data.error || 'Delete disk failed')
+          if (!res.ok) {
+            if (res.status === 409 && data.in_use && !data.vm_running) {
+              confirmAction.value = {
+                title: 'Disk Reference Held by Stopped VM',
+                message: `Disk "${d.file_name}" is still referenced by stopped VM "${data.vm_name || data.vm_uuid}" (${data.disk_id || 'disk'}). Unblock by detaching it from that VM and permanently deleting the disk file?`,
+                confirmLabel: 'Unblock & Force Delete',
+                variant: 'danger',
+                run: async () => {
+                  await withBusy(`del-disk-${d.file_path}`, async () => {
+                    try {
+                      const fRes = await fetch(`/api/v1/vms/images?path=${encodeURIComponent(d.file_path)}&force=1`, {
+                        method: 'DELETE',
+                        credentials: 'include',
+                      })
+                      const fData = await fRes.json().catch(() => ({}))
+                      if (!fRes.ok) throw new Error(fData.error || 'Force delete disk failed')
+                      if (fData.operation) {
+                        vmTaskStore.upsertOperation(fData.operation)
+                        void vmTaskStore.refreshOperations()
+                      } else {
+                        vmTaskStore.markTargetRecentlyDeleted(d.file_path)
+                        if (inspectContents.value) {
+                          inspectContents.value.disks = inspectContents.value.disks.filter((item) => item.file_path !== d.file_path)
+                        }
+                        void refreshAll()
+                      }
+                      pushSuccess(`Unblocked and deleting ${d.file_name}...`, 'VM Storage')
+                    } catch (fErr) {
+                      errMsg.value = fErr instanceof Error ? fErr.message : 'Force delete disk failed'
+                    }
+                  })
+                },
+              }
+              return
+            }
+            throw new Error(data.error || 'Delete disk failed')
+          }
           if (data.operation) {
             vmTaskStore.upsertOperation(data.operation)
             void vmTaskStore.refreshOperations()
@@ -4271,6 +4394,17 @@ onBeforeUnmount(() => {
                         <PuqLoader v-if="isBusy(`del-disk-${d.file_path}`)" variant="spinner" size="xs" />
                         <Trash2 v-else class="h-3 w-3" />
                         <span>Delete</span>
+                      </button>
+                      <button
+                        v-else-if="isAdmin && d.vm_status !== 'running'"
+                        type="button"
+                        :disabled="isBusy(`del-disk-${d.file_path}`) || Boolean(vmTaskStore.runningOpForDiskItem(d))"
+                        class="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10 disabled:opacity-45 cursor-pointer"
+                        @click="forceDetachAndDeleteDisk(d)"
+                      >
+                        <PuqLoader v-if="isBusy(`del-disk-${d.file_path}`)" variant="spinner" size="xs" />
+                        <Trash2 v-else class="h-3 w-3" />
+                        <span>Detach &amp; Delete</span>
                       </button>
                     </div>
                   </td>

@@ -209,7 +209,8 @@ func (m *Manager) EnsureUserInstanceRunning(ctx context.Context, appID, username
 		return RuntimePaths{}, err
 	}
 
-	if _, err := RenderComposeJSONForInstance(app, paths, userSlots, tz, username); err != nil {
+	extraBinds := m.resolveFolderAccessBinds(ctx, app)
+	if _, err := RenderComposeJSONWithExtraBinds(app, paths, userSlots, tz, username, extraBinds); err != nil {
 		_ = hostAPI.Stop(ctx)
 		return RuntimePaths{}, err
 	}

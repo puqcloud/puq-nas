@@ -18,6 +18,7 @@ import (
 func (s *Server) registerFileManagerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/storage/files/roots", s.handleFileRoots)
 	mux.HandleFunc("GET /api/v1/storage/files/list", s.handleFileList)
+	mux.HandleFunc("POST /api/v1/storage/files/dir-sizes", s.handleFileDirSizes)
 	mux.HandleFunc("GET /api/v1/storage/files/properties", s.handleFilePropertiesGet)
 	mux.HandleFunc("PUT /api/v1/storage/files/properties", s.handleFilePropertiesUpdate)
 	mux.HandleFunc("POST /api/v1/storage/files/mkdir", s.handleFileMkdir)
@@ -59,35 +60,60 @@ func writeFileError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleFileRoots(w http.ResponseWriter, r *http.Request) {
-	username, ok := s.requireSessionUser(w, r, false)
+	info, ok := s.requireAppAccess(w, r, runtime.AppFileManager, false)
 	if !ok {
 		return
 	}
-	roots, err := s.storage.ListAccessibleRoots(username)
+	incVols := info.IsAdmin && (r.URL.Query().Get("include_volumes") == "1" || strings.EqualFold(r.URL.Query().Get("include_volumes"), "true"))
+	roots, err := s.storage.ListAccessibleRootsWithOptions(info.Username, incVols)
 	if err != nil {
 		writeFileError(w, err)
 		return
+	}
+	for i := range roots {
+		roots[i] = storage.SanitizeFileRootForCaller(roots[i], info.IsAdmin)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"roots": roots})
 }
 
 func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
-	username, ok := s.requireSessionUser(w, r, false)
+	info, ok := s.requireAppAccess(w, r, runtime.AppFileManager, false)
 	if !ok {
 		return
 	}
 	vpath := r.URL.Query().Get("path")
 	search := r.URL.Query().Get("search")
-	root, entries, err := s.storage.ListDirectory(username, vpath, search)
+	root, entries, err := s.storage.ListDirectory(info.Username, vpath, search)
 	if err != nil {
 		writeFileError(w, err)
 		return
 	}
+	root = storage.SanitizeFileRootForCaller(root, info.IsAdmin)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"root":    root,
 		"path":    vpath,
 		"entries": entries,
 	})
+}
+
+func (s *Server) handleFileDirSizes(w http.ResponseWriter, r *http.Request) {
+	username, ok := s.requireSessionUser(w, r, false)
+	if !ok {
+		return
+	}
+	var req struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request payload")
+		return
+	}
+	sizes, err := s.storage.ComputeDirectorySizes(r.Context(), username, req.Paths)
+	if err != nil {
+		writeFileError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sizes": sizes})
 }
 
 func (s *Server) handleFilePropertiesGet(w http.ResponseWriter, r *http.Request) {

@@ -522,6 +522,28 @@ func (c *EngineClient) PruneImages(ctx context.Context, danglingOnly bool) (Imag
 	return out, nil
 }
 
+// PruneBuildCache removes unused Docker builder cache via POST /build/prune.
+func (c *EngineClient) PruneBuildCache(ctx context.Context) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/build/prune?all=1", nil)
+	if err != nil {
+		return 0, err
+	}
+	res, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode >= 400 {
+		return 0, fmt.Errorf("docker POST /build/prune failed (%d): %s", res.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out struct {
+		SpaceReclaimed int64 `json:"SpaceReclaimed"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out.SpaceReclaimed, nil
+}
+
 // InspectImage queries GET /images/{id}/json.
 func (c *EngineClient) InspectImage(ctx context.Context, idOrRef string) (map[string]any, error) {
 	var out map[string]any

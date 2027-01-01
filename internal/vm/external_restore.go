@@ -446,6 +446,9 @@ func (m *Manager) FinishExternalRestore(ctx context.Context, req ExternalVMResto
 		if hp, herr := m.resolveCDROMHostPathLocked(*cd); herr != nil || hp == "" {
 			cd.StorageID = ""
 			cd.ISOPath = ""
+		} else if st, serr := os.Stat(hp); serr != nil || st.IsDir() {
+			cd.StorageID = ""
+			cd.ISOPath = ""
 		}
 	}
 

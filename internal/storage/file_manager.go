@@ -4,10 +4,12 @@ package storage
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/user"
@@ -16,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,8 +30,9 @@ const (
 	RootKindSharedFolder = "shared_folder"
 	RootKindUserHome     = "user_home"
 	RootKindHomesRoot    = "homes_root"
-	RootKindRemote       = "remote"
-	RootKindExternal     = "external"
+	RootKindRemote     = "remote"
+	RootKindExternal   = "external"
+	RootKindVolumeRoot = "volume_root"
 
 	ConflictOverwrite = "overwrite"
 	ConflictSkip      = "skip"
@@ -48,7 +52,7 @@ type FileRoot struct {
 	Name              string `json:"name"`
 	Kind              string `json:"kind"` // shared_folder | user_home | homes_root | external
 	VirtualPath       string `json:"virtual_path"`
-	RealPath          string `json:"real_path"`
+	RealPath          string `json:"real_path,omitempty"`
 	Permission        string `json:"permission"` // read_write | read_only
 	RecycleBinEnabled bool   `json:"recycle_bin_enabled"`
 	FolderID          string `json:"folder_id,omitempty"`
@@ -58,6 +62,16 @@ type FileRoot struct {
 	FreeBytes         uint64 `json:"free_bytes"`
 	VolumeFreeBytes   uint64 `json:"volume_free_bytes"`
 	QuotaSource       string `json:"quota_source,omitempty"`
+}
+
+// SanitizeFileRootForCaller strips internal host filesystem and volume identifiers for non-admin callers.
+func SanitizeFileRootForCaller(r FileRoot, isAdmin bool) FileRoot {
+	if isAdmin {
+		return r
+	}
+	r.RealPath = ""
+	r.VolumeID = ""
+	return r
 }
 
 // FileEntry describes one file or directory returned by File Manager directory listings.
@@ -124,10 +138,19 @@ type FilePropertiesUpdateRequest struct {
 
 // ListAccessibleRoots returns top-level Shared Folders, User Home, and External drives accessible to username.
 func (m *Manager) ListAccessibleRoots(username string) ([]FileRoot, error) {
-	return m.listAccessibleRoots(username, true)
+	return m.listAccessibleRootsOpts(username, true, false)
+}
+
+// ListAccessibleRootsWithOptions returns accessible roots and optionally raw mounted volume roots for administrators.
+func (m *Manager) ListAccessibleRootsWithOptions(username string, includeVolumeRoots bool) ([]FileRoot, error) {
+	return m.listAccessibleRootsOpts(username, true, includeVolumeRoots)
 }
 
 func (m *Manager) listAccessibleRoots(username string, includeUsage bool) ([]FileRoot, error) {
+	return m.listAccessibleRootsOpts(username, includeUsage, false)
+}
+
+func (m *Manager) listAccessibleRootsOpts(username string, includeUsage, includeVolumeRoots bool) ([]FileRoot, error) {
 	u, groups, isAdmin, allowed, err := m.loadUserIdentityForFiles(username)
 	if err != nil {
 		return nil, err
@@ -301,6 +324,52 @@ func (m *Manager) listAccessibleRoots(username string, includeUsage bool) ([]Fil
 
 	roots = append(roots, m.listRemoteFileRoots(u, isAdmin, includeUsage, roots)...)
 
+	if isAdmin && includeVolumeRoots {
+		if vols, vErr := m.availableVolumeViews(); vErr == nil {
+			for _, v := range vols {
+				if !v.Mounted {
+					continue
+				}
+				mp := filepath.Clean(strings.TrimSpace(v.MountPath))
+				if mp == "" || mp == "." || mp == "/" {
+					continue
+				}
+				if stInfo, sErr := os.Stat(mp); sErr != nil || !stInfo.IsDir() {
+					continue
+				}
+				var volUsed, volTotal, volFree uint64
+				if includeUsage {
+					var st syscall.Statfs_t
+					if syscall.Statfs(mp, &st) == nil && st.Bsize > 0 {
+						volTotal = st.Blocks * uint64(st.Bsize)
+						volFree = st.Bavail * uint64(st.Bsize)
+						if volTotal >= volFree {
+							volUsed = volTotal - volFree
+						}
+					}
+				}
+				label := strings.TrimSpace(v.Name)
+				if label == "" {
+					label = v.ID
+				}
+				roots = append(roots, FileRoot{
+					ID:                "volroot-" + v.ID,
+					Name:              label + " (Volume Root)",
+					Kind:              RootKindVolumeRoot,
+					VirtualPath:       "/_volumes/" + v.ID,
+					RealPath:          mp,
+					Permission:        runtime.FolderPermReadWrite,
+					RecycleBinEnabled: false,
+					VolumeID:          v.ID,
+					UsedBytes:         volUsed,
+					QuotaBytes:        volTotal,
+					FreeBytes:         volFree,
+					VolumeFreeBytes:   volFree,
+				})
+			}
+		}
+	}
+
 	sort.Slice(roots, func(i, j int) bool {
 		if roots[i].Kind != roots[j].Kind {
 			return rootKindOrder(roots[i].Kind) < rootKindOrder(roots[j].Kind)
@@ -364,9 +433,13 @@ func (m *Manager) ListDirectory(username, virtualPath, search string) (FileRoot,
 
 // GetFileProperties inspects a file or folder recursively to return General & Permission metadata.
 func (m *Manager) GetFileProperties(username, virtualPath string) (FileProperties, error) {
-	root, realPath, cleanVPath, err := m.resolveVirtualPathWithUsage(username, virtualPath, false, true)
+	root, realPath, cleanVPath, err := m.resolveVirtualPathWithUsage(username, virtualPath, false, false)
 	if err != nil {
 		return FileProperties{}, err
+	}
+	u, groups, isAdmin, _, idErr := m.loadUserIdentityForFiles(username)
+	if idErr == nil {
+		m.populateSingleRootUsage(&root, u, groups)
 	}
 	fi, err := os.Lstat(realPath)
 	if err != nil {
@@ -398,10 +471,19 @@ func (m *Manager) GetFileProperties(username, virtualPath string) (FilePropertie
 		})
 	}
 
+	loc := realPath
+	if !isAdmin {
+		parent := filepath.ToSlash(filepath.Dir(cleanVPath))
+		if parent == "." || parent == "/" {
+			parent = cleanVPath
+		}
+		loc = parent
+	}
+
 	return FileProperties{
 		Name:            filepath.Base(cleanVPath),
 		Path:            cleanVPath,
-		Location:        realPath,
+		Location:        loc,
 		IsDir:           fi.IsDir(),
 		SizeBytes:       sizeBytes,
 		FileCount:       files,
@@ -420,6 +502,213 @@ func (m *Manager) GetFileProperties(username, virtualPath string) (FilePropertie
 		VolumeFreeBytes: root.VolumeFreeBytes,
 		QuotaSource:     root.QuotaSource,
 	}, nil
+}
+
+type cachedDirSize struct {
+	sizeBytes uint64
+	modUnixNs int64
+}
+
+func (m *Manager) invalidateDirSizeCache(rootReal string) {
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootReal))
+	m.dirSizeCacheMu.Lock()
+	defer m.dirSizeCacheMu.Unlock()
+	if m.dirSizeCache == nil {
+		return
+	}
+	if cleanRoot == "" || cleanRoot == "." {
+		m.dirSizeCache = make(map[string]cachedDirSize)
+		return
+	}
+	prefix := cleanRoot + string(filepath.Separator)
+	for k := range m.dirSizeCache {
+		if k == cleanRoot || strings.HasPrefix(k, prefix) || strings.HasPrefix(cleanRoot, k+string(filepath.Separator)) {
+			delete(m.dirSizeCache, k)
+		}
+	}
+}
+
+func (m *Manager) populateSingleRootUsage(root *FileRoot, u runtime.IdentityUser, groups []runtime.IdentityGroup) {
+	if root == nil || root.RealPath == "" {
+		return
+	}
+	volFree := volumeFreeBytes(root.RealPath)
+	root.VolumeFreeBytes = volFree
+	switch root.Kind {
+	case RootKindSharedFolder:
+		if sf, ok := m.getSharedFolderRecord(root.FolderID); ok {
+			shareUsed, _, byUID := m.ComputeFolderUserUsage(root.RealPath)
+			userQuota := runtime.ResolveEffectiveQuota(u, groups, "share:"+sf.ID).EffectiveBytes
+			var userUsed uint64
+			if userQuota > 0 && byUID != nil {
+				userUsed = byUID[strconv.Itoa(u.UID)]
+			}
+			effUsed, effQuota, effSource := computeEffectiveShareQuota(shareUsed, sf.QuotaBytes, userUsed, userQuota)
+			freeBytes := volFree
+			if effQuota > 0 {
+				rem := uint64(0)
+				if effUsed < effQuota {
+					rem = effQuota - effUsed
+				}
+				if volFree > 0 && volFree < rem {
+					freeBytes = volFree
+				} else {
+					freeBytes = rem
+				}
+			}
+			root.UsedBytes = effUsed
+			root.QuotaBytes = effQuota
+			root.FreeBytes = freeBytes
+			root.QuotaSource = effSource
+		}
+	case RootKindUserHome:
+		homeQuota := runtime.ResolveEffectiveQuota(u, groups, "user_home").EffectiveBytes
+		homeUsed, _, _ := m.ComputeFolderUserUsage(root.RealPath)
+		freeBytes := volFree
+		if homeQuota > 0 {
+			root.QuotaSource = "user_home_quota"
+			rem := uint64(0)
+			if homeUsed < homeQuota {
+				rem = homeQuota - homeUsed
+			}
+			if volFree > 0 && volFree < rem {
+				freeBytes = volFree
+			} else {
+				freeBytes = rem
+			}
+		}
+		root.UsedBytes = homeUsed
+		root.QuotaBytes = homeQuota
+		root.FreeBytes = freeBytes
+	default:
+		root.FreeBytes = volFree
+	}
+}
+
+// ComputeDirectorySizes calculates recursive regular-file byte totals for up to 250 accessible directories.
+func (m *Manager) ComputeDirectorySizes(ctx context.Context, username string, virtualPaths []string) (map[string]uint64, error) {
+	if len(virtualPaths) == 0 {
+		return map[string]uint64{}, nil
+	}
+	if len(virtualPaths) > 250 {
+		virtualPaths = virtualPaths[:250]
+	}
+	_, _, isAdmin, allowed, err := m.loadUserIdentityForFiles(username)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, fmt.Errorf("%w: File Manager application access is denied", ErrPermissionDenied)
+	}
+	roots, err := m.listAccessibleRootsOpts(username, false, isAdmin)
+	if err != nil {
+		return nil, err
+	}
+
+	type sizeTask struct {
+		vpath     string
+		realPath  string
+		modUnixNs int64
+	}
+	tasks := make([]sizeTask, 0, len(virtualPaths))
+	seen := make(map[string]bool, len(virtualPaths))
+	out := make(map[string]uint64, len(virtualPaths))
+
+	for _, rawV := range virtualPaths {
+		cleanV, sErr := sanitizeVirtualPath(rawV)
+		if sErr != nil || seen[cleanV] {
+			continue
+		}
+		seen[cleanV] = true
+		var matched *FileRoot
+		for i := range roots {
+			r := &roots[i]
+			if cleanV == r.VirtualPath || strings.HasPrefix(cleanV, r.VirtualPath+"/") {
+				if matched == nil || len(r.VirtualPath) > len(matched.VirtualPath) {
+					matched = r
+				}
+			}
+		}
+		if matched == nil {
+			continue
+		}
+		rel := strings.TrimPrefix(cleanV, matched.VirtualPath)
+		rel = strings.TrimPrefix(rel, "/")
+		realPath := filepath.Clean(matched.RealPath)
+		if rel != "" {
+			realPath = filepath.Join(realPath, filepath.FromSlash(rel))
+		}
+		if checkSafeTargetPath(matched.RealPath, realPath) != nil {
+			continue
+		}
+		fi, lErr := os.Lstat(realPath)
+		if lErr != nil || !fi.IsDir() {
+			continue
+		}
+		modNs := fi.ModTime().UnixNano()
+		m.dirSizeCacheMu.Lock()
+		cached, hit := m.dirSizeCache[realPath]
+		m.dirSizeCacheMu.Unlock()
+		if hit && cached.modUnixNs == modNs {
+			out[cleanV] = cached.sizeBytes
+			continue
+		}
+		tasks = append(tasks, sizeTask{vpath: cleanV, realPath: realPath, modUnixNs: modNs})
+	}
+
+	if len(tasks) == 0 {
+		return out, nil
+	}
+
+	var mu sync.Mutex
+	taskCh := make(chan sizeTask, len(tasks))
+	for _, t := range tasks {
+		taskCh <- t
+	}
+	close(taskCh)
+
+	workers := min(4, len(tasks))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range taskCh {
+				if ctx.Err() != nil {
+					return
+				}
+				var total uint64
+				_ = filepath.WalkDir(t.realPath, func(p string, d fs.DirEntry, wErr error) error {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+						return nil
+					}
+					if info, iErr := d.Info(); iErr == nil {
+						total += uint64(max(int64(0), info.Size()))
+					}
+					return nil
+				})
+				if ctx.Err() == nil {
+					mu.Lock()
+					out[t.vpath] = total
+					mu.Unlock()
+					m.dirSizeCacheMu.Lock()
+					if m.dirSizeCache == nil {
+						m.dirSizeCache = make(map[string]cachedDirSize)
+					}
+					if len(m.dirSizeCache) > 2000 {
+						m.dirSizeCache = make(map[string]cachedDirSize)
+					}
+					m.dirSizeCache[t.realPath] = cachedDirSize{sizeBytes: total, modUnixNs: t.modUnixNs}
+					m.dirSizeCacheMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out, nil
 }
 
 // UpdateFileProperties renames or updates POSIX permission mode cleanly inside permitted virtual paths.
@@ -910,7 +1199,7 @@ func (m *Manager) resolveVirtualPathWithUsage(username, rawVPath string, require
 	if err != nil {
 		return FileRoot{}, "", "", err
 	}
-	roots, err := m.listAccessibleRoots(username, includeUsage)
+	roots, err := m.listAccessibleRootsOpts(username, includeUsage, true)
 	if err != nil {
 		return FileRoot{}, "", "", err
 	}
@@ -1090,6 +1379,8 @@ func rootKindOrder(kind string) int {
 		return 3
 	case RootKindExternal:
 		return 4
+	case RootKindVolumeRoot:
+		return 5
 	default:
 		return 9
 	}

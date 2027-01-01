@@ -341,6 +341,10 @@ func (m *Manager) fetchOrCachedSource(ctx context.Context, srcID, srcName, srcTy
 		m.catalogCache[indexURL] = entry
 		m.catalogMu.Unlock()
 		m.persistDiskCatalogCache()
+		m.PublishEvent("apps.catalog.updated", map[string]string{
+			"source_id":  srcID,
+			"updated_at": idx.UpdatedAt,
+		})
 		return entry, true
 	}
 
@@ -703,6 +707,7 @@ func (m *Manager) InstallCatalogApp(ctx context.Context, catalogID, actorUsernam
 
 	mf := resolved.Entry.Manifest
 	comp := resolved.Entry.Compose
+	m.appendOpLog(catalogID, "Resolved catalog manifest %s v%s from %s (mode=%s)", mf.ID, mf.Version, resolved.SourceName, mf.ExecutionMode)
 	if err := ValidateManifestAndCompose(&mf, &comp); err != nil {
 		m.failOpProgress(mf.ID, err)
 		return PublicAppView{}, err

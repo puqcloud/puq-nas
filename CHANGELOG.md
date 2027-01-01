@@ -4,6 +4,28 @@ All notable changes to **PUQ-NAS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2027-01-01
+
+First General Availability (GA) release of **PUQ-NAS**, consolidating all `v0.17.x` stabilization, storage, hypervisor, application platform, and security hardening work.
+
+### Added
+- **Official `PUQ Download Manager v1.0.0` & `PUQ Backup Center v1.1.0` Ecosystem Support:** Added `@homes` Btrfs subvolume snapshot backup support (`ListLocations` + per-user `@homes/<user>` snapshot preparation), single-file vs. `.zip` folder download streaming, S3/SMB/SFTP restore enhancements, and inline operation progress across `Backup Center` (`v1.1.0`), alongside `PUQ Download Manager` (`v1.0.0`) with user-scoped download locations, quota awareness, and system notifications.
+- **Top-Taskbar `App Update` Indicator & Catalog Auto-Check:** Added a live `N App Update(s)` status pill in the Top Taskbar with installed-to-latest version tooltips and direct `App Center` navigation, `apps.catalog.updated` SSE notifications, and 6-hour background catalog refresh.
+- **Platform App Storage Ledger & `Orphaned Data` Garbage Collector:** Added encrypted `apps-storage-ledger.json` tracking in `vault.luks` (slot paths, rollback snapshots, and AppSDK-registered external paths), `App Center -> Orphaned Data` inspection and cleanup (`GET/POST /api/v1/apps/garbage/*`), and recursive read-only Btrfs subvolume cleanup on app uninstall.
+- **Detailed Volume `Usage Details` & `File Manager` Advanced Admin Mode:** Added top-level subvolume, snapshot count, and per-consumer category breakdowns (`@puq-vms*`, `@puq-docker*`, `@puq-backups`, `@puq-system`, `@puq-logs`) in `Storage Manager -> Usage Details`, plus an opt-in administrator mode (`/_volumes/<id>`) in `File Manager` with on-demand folder size calculation and Btrfs-safe cleanup.
+- **One-Click VM Disk Unblocking (`Detach & Delete`) & Storage Pool Deduplication:** Added automatic startup datastore path deduplication (`deduplicateDatastoresByPath`), duplicate-path rejection on pool creation, accurate `InspectDatastoreContents` VM/disk matching, and `DELETE /api/v1/vms/images?force=1` (`Detach & Delete` / `Force Detach Storage Pool`) for disks held by stopped or interrupted-restore VMs.
+
+### Changed
+- **QEMU 10 Optical Media & Multi-VM Shared ISO Support:** Added `format=raw,readonly=on,file.locking=off` and comma escaping on CD-ROM/Cloud-Init drives so multiple VMs can boot from the same shared ISO simultaneously; replaced the removed QEMU 10 QMP `change` command with `blockdev-open-tray` / `blockdev-remove-medium` / `blockdev-add` / `blockdev-insert-medium` / `blockdev-close-tray`; added missing-ISO fallback, deterministic `ide0..ide3`/`sata0..sata5` mapping, sequential default `bootindex`, and UI `boot_order` preservation.
+- **App SDK Cron, Task Mirroring & Proxy Locale Reliability:** Unified `scheduler.manage` permissions with `overlap_policy` and `internal/jobs/scheduler.go`, replaced unbounded per-update `mirrorSDKTaskToJobs` goroutines with a serialized single-worker Unix client, switched `schedules.json` to atomic writes (`WriteFileAtomic`), added `X-PUQ-Locale` + dynamic `<html lang="...">`, and enforced `Cache-Control: no-store` on proxied `text/html`.
+
+### Fixed
+- Resolved Container Manager in-place restore data-loss risk (`.tar.zst` staging + `.rollback` recovery), section-aware Compose override rewriting (preserving image tags like `app:v80.1`), Quota Volume preflight and rollback handling, multi-tag Docker image removal (`409 conflict`), and `Vault` / `Remote Storage` silent plaintext fallback and `WriteVaultFile` error propagation.
+- Fixed VMM backup `.protected` enforcement prior to pruning, live clone `QMP stop` error checking, AppSDK `RLock` concurrent map write panic, `sanitizeSDKID` path traversal, `handleDisplaySwitch` / `handleUserMounts` validation, LVM/dmsetup error logging in SSD cache rollback, orphaned `sha256:*` Docker build-container / dependent parent-child image pruning in `App Center` and `Container Manager`, App Center install wizard and modal viewport scrollability (85vh flex layout), and automatic cleanup of stale deleted `default_apps_volume_id` references.
+
+### Security
+- **CSP Level 3 Nonce Hardening (`style-src-elem`):** Upgraded `Content-Security-Policy` on both the Web Desktop and `/app/*` reverse proxy to enforce per-request 128-bit cryptographic nonces for `<style>` elements (`style-src-elem 'self' 'nonce-...'`), `style-src-attr 'unsafe-inline'` strictly for reactive element attributes, `form-action 'self'`, and script-free `<meta http-equiv="refresh">` / GET-form proxy status pages.
+
 ## [0.17.0] - 2026-12-30
 
 ### Added

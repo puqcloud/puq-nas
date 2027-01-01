@@ -231,18 +231,29 @@ type StorageDiskView struct {
 	ActiveJob      *PoolJobStatus `json:"active_job,omitempty"`
 }
 
+// VolumeUsageCategory summarizes disk space consumed by a top-level volume directory.
+type VolumeUsageCategory struct {
+	Name      string `json:"name"`
+	Label     string `json:"label"`
+	Bytes     uint64 `json:"bytes"`
+	Subvolume string `json:"subvolume,omitempty"`
+}
+
 // VolumeUsageInfo summarizes structured `btrfs filesystem usage -b` output and subvolumes.
 type VolumeUsageInfo struct {
-	VolumeID           string   `json:"volume_id"`
-	DeviceSizeBytes    uint64   `json:"device_size_bytes"`
-	AllocatedBytes     uint64   `json:"allocated_bytes"`
-	UnallocatedBytes   uint64   `json:"unallocated_bytes"`
-	DataUsedBytes      uint64   `json:"data_used_bytes"`
-	MetadataUsedBytes  uint64   `json:"metadata_used_bytes"`
-	SystemUsedBytes    uint64   `json:"system_used_bytes"`
-	FreeEstimatedBytes uint64   `json:"free_estimated_bytes"`
-	Subvolumes         []string `json:"subvolumes"`
-	RawOutput          string   `json:"raw_output"`
+	VolumeID           string                `json:"volume_id"`
+	DeviceSizeBytes    uint64                `json:"device_size_bytes"`
+	AllocatedBytes     uint64                `json:"allocated_bytes"`
+	UnallocatedBytes   uint64                `json:"unallocated_bytes"`
+	DataUsedBytes      uint64                `json:"data_used_bytes"`
+	MetadataUsedBytes  uint64                `json:"metadata_used_bytes"`
+	SystemUsedBytes    uint64                `json:"system_used_bytes"`
+	FreeEstimatedBytes uint64                `json:"free_estimated_bytes"`
+	Subvolumes         []string              `json:"subvolumes"`
+	TopLevelSubvolumes []string              `json:"top_level_subvolumes"`
+	SnapshotCount      int                   `json:"snapshot_count"`
+	Categories         []VolumeUsageCategory `json:"categories,omitempty"`
+	RawOutput          string                `json:"raw_output"`
 }
 
 // ForeignVolume describes an unimported LUKS2 block device from another NAS.
@@ -385,6 +396,8 @@ type Manager struct {
 	sfHookMu     sync.Mutex
 	sfUsageCache    map[string]cachedUserUsage
 	sfUsageInFlight map[string]chan struct{}
+	dirSizeCacheMu  sync.Mutex
+	dirSizeCache    map[string]cachedDirSize
 	btrfsCmdHook func(args []string) error
 	aclCmdHook   func(args []string) error
 	volumesHook  func() ([]VolumeView, error)
